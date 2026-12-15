@@ -7,6 +7,13 @@
 //   const avatars = createAvatars(THREE, scene, SWORDS.map(s => s.blade));
 //   avatars.update(net.others, myMap, camera, dt);                  // every frame
 //
+// Voice chat (friends only = PRIVATE ROOMS only, never in public lobbies):
+//   await net.voice.enable()        // asks for the mic; false when not in a room / mic denied / unsupported
+//   net.voice.setTalking(true)      // push-to-talk (hold a button), setTalking(false) on release
+//   net.voice.mute(id, true); net.voice.muteAll(true); net.voice.disable()
+//   net.voice.speaking              // Set of player ids talking right now (also others.get(id).speaking)
+// Audio goes peer-to-peer as PeerJS media calls between the room members' own peer ids.
+//
 // Transport: PeerJS cloud broker (star topology, the host owns the lobby's well-known peer id
 // and relays everything). URL ?net=bc swaps in a BroadcastChannel + Web Locks emulation of the
 // broker so several tabs on one computer can play together (for testing). ?net=off = solo.
@@ -83,6 +90,33 @@ function makeBcPeerClass(opts = {}) {
     }
   }
 
+  // fake PeerJS MediaConnection: signalling only (no real audio crosses tabs); the remote
+  // stream is an empty MediaStream so the voice code runs the same path as with PeerJS.
+  class FakeMediaConn extends Emitter {
+    constructor(peer, remote, cid, metadata) {
+      super(); this.provider = peer; this.peer = remote; this.connectionId = cid; this.metadata = metadata;
+      this.open = false; this.type = 'media'; this.localStream = null; this.remoteStream = null;
+    }
+    _gotStream() {
+      if (this.open || !this.provider) return;
+      this.open = true;
+      this.remoteStream = safeCall(() => new MediaStream()) || {};
+      this.emit('stream', this.remoteStream);
+    }
+    answer(stream) {
+      if (!this.provider || this.localStream) return;
+      this.localStream = stream || null;
+      post({ k: 'ma', to: this.peer, cid: this.connectionId });
+      setTimeout(() => this._gotStream(), 5);
+    }
+    close(silent) {
+      const p = this.provider; if (!p) return;
+      this.provider = null; p._conns.delete(this.connectionId);
+      if (!silent) post({ k: 'mx', to: this.peer, cid: this.connectionId });
+      this.open = false; this.emit('close');
+    }
+  }
+
   class FakePeer extends Emitter {
     constructor(id) {
       super(); this.id = id; this.open = false; this.destroyed = false; this.disconnected = false;
@@ -120,8 +154,28 @@ function makeBcPeerClass(opts = {}) {
       });
       return conn;
     }
+    call(target, stream, o = {}) {
+      if (this.destroyed || !this.open) { this.emit('error', { type: 'disconnected', message: 'not open' }); return undefined; }
+      const cid = 'mc_' + randId(10);
+      const mc = new FakeMediaConn(this, target, cid, o.metadata);
+      mc.localStream = stream || null;
+      this._conns.set(cid, mc);
+      navigator.locks.query().then(q => {
+        if (this.destroyed || !mc.provider) return;
+        if (!(q.held || []).some(l => l.name === LOCK + target)) { setTimeout(() => mc.close(true), expireMs); return; }
+        post({ k: 'mo', to: target, from: this.id, cid, md: o.metadata ?? null });
+      });
+      return mc;
+    }
     _onMsg(m) {
       if (this.destroyed) return;
+      if (m.k === 'mo') {
+        if (!this.open) return;
+        const mc = new FakeMediaConn(this, m.from, m.cid, m.md);
+        this._conns.set(m.cid, mc);
+        this.emit('call', mc);
+        return;
+      }
       if (m.k === 'o') {
         if (!this.open) return;                    // not registered with the broker any more
         const conn = new FakeConn(this, m.from, m.cid, m.md);
@@ -130,7 +184,10 @@ function makeBcPeerClass(opts = {}) {
         setTimeout(() => { if (!conn.provider) return; conn._setOpen(); post({ k: 'a', to: m.from, cid: m.cid }); }, 5);
       } else {
         const conn = this._conns.get(m.cid); if (!conn) return;
-        if (m.k === 'a') conn._setOpen();
+        if (m.k === 'ma') { if (conn._gotStream) conn._gotStream(); }
+        else if (m.k === 'mx') { if (conn instanceof FakeMediaConn) conn.close(true); }
+        else if (conn instanceof FakeMediaConn) return;
+        else if (m.k === 'a') conn._setOpen();
         else if (m.k === 'd') { if (conn.open) { let d; try { d = JSON.parse(m.d); } catch (e) { return; } conn.emit('data', d); } }
         else if (m.k === 'c') conn.close(true);
       }
@@ -238,6 +295,7 @@ export function createNet(opts = {}) {
     o.state = Object.assign({}, o.state, delta); o.t = now();
   }
   function removeOther(id) {
+    voiceForget(id);
     if (others.delete(id)) { ev.emit('leave', id); refreshStatus(); }
   }
 
@@ -303,6 +361,7 @@ export function createNet(opts = {}) {
           }
         });
         keepAlive(p, () => { if (clientPeer === p) { safeCall(() => p.destroy()); } });
+        p.on('call', c => voiceIncoming(c, p));
         return true;
       }
       if (r.err !== 'unavailable-id' && r.err !== 'timeout') return false;   // network / server / browser trouble
@@ -325,6 +384,7 @@ export function createNet(opts = {}) {
     if (!keepOthers) for (const id of [...others.keys()]) removeOther(id);
   }
   function setOffline(label, autoRetry) {
+    voiceCheckRoom(null);
     lobby = null; setHost(true);
     setStatus('offline', label || 'Offline (solo)');
     clearTimeout(offlineTimer);
@@ -339,6 +399,7 @@ export function createNet(opts = {}) {
   async function enter(kind, o = {}) {
     const g = ++gen;
     clearTimeout(offlineTimer);
+    voiceCheckRoom(kind, o.code);                 // voice stays on only when re-entering the SAME private room
     leaveLobby(!!o.keepOthers);
     lobby = { kind, n: o.n || 1, code: o.code || null };
     setStatus('connecting', 'Connecting…');
@@ -633,7 +694,7 @@ export function createNet(opts = {}) {
   }
   async function joinRoom(code) {
     code = String(code ?? '').trim();
-    if (!/^\d{4}$/.test(code)) return false;
+    if (!/^\d{6}$/.test(code)) return false;          // 6-digit room codes (old 4-digit codes are invalid)
     let r = false;
     try { r = await enter('room', { code }); } catch (e) { r = false; }
     if (r === true) return true;
@@ -642,6 +703,197 @@ export function createNet(opts = {}) {
     if (r === 'full' || net.status.kind === 'offline') goPublic();
     return false;
   }
+
+  // ---------------- voice chat (private rooms only) ----------------
+  // Signalling rides on the lobby messages (host relays): '_vo' {on, c: roomCode} = "my voice is on",
+  // '_vt' {on} = push-to-talk state. Audio itself is a PeerJS media call between the two players' own
+  // peer ids ('<prefix>-p-<id>'); the player with the smaller id calls, the other answers.
+  const V = {
+    mic: null, enabled: false, talking: false, room: null, enabling: null,
+    calls: new Map(),          // id -> { call, audio, t, live }
+    vpeers: new Map(),         // id -> last time we heard their '_vo'
+    lastTry: new Map(),        // id -> last call attempt
+    muted: new Set(), allMuted: false,
+    speaking: new Set(), speakT: new Map(),
+    lastAnnounce: 0, lastTalkSend: 0,
+  };
+  const VOICE_ROOM_ONLY = 'room';
+  function inVoiceRoom() {
+    // connected to (or re-electing a host of) the same private room voice was turned on in
+    return !!(lobby && lobby.kind === VOICE_ROOM_ONLY && V.room && lobby.code === V.room &&
+      (net.status.kind === 'room' || net.status.kind === 'connecting'));
+  }
+  function roomMember(id) { return !!id && id !== net.id && (others.has(id) || roster.includes(id)); }
+  function voiceCheckRoom(kind, code) {
+    if (V.enabled || V.mic || V.calls.size) { if (kind !== VOICE_ROOM_ONLY || code !== V.room) voiceShutdown(); }
+  }
+  function markSpeaking(id, on) {
+    if (on) { V.speaking.add(id); V.speakT.set(id, now()); } else { V.speaking.delete(id); V.speakT.delete(id); }
+    const o = others.get(id); if (o) o.speaking = !!on;
+  }
+  function voiceForget(id) {
+    V.vpeers.delete(id); V.lastTry.delete(id);
+    dropCall(id);
+    if (V.speaking.has(id)) markSpeaking(id, false);
+  }
+  function applyMute(id) {
+    const c = V.calls.get(id); const m = V.allMuted || V.muted.has(id);
+    if (c && c.audio) c.audio.muted = m;
+    const o = others.get(id); if (o) o.voiceMuted = m;
+  }
+  function attachAudio(id, c, stream) {
+    c.live = true;
+    if (c.audio || typeof Audio === 'undefined') return;
+    safeCall(() => {
+      const a = new Audio(); a.autoplay = true; a.srcObject = stream;
+      c.audio = a; applyMute(id);
+      const pr = a.play(); if (pr && pr.catch) pr.catch(() => {});
+    });
+  }
+  function watchCall(id, call) {
+    const c = { call, audio: null, t: now(), live: false };
+    V.calls.set(id, c);
+    call.on('stream', st => { if (V.calls.get(id) === c) attachAudio(id, c, st); });
+    call.on('close', () => dropCall(id, call));
+    call.on('error', () => dropCall(id, call));
+    return c;
+  }
+  function dropCall(id, call) {
+    const c = V.calls.get(id); if (!c || (call && c.call !== call)) return;
+    V.calls.delete(id); V.lastTry.set(id, now());
+    safeCall(() => c.call.removeAllListeners && c.call.removeAllListeners());
+    safeCall(() => c.call.close());
+    if (c.audio) safeCall(() => { c.audio.pause(); c.audio.srcObject = null; });
+  }
+  function startCall(id) {
+    if (!V.mic || !clientPeer || !clientPeer.open || clientPeer.destroyed) return;
+    V.lastTry.set(id, now());
+    let call = null;
+    try { call = clientPeer.call(`${prefix}-p-${id}`, V.mic, { metadata: { ss27v: 1, id: net.id, c: V.room } }); } catch (e) { call = null; }
+    if (call) watchCall(id, call);
+  }
+  function voiceIncoming(call, peer) {
+    try {
+      const pre = `${prefix}-p-`;
+      const id = typeof call.peer === 'string' && call.peer.startsWith(pre) ? call.peer.slice(pre.length) : null;
+      const md = call.metadata || {};
+      // only friends in my private room, only while my voice is on
+      if (peer !== clientPeer || !id || !V.enabled || !V.mic || !inVoiceRoom() || md.c !== V.room || !roomMember(id)) {
+        safeCall(() => call.close()); return;
+      }
+      const old = V.calls.get(id);
+      if (old) dropCall(id, old.call);
+      V.vpeers.set(id, now());
+      watchCall(id, call);
+      call.answer(V.mic);
+    } catch (e) { safeCall(() => call.close()); }
+  }
+  function announce(on, to) {
+    if (!lobby || lobby.kind !== VOICE_ROOM_ONLY) return;
+    const d = { on: !!on, c: V.room };
+    if (to) sendTo(to, '_vo', d); else send('_vo', d);
+    V.lastAnnounce = now();
+  }
+  ev.on('_vo', (d, from) => {
+    if (!d || typeof from !== 'string' || from === net.id) return;
+    if (!d.on || !lobby || lobby.kind !== VOICE_ROOM_ONLY || d.c !== lobby.code) { voiceForget(from); return; }
+    const isNew = !V.vpeers.has(from);
+    V.vpeers.set(from, now());
+    if (V.enabled && isNew) { announce(true, from); voiceTick(); }
+  });
+  ev.on('_vt', (d, from) => {
+    if (!d || typeof from !== 'string' || from === net.id) return;
+    if (!lobby || lobby.kind !== VOICE_ROOM_ONLY || !roomMember(from)) return;
+    markSpeaking(from, !!d.on && V.vpeers.has(from));
+  });
+  function voiceShutdown() {
+    const wasOn = V.enabled;
+    if (wasOn && lobby && lobby.kind === VOICE_ROOM_ONLY && lobby.code === V.room) safeCall(() => announce(false));
+    for (const id of [...V.calls.keys()]) dropCall(id);
+    if (V.mic) for (const t of safeCall(() => V.mic.getTracks()) || []) safeCall(() => t.stop());
+    V.mic = null; V.enabled = false; V.talking = false; V.room = null; V.enabling = null;
+    V.vpeers.clear(); V.lastTry.clear();
+    for (const id of [...V.speaking]) markSpeaking(id, false);
+    if (wasOn) ev.emit('voice', { enabled: false });
+  }
+  function voiceTick() {
+    try {
+      const t = now();
+      if (!V.enabled) return;
+      if (!inVoiceRoom()) { voiceShutdown(); return; }
+      if (t - V.lastAnnounce > 3000) announce(true);
+      if (V.talking && t - V.lastTalkSend > 2000) { send('_vt', { on: true }); V.lastTalkSend = t; }
+      for (const [id, seen] of V.vpeers) if (t - seen > 10000 || !roomMember(id)) voiceForget(id);
+      for (const [id, st] of V.speakT) if (id !== net.id && t - st > 5000) markSpeaking(id, false);
+      for (const [id, c] of V.calls) if (!c.live && t - c.t > 15000) dropCall(id, c.call);   // never connected
+      for (const [id] of V.vpeers) {
+        if (V.calls.has(id) || !(net.id < id)) continue;                 // smaller id calls
+        if (t - (V.lastTry.get(id) || -1e9) < 4000) continue;
+        startCall(id);
+      }
+    } catch (e) { /* never throw */ }
+  }
+  setInterval(voiceTick, 1000);
+  const voice = {
+    get enabled() { return V.enabled; },
+    get talking() { return V.talking; },
+    get speaking() { return V.speaking; },
+    get allMuted() { return V.allMuted; },
+    // voice can be used right now (in a private room, browser has a mic API)
+    get available() { return !!(lobby && lobby.kind === VOICE_ROOM_ONLY && net.status.kind === 'room' && safeCall(() => navigator.mediaDevices.getUserMedia)); },
+    get peers() { return [...V.calls].filter(([, c]) => c.live).map(([id]) => id); },   // ids we hear / can hear us
+    async enable() {
+      try {
+        if (!lobby || lobby.kind !== VOICE_ROOM_ONLY || net.status.kind !== 'room') return false;   // public lobby: never
+        if (V.enabled) return true;
+        if (V.enabling) return V.enabling;
+        const g = gen, code = lobby.code;
+        V.enabling = (async () => {
+          let stream = null;
+          try {
+            stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }, video: false });
+          } catch (e) { stream = null; }                                   // denied / no mic -> voice off
+          V.enabling = null;
+          if (!stream) return false;
+          if (g !== gen || !lobby || lobby.kind !== VOICE_ROOM_ONLY || lobby.code !== code) {   // left the room while asking
+            for (const t of stream.getTracks()) safeCall(() => t.stop());
+            return false;
+          }
+          for (const t of stream.getAudioTracks()) t.enabled = false;      // push-to-talk: silent until setTalking(true)
+          V.mic = stream; V.enabled = true; V.room = code; V.talking = false;
+          announce(true);
+          ev.emit('voice', { enabled: true });
+          voiceTick();
+          return true;
+        })();
+        return await V.enabling;
+      } catch (e) { V.enabling = null; return false; }
+    },
+    disable() { safeCall(voiceShutdown); },
+    setTalking(on) {
+      try {
+        on = !!on;
+        if (!V.enabled || !V.mic || !inVoiceRoom()) { V.talking = false; return false; }
+        for (const t of V.mic.getAudioTracks()) t.enabled = on;
+        if (on === V.talking) return true;
+        V.talking = on;
+        if (on) { V.speaking.add(net.id); } else V.speaking.delete(net.id);
+        send('_vt', { on }); V.lastTalkSend = now();
+        return true;
+      } catch (e) { return false; }
+    },
+    mute(id, on = true) {
+      if (typeof id !== 'string') return;
+      if (on) V.muted.add(id); else V.muted.delete(id);
+      applyMute(id);
+    },
+    muteAll(on = true) {
+      V.allMuted = !!on;
+      for (const id of new Set([...V.calls.keys(), ...others.keys()])) applyMute(id);
+    },
+    isMuted(id) { return V.allMuted || V.muted.has(id); },
+  };
+  net.voice = voice;
 
   // ---------------- heartbeat ----------------
   setInterval(() => {
@@ -667,6 +919,7 @@ export function createNet(opts = {}) {
 
   // leave cleanly so others notice right away and the lobby id is freed quickly
   safeCall(() => addEventListener('pagehide', () => {
+    safeCall(voiceShutdown);
     for (const [, c] of clients) safeCall(() => c.conn.close());
     safeCall(() => hostConn && hostConn.close());
     safeCall(() => hostPeer && hostPeer.destroy());
@@ -685,8 +938,49 @@ export function createNet(opts = {}) {
 const SWORD_LEN = [0.8, 0.85, 0.9, 0.95, 1.0, 1.1];
 const TABARD = ['#d63a3a', '#2f7de1', '#2fb55a', '#e1a12f', '#8e4fd6', '#1fb8b0', '#e0569a', '#6b7a8f'];
 
-export function createAvatars(THREE, scene, swordColors = []) {
+// createAvatars(THREE, scene, swordColors, { envMap, gear }?)   (both optional)
+// avatars.update(others, myMap, camera, dt, speaking? /* Set of ids, e.g. net.voice.speaking */)
+// state.ar = [helmetTier, chestTier, legsTier] -> armour from gear.buildArmorAvatar (cached per tier combo).
+// A speaker icon floats over players who are talking (others.get(id).speaking or the `speaking` set).
+export function createAvatars(THREE, scene, swordColors = [], aopts = {}) {
   const avs = new Map();
+  // armour models come from gear.js (loaded softly: avatars work without it)
+  let gear = aopts.gear && typeof aopts.gear.buildArmorAvatar === 'function' ? aopts.gear : null;   // { gear } option = already-imported module
+  if (!gear) import('./gear.js').then(m => { if (m && typeof m.buildArmorAvatar === 'function') gear = m; }).catch(() => {});
+  const armorCache = new Map();                        // 'h,c,l' -> { helmet, chest, legs } templates (or null = failed)
+  function armorTemplate(key, tiers) {
+    if (armorCache.has(key)) return armorCache.get(key);
+    let t = null;
+    try {
+      const env = aopts.envMap || scene.environment || null;
+      const r = gear.buildArmorAvatar(THREE, { helmet: tiers[0], chest: tiers[1], legs: tiers[2] }, env);
+      if (r && (r.helmet || r.chest || r.legs)) {
+        t = r;
+        for (const k of ['helmet', 'chest', 'legs']) {
+          let n = 0;
+          if (r[k] && r[k].isObject3D) r[k].traverse(o => { if (o.isMesh) { o.castShadow = true; n++; } });
+          if (!n) r[k] = null;                       // empty piece -> keep the plain knight part
+        }
+      }
+    } catch (e) { console.warn('[net] armour build failed', e); t = null; }
+    armorCache.set(key, t);
+    return t;
+  }
+  // speaker icon (one shared texture/material)
+  const spk = (() => {
+    const cv = document.createElement('canvas'); cv.width = cv.height = 128;
+    const g = cv.getContext('2d');
+    g.fillStyle = 'rgba(25,150,70,0.92)'; g.beginPath(); g.arc(64, 64, 60, 0, Math.PI * 2); g.fill();
+    g.lineWidth = 6; g.strokeStyle = '#ffffff'; g.stroke();
+    g.fillStyle = '#ffffff';
+    g.beginPath(); g.moveTo(26, 50); g.lineTo(44, 50); g.lineTo(66, 30); g.lineTo(66, 98); g.lineTo(44, 78); g.lineTo(26, 78); g.closePath(); g.fill();
+    g.strokeStyle = '#ffffff'; g.lineCap = 'round'; g.lineWidth = 8;
+    g.beginPath(); g.arc(68, 64, 16, -0.9, 0.9); g.stroke();
+    g.beginPath(); g.arc(68, 64, 32, -0.85, 0.85); g.stroke();
+    const tex = new THREE.CanvasTexture(cv); tex.colorSpace = THREE.SRGBColorSpace;
+    return new THREE.SpriteMaterial({ map: tex, transparent: true, depthWrite: false, depthTest: false, fog: false });
+  })();
+  let clock = 0;
   const steel = new THREE.MeshStandardMaterial({ color: '#c9cfd6', metalness: 0.35, roughness: 0.38 });
   const dark = new THREE.MeshStandardMaterial({ color: '#15171c', roughness: 0.8 });
   const grip = new THREE.MeshStandardMaterial({ color: '#3a2414', roughness: 0.9 });
@@ -748,9 +1042,12 @@ export function createAvatars(THREE, scene, swordColors = []) {
     tex.minFilter = THREE.LinearFilter; tex.generateMipmaps = false;
     const tag = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthWrite: false, fog: false }));
     tag.scale.set(0.96, 0.18, 1); root.add(tag);
+    const talk = new THREE.Sprite(spk.clone()); talk.scale.set(0.22, 0.22, 1); talk.visible = false; talk.renderOrder = 10; root.add(talk);
+    const hips = new THREE.Group(); root.add(hips);   // legs armour origin
     scene.add(root);
     return {
-      root, head, body, legs, lh, right, sword, blade, tip, tag, cv, tex,
+      root, head, body, legs, lh, right, sword, blade, tip, tag, cv, tex, talk, hips,
+      helm, visor, crest, torso, arKey: '', arParts: [],
       tagText: '', tier: -1, init: false,
       h: new THREE.Vector3(), hq: new THREE.Quaternion(), l: new THREE.Vector3(), r: new THREE.Vector3(), rq: new THREE.Quaternion(),
       yaw: 0,
@@ -772,13 +1069,34 @@ export function createAvatars(THREE, scene, swordColors = []) {
   }
   function dispose(a) {
     scene.remove(a.root);
-    a.tex.dispose(); a.tag.material.dispose();
+    a.tex.dispose(); a.tag.material.dispose(); a.talk.material.dispose();
   }
   const setV = (v, arr) => { if (Array.isArray(arr) && arr.length >= 3) v.set(+arr[0] || 0, +arr[1] || 0, +arr[2] || 0); return v; };
   const setQ = (q, arr) => { if (Array.isArray(arr) && arr.length >= 4) { q.set(+arr[0] || 0, +arr[1] || 0, +arr[2] || 0, +arr[3]); if (!isFinite(q.w)) q.set(0, 0, 0, 1); q.normalize(); } return q; };
 
-  function update(others, myMap, camera, dt = 1 / 60) {
+  // put armour pieces on (or take them off); tier 0 = none -> the plain knight look
+  function setArmor(a, ar) {
+    const tiers = Array.isArray(ar) && gear ? [0, 1, 2].map(i => Math.max(0, Math.min(9, Math.round(+ar[i] || 0)))) : null;
+    const key = tiers ? tiers.join(',') : '';
+    if (key === a.arKey) return;
+    a.arKey = key;
+    for (const o of a.arParts) if (o.parent) o.parent.remove(o);
+    a.arParts = [];
+    let hasH = false, hasC = false, hasL = false;
+    const t = tiers && tiers.some(x => x > 0) ? armorTemplate(key, tiers) : null;
+    if (t) {
+      if (t.helmet && tiers[0] > 0) { const o = t.helmet.clone(true); a.head.add(o); a.arParts.push(o); hasH = true; }
+      if (t.chest && tiers[1] > 0) { const o = t.chest.clone(true); o.position.y = -0.35; a.body.add(o); a.arParts.push(o); hasC = true; }
+      if (t.legs && tiers[2] > 0) { const o = t.legs.clone(true); a.hips.add(o); a.arParts.push(o); hasL = true; }
+    }
+    a.helm.visible = a.visor.visible = a.crest.visible = !hasH;
+    a.torso.visible = !hasC;
+    a.hasLegArmor = hasL;
+  }
+
+  function update(others, myMap, camera, dt = 1 / 60, speaking = null) {
     if (camera) camera.getWorldPosition(camPos);
+    clock += Math.min(dt, 0.1);
     const k = 1 - Math.exp(-Math.min(dt, 0.1) * 14);
     for (const [id, a] of avs) if (!others || !others.has(id)) { dispose(a); avs.delete(id); }
     if (!others) return;
@@ -809,7 +1127,15 @@ export function createAvatars(THREE, scene, swordColors = []) {
       a.body.position.copy(a.h); a.body.quaternion.setFromAxisAngle(yAxis, yaw);
       const legTop = Math.max(0.15, a.h.y - 0.84);
       a.legs.position.set(a.h.x, 0, a.h.z); a.legs.scale.set(1, legTop, 1); a.legs.rotation.y = yaw;
-      a.legs.visible = a.h.y > 0.9;
+      a.legs.visible = a.h.y > 0.9 && !a.hasLegArmor;
+      // armour (hips follow the head like the leg column does)
+      if (s.ar !== undefined || a.arKey) setArmor(a, s.ar);
+      if (a.hasLegArmor) {
+        const hipY = Math.max(0.3, a.h.y - 0.7);
+        a.hips.position.set(a.h.x, Math.min(hipY, 0.95), a.h.z); a.hips.rotation.set(0, yaw, 0);
+        a.hips.scale.setScalar(1).y = Math.min(1, hipY / 0.95);
+        a.hips.visible = a.h.y > 0.9;
+      }
       // hands + sword
       a.lh.position.copy(a.l); a.lh.quaternion.setFromAxisAngle(yAxis, yaw);
       a.right.position.copy(a.r); a.right.quaternion.copy(a.rq);
@@ -825,10 +1151,19 @@ export function createAvatars(THREE, scene, swordColors = []) {
       if (text !== a.tagText) drawTag(a, text);
       a.tag.position.set(a.h.x, a.h.y + 0.42, a.h.z);
       a.tag.visible = !camera || camPos.distanceTo(a.h) < 40;
+      // speaker icon over players who are talking (voice chat)
+      const talking = !!(o.speaking || (speaking && speaking.has && speaking.has(id)));
+      a.talk.visible = talking && a.tag.visible;
+      if (talking) {
+        const pulse = 0.2 + 0.035 * Math.sin(clock * 14 + (a.h.x * 3));
+        a.talk.scale.set(pulse, pulse, 1);
+        a.talk.position.set(a.h.x, a.h.y + 0.68, a.h.z);
+        a.talk.material.opacity = o.voiceMuted ? 0.35 : 1;
+      }
     }
   }
   function clear() { for (const [, a] of avs) dispose(a); avs.clear(); }
-  return { update, clear, get count() { return avs.size; }, avatars: avs };
+  return { update, clear, get count() { return avs.size; }, avatars: avs, get gearLoaded() { return !!gear; } };
 }
 
 // merge non-indexed/indexed BufferGeometries that share position/normal/uv (no addons import needed)

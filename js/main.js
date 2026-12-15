@@ -5,6 +5,12 @@ import { smoothTex, makeMat, seeded, planksTex, stoneTilesTex, grassTex, pathTex
 import { buildDesert, buildSnow, buildVolcano, MAP_MONSTERS, MAP_LOOT } from './maps.js';
 import { BOSSES, BOSS_EXTRA_LOOT } from './bosses.js';
 import { createNet, createAvatars } from './net.js';
+import { PELTS, ANIMALS, HORSES, NPC_LINES, buildNPC, createWildlife } from './creatures.js';
+import { MATERIALS, PELT_TRADES, SWORDS as GEAR_SWORDS, ARMOR, MAX_UPGRADE, upgradeCost, upgradeBonus, makeEnv, buildSword as gearSword, buildArmorFP, weakPoints, stabTest, armorDef } from './gear.js';
+import * as GEAR from './gear.js';
+import { createAudio } from './audio.js';
+import { createQuests } from './quests.js';
+import { playIntro } from './intro.js';
 
 const $ = id => document.getElementById(id);
 const mat = makeMat(THREE);
@@ -120,6 +126,7 @@ function setSky(skyHex, sunHex) {
 }
 
 // ---------- small environment map (only for shiny things: swords, coins, loot) ----------
+let GEAR_ENV = null;
 const envTex = (() => {
   const c = document.createElement('canvas'); c.width = 128; c.height = 64; const g = c.getContext('2d');
   const grd = g.createLinearGradient(0, 0, 0, 64);
@@ -213,6 +220,9 @@ const MA = { x: -79.5, z: 0.5 * S, r: 19.5 };   // monster arena
 const BA = { x: 14, z: 43, r: 17 };              // boss arena
 const BR = { x0: -62, x1: -40.4, z: 0.5 * S, hw: 1.25 };       // bridge to the monster arena (along x)
 const BB = { x: 14, z0: 15, z1: 28.6, hw: 1.25 };              // bridge to the boss arena (along z)
+const PVP = { x: 14, z: -41, r: 15 };                           // PvP arena (south): anyone inside can fight
+const PB = { x: 14, z0: -28.4, z1: -15, hw: 1.25 };             // bridge to the PvP arena
+const QUEST_SPOT = { x: 31, z: 6.6, rotY: Math.PI };            // quest board by the plaza
 const outline = [
   [-9.03, 12.01], [-6, 8.98], [-6, 10], [25, 10], [28, 7], [28, -7], [25, -10],
   [-6, -10], [-6, -8.98], [-9.03, -12.01], [-18.97, -12.01], [-26.01, -4.97],
@@ -488,10 +498,13 @@ function buildIsland() {
   // bridges + arenas
   buildBridge(root, -41.0, BR.z, -60.4, BR.z);
   buildBridge(root, BB.x, BB.z0 + 0.4, BB.x, BB.z1 - 0.8);
+  buildBridge(root, PB.x, PB.z1 - 0.4, PB.x, PB.z0 + 0.8);
   const stoneMats = ['#b0aeb4', '#a09ea4', '#bcbabf', '#95939a'].map(c => tmat(c, brickTex));
   colliders.push(...buildArena(root, MA, { R: TR, rockMat: cliffRock, floorTex: stoneFloorTex, sideTex: dirtTex, rings: [[5.5, 6.3, '#6e5b45'], [11.5, 12.1, '#8a7354']], gateAngle: 0, blocks: 40, wallH: 2.7, wallMats: stoneMats, pillarMat: tmat('#a3a1a8', stoneTex), capMat: tmat('#7f7e84', stoneTex) }));
   const darkMats = ['#7d7782', '#716b76', '#8a848e', '#66606b'].map(c => tmat(c, brickTex));
   colliders.push(...buildArena(root, BA, { R: TR, rockMat: cliffRock, floorTex: bossFloorTex, sideTex: stoneSideTex, rings: [[4, 4.8, '#7a1f1f'], [9.5, 10.1, '#6b6661']], gateAngle: -Math.PI / 2, blocks: 36, wallH: 3.4, wallMats: darkMats, pillarMat: tmat('#77717e', stoneTex), capMat: tmat('#55505c', stoneTex), banner: '#b3261e' }));
+  const pvpMats = ['#7a5a5a', '#6e4f50', '#86605f', '#5f4445'].map(c => tmat(c, brickTex));
+  colliders.push(...buildArena(root, PVP, { R: TR, rockMat: cliffRock, floorTex: bossFloorTex, sideTex: stoneSideTex, rings: [[3, 3.6, '#2a2a2a'], [8, 8.6, '#8a1f1f']], gateAngle: Math.PI / 2, blocks: 36, wallH: 3.0, wallMats: pvpMats, pillarMat: tmat('#6e5558', stoneTex), capMat: tmat('#4a3a3c', stoneTex), banner: '#1f1f1f' }));
   // a few boulders inside the monster arena
   for (let k = 0; k < 6; k++) { const a = 0.6 + k * (Math.PI * 2 - 1.2) / 5, r = 14.5 + Math.random() * 1.5; rock(MA.x + Math.cos(a) * r, MA.z + Math.sin(a) * r, 0.8 + Math.random() * 0.6); }
   // clouds
@@ -519,7 +532,15 @@ function buildIsland() {
     if (z > BB.z0 && z < BB.z1 && Math.abs(x - BB.x) < BB.hw) return true;
     if (Math.hypot(x - MA.x, z - MA.z) < MA.r - 1.6) return true;
     if (Math.hypot(x - BA.x, z - BA.z) < BA.r - 1.6) return true;
+    if (z > PB.z0 && z < PB.z1 && Math.abs(x - PB.x) < PB.hw) return true;
+    if (Math.hypot(x - PVP.x, z - PVP.z) < PVP.r - 1.6) return true;
     return insideIsland(x, z, 0.35);
+  };
+  // what the ground is made of (for footstep sounds)
+  const surfaceAt = (x, z) => {
+    if ((x > BR.x0 && x < -40.4 && Math.abs(z - BR.z) < 2) || (Math.abs(x - BB.x) < 2 && z > 15.5 && z < BB.z1) || (Math.abs(x - PB.x) < 2 && z < -15.5 && z > PB.z0)) return 'wood';
+    if (Math.hypot(x - MA.x, z - MA.z) < MA.r || Math.hypot(x - BA.x, z - BA.z) < BA.r || Math.hypot(x - PVP.x, z - PVP.z) < PVP.r) return 'stone';
+    return distToPath(x, z) < 2.0 ? 'dirt' : 'grass';
   };
   return {
     id: 'island', name: 'Island', unlockLevel: 1, sky: '#9fd4ff', fog: [120, 320], center: { x: -15, z: 8 },
@@ -532,6 +553,7 @@ function buildIsland() {
     bossArena: { x: BA.x, z: BA.z, r: BA.r - 1.2 },
     bossAltar: { x: BA.x - 4.5, z: BA.z - 9.5, rotY: Math.PI },
     portal,
+    surfaceAt,
     extra: { traderStall, smithStall, KIOSK },
   };
 }
@@ -539,16 +561,12 @@ function buildIsland() {
 // =====================================================================
 //  SWORDS, LOOT, MONSTERS
 // =====================================================================
-const SWORDS = [
-  { name: 'Wooden Sword', dmg: 10, price: 0, blade: '#a0703f', metal: 0, rough: 0.9, len: 0.8, glow: 0, guard: '#5a341b' },
-  { name: 'Iron Sword', dmg: 18, price: 25, blade: '#a7adb4', metal: 0.6, rough: 0.45, len: 0.85, glow: 0, guard: '#55585e' },
-  { name: 'Steel Sword', dmg: 28, price: 75, blade: '#dfe6ee', metal: 0.85, rough: 0.25, len: 0.9, glow: 0, guard: '#3b4a5e' },
-  { name: 'Gold Sword', dmg: 42, price: 175, blade: '#ffcc33', metal: 0.9, rough: 0.25, len: 0.95, glow: 0.1, guard: '#8a5a00' },
-  { name: 'Ruby Sword', dmg: 60, price: 350, blade: '#e0115f', metal: 0.3, rough: 0.3, len: 1.0, glow: 0.45, guard: '#ffcc33' },
-  { name: 'Legend Sword', dmg: 90, price: 700, blade: '#7df9ff', metal: 0.2, rough: 0.2, len: 1.1, glow: 1.6, guard: '#ffcc33' },
-];
-const POTIONS = [{ name: 'Small Potion', heal: 40 }, { name: 'Big Potion', heal: 100 }];
-const MAX_POTIONS = 9;
+const SWORDS = GEAR_SWORDS;
+const MAX_MED = 6;                                  // medicine you can carry (like elixirs)
+const MED_PRICE = 20, MED_HEAL = 0.5;               // heals half your max health over 1.2 s
+const PELT = Object.fromEntries((PELTS || []).map(p => [p.id, p]));
+const MAT = Object.fromEntries((MATERIALS || []).map(m => [m.id, m]));
+const ARMOR_KINDS = ['helmet', 'chest', 'legs'];
 const ISLAND_LOOT = [
   { id: 'goo', name: 'Slime Goo', value: 4, color: '#6fe36a', rare: 0, map: 'island' },
   { id: 'bone', name: 'Bone', value: 6, color: '#efe6d2', rare: 0, map: 'island' },
@@ -635,7 +653,11 @@ const maxHP = () => 100 + 2 * (st.level - 1);
 
 // ---------- save / load ----------
 const SAVE_KEY = 'swordslash27_save_v1';
-const st = { coins: 0, owned: SWORDS.map((_, i) => i === 0), eq: 0, pots: [0, 0], hp: 100, items: {}, xp: 0, level: 1, map: 'island', name: '' };
+const st = { coins: 0, owned: SWORDS.map((_, i) => i === 0), eq: 0, med: 2, hp: 100, items: {}, xp: 0, level: 1, map: 'island', name: '',
+  pelts: {}, mats: {}, armor: { helmet: 0, chest: 0, legs: 0 }, ownedArmor: { helmet: [true], chest: [true], legs: [true] },
+  up: { sword: {}, helmet: {}, chest: {}, legs: {} }, saddle: false, bag: 0 };
+for (const p of PELTS || []) st.pelts[p.id] = 0;
+for (const m of MATERIALS || []) st.mats[m.id] = 0;
 for (const it of ITEMS) st.items[it.id] = 0;
 try {
   const d = JSON.parse(localStorage.getItem(SAVE_KEY) || 'null');
@@ -643,7 +665,17 @@ try {
     if (Number.isFinite(d.coins)) st.coins = Math.max(0, Math.floor(d.coins));
     if (Array.isArray(d.owned)) SWORDS.forEach((_, i) => { st.owned[i] = i === 0 || !!d.owned[i]; });
     if (Number.isInteger(d.eq) && st.owned[d.eq]) st.eq = d.eq;
-    if (Array.isArray(d.pots)) st.pots = [0, 1].map(i => Math.max(0, Math.min(MAX_POTIONS, d.pots[i] | 0)));
+    if (Array.isArray(d.pots)) st.med = Math.min(MAX_MED, (d.pots[0] | 0) + 2 * (d.pots[1] | 0));   // old potions become medicine
+    if (Number.isInteger(d.med)) st.med = Math.max(0, Math.min(MAX_MED, d.med));
+    const num = (o, k) => Math.max(0, (o && o[k]) | 0);
+    if (d.pelts) for (const k in st.pelts) st.pelts[k] = num(d.pelts, k);
+    if (d.mats) for (const k in st.mats) st.mats[k] = num(d.mats, k);
+    for (const k of ARMOR_KINDS) {
+      if (d.ownedArmor && Array.isArray(d.ownedArmor[k])) st.ownedArmor[k] = ARMOR[k].map((_, i) => i === 0 || !!d.ownedArmor[k][i]);
+      if (d.armor && Number.isInteger(d.armor[k]) && st.ownedArmor[k][d.armor[k]]) st.armor[k] = d.armor[k];
+    }
+    if (d.up) for (const k of ['sword', ...ARMOR_KINDS]) if (d.up[k]) for (const i in d.up[k]) st.up[k][i] = Math.max(0, Math.min(MAX_UPGRADE, d.up[k][i] | 0));
+    st.saddle = !!d.saddle; st.bag = Math.max(0, Math.min(3, d.bag | 0));
     if (Number.isInteger(d.level) && d.level >= 1) st.level = Math.min(99, d.level);
     if (Number.isFinite(d.xp) && d.xp >= 0) st.xp = Math.floor(d.xp);
     if (Number.isFinite(d.hp) && d.hp > 0) st.hp = Math.min(maxHP(), d.hp);
@@ -655,10 +687,29 @@ try {
 if (!st.name) st.name = 'Knight ' + String(1000 + Math.floor(Math.random() * 9000));
 let saveDirty = false, saveTimer = 0, uiDirty = true;
 function save() {
-  try { localStorage.setItem(SAVE_KEY, JSON.stringify({ coins: st.coins, owned: st.owned, eq: st.eq, pots: st.pots, hp: Math.ceil(st.hp), items: st.items, xp: st.xp, level: st.level, map: st.map, name: st.name })); } catch (e) {}
+  try { localStorage.setItem(SAVE_KEY, JSON.stringify({ coins: st.coins, owned: st.owned, eq: st.eq, med: st.med, hp: Math.ceil(st.hp), items: st.items, xp: st.xp, level: st.level, map: st.map, name: st.name, pelts: st.pelts, mats: st.mats, armor: st.armor, ownedArmor: st.ownedArmor, up: st.up, saddle: st.saddle, bag: st.bag })); } catch (e) {}
   saveDirty = false;
 }
 function changed() { saveDirty = true; uiDirty = true; }
+// ---------- bag (limited weight) ----------
+const lootWeight = it => 1 + (it.rare || 0) * 0.5;
+function bagWeight() {
+  let w = st.med * 0.5;
+  for (const it of ITEMS) w += (st.items[it.id] || 0) * lootWeight(it);
+  for (const k in st.pelts) w += st.pelts[k] * (PELT[k]?.weight || 1);
+  for (const k in st.mats) w += st.mats[k] * (MAT[k]?.weight || 1);
+  return Math.round(w * 10) / 10;
+}
+const bagMax = () => 30 + 15 * st.bag;
+const bagFits = w => bagWeight() + w <= bagMax() + 1e-6;
+// ---------- gear helpers ----------
+const swordLvl = (i = st.eq) => st.up.sword[i] || 0;
+const swordDmg = () => Math.round(SWORDS[st.eq].dmg * upgradeBonus('sword', swordLvl()));
+const armorLevels = () => ({ helmet: st.up.helmet[st.armor.helmet] || 0, chest: st.up.chest[st.armor.chest] || 0, legs: st.up.legs[st.armor.legs] || 0 });
+const myDef = () => { try { return Math.max(0, Math.min(0.8, armorDef(st.armor, armorLevels()) || 0)); } catch (e) { return 0; } };
+const hasMats = (mats = {}) => Object.entries(mats).every(([k, n]) => (st.mats[k] || 0) >= n);
+const matsText = (mats = {}) => Object.entries(mats).map(([k, n]) => `${n} ${MAT[k]?.name || k}`).join(', ');
+const payMats = (mats = {}) => { for (const [k, n] of Object.entries(mats)) st.mats[k] -= n; };
 addEventListener('pagehide', save);
 document.addEventListener('visibilitychange', () => { if (document.hidden) save(); });
 
@@ -704,34 +755,15 @@ const swordObj = new THREE.Group(); swordHolder.add(swordObj);
 let bladeBase = 0.14, bladeTip = 1;
 let bladeGlow = null;
 function buildSword() {
-  swordObj.traverse(o => { if (o.isMesh) { o.geometry.dispose(); o.material.dispose(); } });
+  swordObj.traverse(o => { if (o.isMesh) { o.geometry.dispose(); [].concat(o.material).forEach(m => m.dispose && m.dispose()); } });
   swordObj.clear(); bladeGlow = null;
-  const s = SWORDS[st.eq], wood = st.eq === 0;
-  // shiny tiers reflect a little sky (env map) so metal actually looks like metal
-  const bladeMat = new THREE.MeshStandardMaterial({ color: s.blade, metalness: wood ? 0 : Math.max(s.metal, 0.35), roughness: wood ? 0.85 : Math.min(s.rough, 0.35), flatShading: true,
-    envMap: wood ? null : envTex, envMapIntensity: wood ? 0 : 1.2, map: wood ? GRAIN_TEX : null,
-    emissive: s.glow ? s.blade : '#000000', emissiveIntensity: Math.min(0.75, s.glow * 0.5) });
-  const gripMat = new THREE.MeshStandardMaterial({ color: '#7a5034', roughness: 0.9, map: GRAIN_TEX });
-  const guardMat = new THREE.MeshStandardMaterial({ color: s.guard, metalness: wood ? 0.1 : 0.85, roughness: 0.3, envMap: envTex, envMapIntensity: 1 });
-  const add = (geo, m, y) => { const o = new THREE.Mesh(geo, m); o.position.y = y; o.castShadow = true; swordObj.add(o); return o; };
-  add(new THREE.CylinderGeometry(0.022, 0.026, 0.2, 10), gripMat, 0);
-  add(new THREE.SphereGeometry(0.035, 10, 8), guardMat, -0.115);
-  const guard = new THREE.CylinderGeometry(0.024, 0.02, 0.26, 6); guard.rotateZ(Math.PI / 2); guard.scale(1, 0.8, 1.3);
-  add(guard, guardMat, 0.12);
-  // blade with a centre ridge (diamond cross-section) so light glints along it
-  const bladeGeo = new THREE.CylinderGeometry(0.03, 0.032, s.len, 4, 1); bladeGeo.rotateY(Math.PI / 4); bladeGeo.scale(1.414, 1, 0.38);
-  add(bladeGeo, bladeMat, 0.14 + s.len / 2);
-  const tipGeo = new THREE.ConeGeometry(0.03, 0.1, 4); tipGeo.rotateY(Math.PI / 4); tipGeo.scale(1.414, 1, 0.38);
-  add(tipGeo, bladeMat, 0.14 + s.len + 0.05);
-  if (st.eq >= 4) add(new THREE.OctahedronGeometry(0.03, 0), new THREE.MeshStandardMaterial({ color: st.eq === 5 ? '#7df9ff' : '#ff2a6d', emissive: st.eq === 5 ? '#7df9ff' : '#ff2a6d', emissiveIntensity: 1.2 }), 0.12).position.z = 0.03;
-  if (st.eq >= 4) {
-    // magic glow around the blade (Ruby + Legend)
-    const gg = new THREE.BoxGeometry(0.085, s.len + 0.12, 0.05);
-    bladeGlow = new THREE.Mesh(gg, new THREE.MeshBasicMaterial({ color: s.blade, transparent: true, opacity: st.eq === 5 ? 0.2 : 0.12, blending: THREE.AdditiveBlending, depthWrite: false, fog: false }));
-    bladeGlow.position.y = 0.14 + s.len / 2 + 0.03; swordObj.add(bladeGlow);
-  }
-  bladeBase = 0.14; bladeTip = 0.14 + s.len + 0.1;
-  trailCol.set(st.eq === 0 ? '#5a4a3a' : st.eq >= 4 ? s.blade : '#9aa6b8');
+  const s = SWORDS[st.eq];
+  try {
+    const r = gearSword(THREE, st.eq, swordLvl(), GEAR_ENV || envTex);
+    swordObj.add(r.group); bladeBase = r.bladeBase; bladeTip = r.bladeTip;
+    r.group.traverse(o => { if (o.isMesh) o.castShadow = true; });
+  } catch (e) { console.error('sword build', e); bladeBase = 0.14; bladeTip = 1; }
+  trailCol.set(st.eq === 0 ? '#5a4a3a' : (s.glow || 0) > 0.3 ? s.blade : '#9aa6b8');
 }
 // ---------- swing trail (one dynamic ribbon, additive) ----------
 const TRAIL_N = 14;
@@ -855,16 +887,20 @@ function drawUI() {
   const MH = maxHP(), hp = Math.ceil(st.hp), sw = SWORDS[st.eq], need = xpNeed(st.level), boss = bossHudInfo();
   const lob = lobbyLabel(), lc = lootCount(), lv = lootValue();
   // computer HUD (DOM) — only touched when something changed
-  const dk = [hp, MH, st.level, st.xp, st.coins, st.eq, st.pots.join(), lc, lv, lob, boss ? boss.name + Math.round(boss.hp) : ''].join('|');
+  const bw = bagWeight(), bm = bagMax(), night = nightAmt > 0.5, qReady = quests.list().filter(q => q.done && !q.claimed).length, pvp = cur && head ? inPvp() : false;
+  const dk = [hp, MH, st.level, st.xp, st.coins, st.eq, swordLvl(), st.med, lc, lv, lob, bw, night, qReady, pvp, talking, !!riding, boss ? boss.name + Math.round(boss.hp) : ''].join('|');
   if (dk !== _domKey) {
     _domKey = dk;
     $('hpfill').style.width = (hp / MH * 100) + '%';
     $('hpTxt').textContent = `❤ ${hp} / ${MH}`;
     $('lvlTxt').textContent = `⭐ Level ${st.level}`; $('xpfill').style.width = (st.xp / need * 100) + '%'; $('xpTxt').textContent = `${st.xp} / ${need} XP`;
     $('coinTxt').textContent = `🪙 ${st.coins} coins`;
-    $('swordTxt').innerHTML = `⚔ <span style="color:${sw.blade}">${sw.name}</span> (${sw.dmg} dmg)`;
-    $('potTxt').textContent = `🧪 ${st.pots[0]} small · ${st.pots[1]} big  (Q to drink)`;
-    $('lootTxt').textContent = `🎒 ${lc} loot (worth ${lv})`;
+    $('swordTxt').innerHTML = `⚔ <span style="color:${sw.blade}">${sw.name}</span> ${'★'.repeat(swordLvl())} (${swordDmg()} dmg)`;
+    $('potTxt').textContent = `💊 ${st.med} / ${MAX_MED} medicine  (Q to heal)`;
+    $('lootTxt').textContent = `🎒 Bag ${bw} / ${bm}${bw >= bm ? ' — FULL' : ''}`;
+    $('lobbyTxt').style.color = ''; 
+    $('timeTxt').textContent = `${night ? '🌙 Night' : '☀ Day'}${pvp ? ' · ⚔ PvP ARENA' : ''}${riding ? ' · 🐎 Riding (F to get off)' : ''}${talking ? ' · 🎤 Talking' : ''}`;
+    $('questTxt').textContent = qReady ? `📜 ${qReady} quest reward${qReady > 1 ? 's' : ''} to claim!` : '';
     $('lobbyTxt').textContent = `🌐 ${lob} · ${st.name}`;
     const bb = $('bossbar');
     if (boss) { bb.style.display = 'block'; $('bossName').textContent = boss.name; $('bossFill').style.width = (boss.hp / boss.max * 100) + '%'; } else bb.style.display = 'none';
@@ -885,15 +921,16 @@ function drawUI() {
   bar(g, 110, 70, 504, 20, st.xp / need, '#8fd0ff', '#2f8de0', '#1d2a40');
   coinIcon(g, 46, 122, 17); g.textAlign = 'left'; g.fillStyle = '#ffe08a'; g.font = 'bold 30px system-ui,sans-serif'; g.fillText(String(st.coins), 72, 123);
   g.fillStyle = sw.blade; roundRect(g, 230, 108, 10, 28, 4); g.fill(); g.fillStyle = '#fff'; g.font = 'bold 26px system-ui,sans-serif'; g.fillText(sw.name, 250, 123);
-  g.fillStyle = '#ff8a9c'; g.font = 'bold 24px system-ui,sans-serif'; g.fillText(`🧪 ${st.pots[0]} + ${st.pots[1]} big`, 30, 162);
-  g.fillStyle = '#9ad7ff'; g.fillText(`🎒 ${lc} (${lv})`, 360, 162);
+  g.fillStyle = '#ff8a9c'; g.font = 'bold 24px system-ui,sans-serif'; g.fillText(`💊 ${st.med} medicine`, 30, 162);
+  g.fillStyle = bw >= bm ? '#ff8a7a' : '#9ad7ff'; g.fillText(`🎒 ${bw}/${bm}`, 250, 162);
+  g.fillStyle = night ? '#a8b8ff' : '#ffe08a'; g.fillText(`${night ? '🌙' : '☀'}${pvp ? ' ⚔PvP' : ''}${talking ? ' 🎤' : ''}${qReady ? ' 📜' + qReady : ''}`, 440, 162);
   if (boss) {
     g.fillStyle = '#ffd27a'; g.font = 'bold 22px system-ui,sans-serif'; g.fillText(boss.name, 30, 200);
     bar(g, 230, 188, 384, 24, boss.hp / boss.max, '#d36bff', '#7a1fc1', '#2a0e10');
   } else { g.fillStyle = '#93a0b8'; g.font = '20px system-ui,sans-serif'; g.fillText(`${lob} · ${st.name}`, 30, 200); }
   g.textAlign = 'center';
   if (msgT > 0) { g.fillStyle = '#ffe9a8'; g.font = 'bold 26px system-ui,sans-serif'; g.fillText(msgText, 320, 255); }
-  else { g.fillStyle = flying ? '#7df9ff' : '#93a0b8'; g.font = '20px system-ui,sans-serif'; g.fillText(flying ? 'FLY MODE · left stick fly · right stick up/down · trigger fast' : 'X / A: drink potion', 320, 255); }
+  else { g.fillStyle = flying ? '#7df9ff' : '#93a0b8'; g.font = '20px system-ui,sans-serif'; g.fillText(flying ? 'FLY MODE · left stick fly · right stick up/down · trigger fast' : riding ? 'Y: get off the horse · swing arms to gallop' : 'X/A: heal · Y: ride horse · B: talk (rooms)', 320, 255); }
   hudTex.needsUpdate = true;
 }
 
@@ -935,109 +972,265 @@ function footer(g, b, text) {
 }
 function boardFront(info, dist, y) { const off = new THREE.Vector3(0, y, dist).applyAxisAngle(Yaxis, info.rotY); return [info.x + off.x, off.y, info.z + off.z]; }
 
-// --- swordsmith
+// ---------- tabbed list boards (blacksmith, trader) ----------
+function tabs(g, b, idxBase, labels, active, y, h, x0 = 24, w = 976) {
+  const tw = (w - (labels.length - 1) * 10) / labels.length, rects = [];
+  labels.forEach((L, i) => {
+    const x = x0 + i * (tw + 10), on = i === active;
+    g.fillStyle = on ? '#c8893f' : b.hover === idxBase + i ? '#7a4f2c' : '#3e2414'; roundRect(g, x, y, tw, h, 10); g.fill();
+    if (b.hover === idxBase + i) { g.strokeStyle = '#ffd27a'; g.lineWidth = 3; g.stroke(); }
+    g.fillStyle = on ? '#2a170c' : '#f3dcb2'; g.font = `bold ${h > 44 ? 30 : 24}px system-ui,sans-serif`; g.textAlign = 'center'; g.fillText(L, x + tw / 2, y + h / 2 + 1);
+    rects.push([x, y, tw, h]);
+  });
+  return rects;
+}
+function costText(g, x, y, coins, mats, afford) {   // right-aligned cost: "120 (coin)  2 Leather, 1 Iron"
+  g.textAlign = 'right'; g.font = 'bold 24px system-ui,sans-serif';
+  const mt = matsText(mats); let rx = x;
+  if (mt) { g.fillStyle = hasMats(mats) ? '#9be89b' : '#ff8a7a'; g.fillText(mt, rx, y); rx -= g.measureText(mt).width + 18; }
+  if (coins) { g.fillStyle = st.coins >= coins ? '#ffe08a' : '#ff6b6b'; g.fillText(String(coins), rx, y); coinIcon(g, rx - g.measureText(String(coins)).width - 18, y, 12); }
+  if (!coins && !mt) { g.fillStyle = '#9be89b'; g.fillText('FREE', rx, y); }
+}
+const stars = n => '★'.repeat(n) + '☆'.repeat(MAX_UPGRADE - n);
+const ROWS_Y = 204, ROW_H = 56, PER_PAGE = 7;
+// --- BLACKSMITH: Buy + Upgrade tabs (swords, helmets, chest, legs, gear)
+const SADDLE = { name: 'Saddle', price: 60, mats: { leather: 4 } };
+const BAG_COST = n => ({ price: 50 * n, mats: { leather: 3 * n } });
 {
-  const s = maps.island.def.extra.smithStall, [x, y, z] = boardFront(s, 1.95, 2.25);
-  makeBoard('island', x, y, z, s.rotY, 2.4, 1024, 560, {
-    coins: true,
-    rects: () => SWORDS.map((_, i) => [24, 92 + i * 66, 976, 66]),
-    key: () => [st.coins, st.eq, st.owned.join()].join(),
+  const s = maps.island.def.extra.smithStall, [x, y, z] = boardFront(s, 1.95, 2.3);
+  const CATS = ['SWORDS', 'HELMETS', 'CHEST', 'LEGS', 'GEAR'];
+  const catKind = c => ['sword', 'helmet', 'chest', 'legs', 'gear'][c];
+  // build the row list for the current tab/category
+  function rows(b) {
+    const k = catKind(b.cat), list = [];
+    if (k === 'gear') {
+      if (b.tab === 0) {
+        list.push({ name: SADDLE.name, sub: 'Lets you ride wild horses', price: SADDLE.price, mats: SADDLE.mats, color: '#8a5a32', state: st.saddle ? 'OWNED' : null,
+          act() { if (st.saddle) return 'You already have a saddle'; if (!pay(SADDLE.price, SADDLE.mats)) return null; st.saddle = true; craftDone('saddle', 'Saddle'); return 'Saddle crafted! Find a wild horse and press F / grip to ride'; } });
+        if (st.bag < 3) { const c = BAG_COST(st.bag + 1); list.push({ name: `Bigger Bag ${st.bag + 1}`, sub: `Carry ${bagMax() + 15} weight`, price: c.price, mats: c.mats, color: '#a0703f',
+          act() { if (!pay(c.price, c.mats)) return null; st.bag++; craftDone('bag', 'Bag'); return `Your bag now holds ${bagMax()}!`; } }); }
+        else list.push({ name: 'Biggest Bag', sub: `Holds ${bagMax()}`, color: '#a0703f', state: 'MAXED' });
+      } else list.push({ name: 'Nothing to upgrade here', sub: 'Upgrade swords and armour in the other tabs', color: '#555', state: '' });
+      return list;
+    }
+    const items = k === 'sword' ? SWORDS : ARMOR[k];
+    items.forEach((it, i) => {
+      if (k !== 'sword' && i === 0) return;   // "no armour"
+      const owned = k === 'sword' ? st.owned[i] : st.ownedArmor[k][i], eq = k === 'sword' ? st.eq === i : st.armor[k] === i;
+      const lvl = (st.up[k][i] || 0);
+      const stat = k === 'sword' ? `Damage ${Math.round(it.dmg * upgradeBonus('sword', lvl))}` : `Armour ${Math.round(((it.def || 0) + upgradeBonus(k, lvl)) * 100)}%`;
+      if (b.tab === 0) {
+        list.push({ name: it.name, sub: stat, price: it.price || 0, mats: it.mats || {}, color: it.blade || it.color || '#999', state: eq ? 'EQUIPPED' : owned ? 'EQUIP' : null,
+          act() {
+            if (owned) { if (k === 'sword') { st.eq = i; buildSword(); } else { st.armor[k] = i; buildFPArmor(); } changed(); return `Equipped ${it.name}`; }
+            if (!pay(it.price || 0, it.mats || {})) return null;
+            if (k === 'sword') { st.owned[i] = true; st.eq = i; buildSword(); } else { st.ownedArmor[k][i] = true; st.armor[k] = i; buildFPArmor(); }
+            craftDone(k, it.name); return `You got the ${it.name}!`;
+          } });
+      } else if (owned) {
+        if (lvl >= MAX_UPGRADE) { list.push({ name: `${it.name}  ${stars(lvl)}`, sub: stat, color: it.blade || it.color, state: 'MAX' }); return; }
+        let c = { coins: 0, mats: {} }; try { c = upgradeCost(k, i, lvl + 1) || c; } catch (e) {}
+        list.push({ name: `${it.name}  ${stars(lvl)}`, sub: `${stat} → level ${lvl + 1}`, price: c.coins || 0, mats: c.mats || {}, color: it.blade || it.color, state: null,
+          act() { if (!pay(c.coins || 0, c.mats || {})) return null; st.up[k][i] = lvl + 1; if (k === 'sword' && st.eq === i) buildSword(); if (k !== 'sword') buildFPArmor();
+            try { quests.event('upgrade', { kind: k }); } catch (e) {} sfx.level(); changed(); save(); return `${it.name} upgraded to level ${lvl + 1}!`; } });
+      }
+    });
+    if (!list.length) list.push({ name: b.tab ? 'Buy something first to upgrade it' : 'Nothing here', sub: '', color: '#555', state: '' });
+    return list;
+  }
+  function pay(coins, mats) {
+    if (st.coins < coins || !hasMats(mats)) { sfx.no(); npcSay('smith', 'poor'); return false; }
+    st.coins -= coins; payMats(mats); return true;
+  }
+  function craftDone(kind, name) { sfx.buy(); npcSay('smith', 'buy'); try { quests.event('craft', { kind }); } catch (e) {} msg(`New: ${name}!`); changed(); save(); }
+  makeBoard('island', x, y, z, s.rotY, 2.4, 1024, 700, {
+    coins: true, tab: 0, cat: 0, page: 0,
+    rects(b) {
+      const r = [...[0, 1].map(i => [24 + i * 493, 82, 483, 52]), ...CATS.map((_, i) => [24 + i * 197.6, 142, 187.6, 46])];
+      const L = rows(b), start = b.page * PER_PAGE;
+      for (let i = 0; i < PER_PAGE; i++) r.push(i < L.length - start ? [24, ROWS_Y + i * ROW_H, 976, ROW_H - 4] : [0, 0, 0, 0]);
+      r.push([24, 600, 120, 44], [880, 600, 120, 44]);
+      return r;
+    },
+    key: b => [b.tab, b.cat, b.page, st.coins, st.eq, st.owned.join(), JSON.stringify(st.armor), JSON.stringify(st.ownedArmor), JSON.stringify(st.up), JSON.stringify(st.mats), st.saddle, st.bag].join('|'),
     draw(g, b) {
-      boardBg(g, b, 'SWORDSMITH');
-      SWORDS.forEach((it, i) => {
-        const y = 92 + i * 66, cy = y + 33;
-        btn(g, b, i, 24, y + 3, 976, 60, '#46291a', '#8a5a35');
-        g.fillStyle = it.blade; g.fillRect(44, cy - 20, 14, 40);
-        g.fillStyle = '#fff'; g.textAlign = 'left'; g.font = 'bold 34px system-ui,sans-serif'; g.fillText(it.name, 96, cy);
-        g.fillStyle = '#d9c3a3'; g.font = '28px system-ui,sans-serif'; g.fillText(`Damage ${it.dmg}`, 470, cy);
-        g.textAlign = 'right'; g.font = 'bold 32px system-ui,sans-serif';
-        if (st.eq === i) { g.fillStyle = '#6dff8a'; g.fillText('EQUIPPED', 980, cy); }
-        else if (st.owned[i]) { g.fillStyle = '#9ad7ff'; g.fillText('EQUIP', 980, cy); }
-        else { g.fillStyle = st.coins >= it.price ? '#ffe08a' : '#ff6b6b'; g.fillText(String(it.price), 980, cy); coinIcon(g, 980 - g.measureText(String(it.price)).width - 26, cy, 17); }
+      boardBg(g, b, 'BLACKSMITH');
+      tabs(g, b, 0, ['BUY', 'UPGRADE'], b.tab, 82, 52);
+      tabs(g, b, 2, CATS, b.cat, 142, 46);
+      const L = rows(b), pages = Math.max(1, Math.ceil(L.length / PER_PAGE)); b.page = Math.min(b.page, pages - 1);
+      L.slice(b.page * PER_PAGE, b.page * PER_PAGE + PER_PAGE).forEach((r, i) => {
+        const y = ROWS_Y + i * ROW_H, cy = y + (ROW_H - 4) / 2;
+        btn(g, b, 7 + i, 24, y, 976, ROW_H - 4, '#46291a', '#8a5a35');
+        g.fillStyle = r.color || '#999'; g.fillRect(40, cy - 18, 12, 36);
+        g.textAlign = 'left'; g.fillStyle = '#fff'; g.font = 'bold 28px system-ui,sans-serif'; g.fillText(r.name, 66, cy - 8);
+        g.fillStyle = '#d9c3a3'; g.font = '20px system-ui,sans-serif'; g.fillText(r.sub || '', 66, cy + 16);
+        if (r.state !== null && r.state !== undefined) { g.textAlign = 'right'; g.font = 'bold 28px system-ui,sans-serif'; g.fillStyle = r.state === 'EQUIP' ? '#9ad7ff' : '#6dff8a'; g.fillText(r.state, 980, cy); }
+        else costText(g, 980, cy, r.price, r.mats);
       });
-      footer(g, b, 'Point and pull the trigger (or click) to buy');
+      if (pages > 1) {
+        btn(g, b, 14, 24, 600, 120, 44, '#3e2414', '#7a4f2c'); btn(g, b, 15, 880, 600, 120, 44, '#3e2414', '#7a4f2c');
+        g.fillStyle = '#fff'; g.font = 'bold 26px system-ui,sans-serif'; g.textAlign = 'center'; g.fillText('◀', 84, 623); g.fillText('▶', 940, 623); g.fillText(`${b.page + 1} / ${pages}`, 512, 623);
+      }
+      g.textAlign = 'left'; g.fillStyle = '#c9b08a'; g.font = '20px system-ui,sans-serif';
+      const have = (MATERIALS || []).filter(m => st.mats[m.id] > 0).map(m => `${st.mats[m.id]} ${m.name}`).join(' · ');
+      if (!b.note) g.fillText(have ? `You have: ${have}` : 'Get materials by trading animal pelts at the TRADER', 30, 668);
+      footer(g, b, '');
     },
     click(i, b) {
-      const s = SWORDS[i]; if (!s) return;
-      if (st.owned[i]) { if (st.eq !== i) { st.eq = i; buildSword(); sfx.buy(); boardNote(b, `Equipped ${s.name}!`); changed(); } }
-      else if (st.coins >= s.price) { st.coins -= s.price; st.owned[i] = true; st.eq = i; buildSword(); sfx.buy(); boardNote(b, `You bought the ${s.name}!`); msg(`New sword: ${s.name}!`); changed(); save(); }
-      else { sfx.no(); boardNote(b, `You need ${s.price - st.coins} more coins`); }
+      sfx.click();
+      if (i < 2) { b.tab = i; b.page = 0; return; }
+      if (i < 7) { b.cat = i - 2; b.page = 0; return; }
+      if (i === 14) { b.page = Math.max(0, b.page - 1); return; }
+      if (i === 15) { b.page++; return; }
+      const r = rows(b)[b.page * PER_PAGE + (i - 7)]; if (!r || !r.act) return;
+      const res = r.act(); if (res) boardNote(b, res);
     },
   });
 }
-// --- trader (buys loot)
+// --- TRADER: sell loot, trade pelts for materials (Mirage style), buy medicine
 {
-  const s = maps.island.def.extra.traderStall, [x, y, z] = boardFront(s, 1.95, 2.25);
-  const list = () => ITEMS.filter(it => st.items[it.id] > 0).sort((a, b) => b.value - a.value).slice(0, 8);
-  makeBoard('island', x, y, z, s.rotY, 2.4, 1024, 560, {
-    coins: true,
-    rects: () => [...list().map((_, i) => [24, 84 + i * 46, 976, 46]), [24, 456, 976, 58]],
-    key: () => st.coins + JSON.stringify(st.items),
+  const s = maps.island.def.extra.traderStall, [x, y, z] = boardFront(s, 1.95, 2.3);
+  const TT = ['SELL LOOT', 'TRADE PELTS', 'MEDICINE'];
+  const tradeOf = id => (PELT_TRADES || []).find(t => t.pelt === id) || { gives: {} };
+  function rows(b) {
+    const list = [];
+    if (b.tab === 0) {
+      for (const it of ITEMS.filter(it => st.items[it.id] > 0).sort((a, c) => c.value - a.value))
+        list.push({ name: it.name, sub: `you have ${st.items[it.id]}`, color: it.color, nameCol: RARE_COLORS[it.rare || 0], right: `sell for ${it.value}`,
+          act() { st.items[it.id]--; st.coins += it.value; sfx.coin(); try { quests.event('sell', { n: 1 }); quests.event('coins', { n: it.value }); } catch (e) {} changed(); return `Sold ${it.name} for ${it.value} coins`; } });
+      if (!list.length) list.push({ name: 'Bring me loot from monsters and bosses!', sub: '', color: '#555' });
+    } else if (b.tab === 1) {
+      for (const p of (PELTS || []).filter(p => st.pelts[p.id] > 0)) {
+        const gv = tradeOf(p.id).gives;
+        list.push({ name: p.name, sub: `you have ${st.pelts[p.id]} · or sell for ${p.value} coins`, color: p.color, right: `→ ${matsText(gv) || 'nothing'}`,
+          act() {
+            const w = Object.entries(gv).reduce((a, [k, n]) => a + (MAT[k]?.weight || 1) * n, 0) - (p.weight || 1);
+            if (w > 0 && !bagFits(w)) { sfx.no(); return 'Your bag is too full for that'; }
+            st.pelts[p.id]--; for (const [k, n] of Object.entries(gv)) st.mats[k] = (st.mats[k] || 0) + n;
+            sfx.buy(); npcSay('trader', 'trade'); changed(); return `Traded ${p.name} for ${matsText(gv)}`;
+          } });
+      }
+      if (!list.length) list.push({ name: 'Hunt animals and bring me their pelts!', sub: 'I trade pelts for leather, iron, steel and more', color: '#555' });
+    } else {
+      list.push({ name: 'Medicine', sub: `Heals half your health · you have ${st.med} / ${MAX_MED}`, color: '#7dff9a', right: `${MED_PRICE}`, coin: true,
+        act() {
+          if (st.med >= MAX_MED) { sfx.no(); return 'You can\'t carry more medicine'; }
+          if (!bagFits(0.5)) { sfx.no(); return 'Your bag is full'; }
+          if (st.coins < MED_PRICE) { sfx.no(); npcSay('trader', 'poor'); return `You need ${MED_PRICE - st.coins} more coins`; }
+          st.coins -= MED_PRICE; st.med++; sfx.buy(); npcSay('trader', 'medicine'); changed(); return 'Bought medicine! Press the heal button (X / A, or Q) to use it';
+        } });
+    }
+    return list;
+  }
+  makeBoard('island', x, y, z, s.rotY, 2.4, 1024, 700, {
+    coins: true, tab: 0, page: 0,
+    rects(b) {
+      const r = TT.map((_, i) => [24 + i * 329.3, 82, 319.3, 52]);
+      const L = rows(b), start = b.page * PER_PAGE;
+      for (let i = 0; i < PER_PAGE; i++) r.push(i < L.length - start ? [24, ROWS_Y - 50 + i * ROW_H, 976, ROW_H - 4] : [0, 0, 0, 0]);
+      r.push([24, 600, 120, 44], [880, 600, 120, 44], b.tab === 2 ? [0, 0, 0, 0] : [170, 598, 684, 48]);
+      return r;
+    },
+    key: b => [b.tab, b.page, st.coins, st.med, JSON.stringify(st.items), JSON.stringify(st.pelts), JSON.stringify(st.mats)].join('|'),
     draw(g, b) {
-      boardBg(g, b, 'TRADER — I buy loot!');
-      const L = list();
-      if (!L.length) { g.textAlign = 'center'; g.fillStyle = '#d9c3a3'; g.font = '32px system-ui,sans-serif'; g.fillText('Bring me loot from monsters and bosses!', 512, 250); }
-      L.forEach((it, i) => {
-        const y = 84 + i * 46, cy = y + 23;
-        btn(g, b, i, 24, y + 3, 976, 40, '#46291a', '#8a5a35');
-        g.fillStyle = it.color; g.beginPath(); g.arc(52, cy, 14, 0, 7); g.fill();
-        g.fillStyle = RARE_COLORS[it.rare || 0]; g.textAlign = 'left'; g.font = 'bold 28px system-ui,sans-serif'; g.fillText(it.name, 84, cy);
-        g.fillStyle = '#d9c3a3'; g.font = '26px system-ui,sans-serif'; g.fillText(`you have ${st.items[it.id]}`, 470, cy);
-        g.textAlign = 'right'; g.fillStyle = '#ffe08a'; g.font = 'bold 28px system-ui,sans-serif';
-        const label = `sell for ${it.value}`; g.fillText(label, 980, cy); coinIcon(g, 980 - g.measureText(label).width - 22, cy, 13);
+      boardBg(g, b, 'TRADER');
+      tabs(g, b, 0, TT, b.tab, 82, 52);
+      const L = rows(b), pages = Math.max(1, Math.ceil(L.length / PER_PAGE)); b.page = Math.min(b.page, pages - 1);
+      L.slice(b.page * PER_PAGE, b.page * PER_PAGE + PER_PAGE).forEach((r, i) => {
+        const y = ROWS_Y - 50 + i * ROW_H, cy = y + (ROW_H - 4) / 2;
+        btn(g, b, 3 + i, 24, y, 976, ROW_H - 4, '#46291a', '#8a5a35');
+        g.fillStyle = r.color || '#999'; g.beginPath(); g.arc(52, cy, 14, 0, 7); g.fill();
+        g.textAlign = 'left'; g.fillStyle = r.nameCol || '#fff'; g.font = 'bold 27px system-ui,sans-serif'; g.fillText(r.name, 80, cy - (r.sub ? 8 : 0));
+        if (r.sub) { g.fillStyle = '#d9c3a3'; g.font = '20px system-ui,sans-serif'; g.fillText(r.sub, 80, cy + 16); }
+        if (r.right) { g.textAlign = 'right'; g.fillStyle = '#ffe08a'; g.font = 'bold 25px system-ui,sans-serif'; g.fillText(r.right, 980, cy); if (r.coin) coinIcon(g, 980 - g.measureText(r.right).width - 20, cy, 12); }
       });
-      const ai = L.length;
-      btn(g, b, ai, 24, 459, 976, 52, '#2c6a2a', '#3f8a3a');
-      g.fillStyle = '#fff'; g.textAlign = 'center'; g.font = 'bold 32px system-ui,sans-serif'; g.fillText(`SELL ALL LOOT  →  ${lootValue()} coins`, 512, 485);
-      footer(g, b, 'Point and pull the trigger (or click) to sell');
+      if (pages > 1) {
+        btn(g, b, 10, 24, 600, 120, 44, '#3e2414', '#7a4f2c'); btn(g, b, 11, 880, 600, 120, 44, '#3e2414', '#7a4f2c');
+        g.fillStyle = '#fff'; g.font = 'bold 26px system-ui,sans-serif'; g.textAlign = 'center'; g.fillText('◀', 84, 623); g.fillText('▶', 940, 623);
+      }
+      if (b.tab !== 2) {
+        btn(g, b, 12, 170, 598, 684, 48, '#2c6a2a', '#3f8a3a');
+        g.fillStyle = '#fff'; g.textAlign = 'center'; g.font = 'bold 26px system-ui,sans-serif';
+        const peltCoins = (PELTS || []).reduce((a, p) => a + st.pelts[p.id] * p.value, 0);
+        g.fillText(b.tab === 0 ? `SELL ALL LOOT → ${lootValue()} coins` : `SELL ALL PELTS → ${peltCoins} coins`, 512, 623);
+      }
+      g.textAlign = 'left'; g.fillStyle = '#9ad7ff'; g.font = '20px system-ui,sans-serif'; g.fillText(`🎒 Bag ${bagWeight()} / ${bagMax()}`, 30, 576 + 0);
+      footer(g, b, '');
     },
     click(i, b) {
-      const L = list();
-      if (i === L.length) {
-        const v = lootValue();
-        if (!v) { sfx.no(); boardNote(b, 'You have no loot to sell'); return; }
-        for (const it of ITEMS) st.items[it.id] = 0;
-        st.coins += v; sfx.buy(); boardNote(b, `Sold everything for ${v} coins!`); msg(`+${v} coins`); changed(); save();
-      } else if (L[i]) { const it = L[i]; st.items[it.id]--; st.coins += it.value; sfx.coin(); boardNote(b, `Sold ${it.name} for ${it.value} coins`); changed(); save(); }
+      sfx.click();
+      if (i < 3) { b.tab = i; b.page = 0; return; }
+      if (i === 10) { b.page = Math.max(0, b.page - 1); return; }
+      if (i === 11) { b.page++; return; }
+      if (i === 12) {
+        if (b.tab === 0) {
+          const v = lootValue(); if (!v) { sfx.no(); boardNote(b, 'You have no loot to sell'); return; }
+          const n = lootCount(); for (const it of ITEMS) st.items[it.id] = 0;
+          st.coins += v; sfx.buy(); npcSay('trader', 'sell'); try { quests.event('sell', { n }); quests.event('coins', { n: v }); } catch (e) {} boardNote(b, `Sold everything for ${v} coins!`); changed(); save();
+        } else {
+          const v = (PELTS || []).reduce((a, p) => a + st.pelts[p.id] * p.value, 0); if (!v) { sfx.no(); boardNote(b, 'You have no pelts'); return; }
+          for (const p of PELTS) st.pelts[p.id] = 0; st.coins += v; sfx.buy(); npcSay('trader', 'sell'); boardNote(b, `Sold all pelts for ${v} coins!`); changed(); save();
+        }
+        return;
+      }
+      const r = rows(b)[b.page * PER_PAGE + (i - 3)]; if (!r || !r.act) return;
+      const res = r.act(); if (res) boardNote(b, res); save();
     },
   });
 }
-// --- room code stand
+// --- room code stand (6-digit private rooms + friends-only voice chat)
 let roomEntry = '';
+const voice = () => (net && net.voice) || null;
+const inRoom = () => { try { return net.status && net.status.kind === 'room'; } catch (e) { return false; } };
 {
   const K = maps.island.def.extra.KIOSK;
   const keys = ['1', '2', '3', '4', '5', '6', '7', '8', '9', 'CLR', '0', '⌫'];
-  const rects = [...keys.map((_, i) => [94 + (i % 3) * 196, 250 + Math.floor(i / 3) * 86, 186, 76]), [64, 600, 310, 80], [394, 600, 310, 80]];
-  makeBoard('island', K.x - 0.02, 1.6, K.z, K.rotY, 1.7, 768, 740, {
+  const rects = [...keys.map((_, i) => [94 + (i % 3) * 196, 250 + Math.floor(i / 3) * 86, 186, 76]), [64, 600, 310, 80], [394, 600, 310, 80], [64, 700, 310, 72], [394, 700, 310, 72]];
+  makeBoard('island', K.x - 0.02, 1.65, K.z, K.rotY, 1.7, 768, 860, {
     rects: () => rects,
-    key: () => roomEntry + lobbyLabel(),
+    key: () => [roomEntry, lobbyLabel(), inRoom(), voice()?.enabled, voiceMutedAll].join('|'),
     draw(g, b) {
       boardBg(g, b, 'JOIN ROOM CODE');
       g.textAlign = 'center'; g.fillStyle = '#9ad7ff'; g.font = '26px system-ui,sans-serif'; g.fillText(`You are in: ${lobbyLabel()}`, 384, 100);
-      g.fillStyle = '#1b120b'; roundRect(g, 184, 130, 400, 96, 16); g.fill();
-      g.fillStyle = '#ffe08a'; g.font = 'bold 64px monospace'; g.fillText((roomEntry + '____').slice(0, 4).split('').join(' '), 384, 180);
+      g.fillStyle = '#1b120b'; roundRect(g, 124, 130, 520, 96, 16); g.fill();
+      g.fillStyle = '#ffe08a'; g.font = 'bold 58px monospace'; g.fillText((roomEntry + '______').slice(0, 6).split('').join(' '), 384, 180);
       keys.forEach((k, i) => { const [x, y, w, h] = rects[i]; btn(g, b, i, x, y, w, h, '#46291a', '#8a5a35'); g.fillStyle = '#fff'; g.font = 'bold 40px system-ui,sans-serif'; g.textAlign = 'center'; g.fillText(k, x + w / 2, y + h / 2 + 2); });
       btn(g, b, 12, ...rects[12], '#2c6a2a', '#3f8a3a'); btn(g, b, 13, ...rects[13], '#2f4f8a', '#3f66b0');
       g.fillStyle = '#fff'; g.font = 'bold 30px system-ui,sans-serif'; g.fillText('JOIN ROOM', 219, 641); g.fillText('PUBLIC LOBBY', 549, 641);
-      footer(g, b, 'Friends type the same 4 numbers to play together');
+      const vOn = !!voice()?.enabled, room = inRoom();
+      btn(g, b, 14, ...rects[14], room ? (vOn ? '#2c6a2a' : '#5a3a22') : '#333', room ? '#3f8a3a' : '#333');
+      btn(g, b, 15, ...rects[15], room ? '#5a3a22' : '#333', room ? '#8a5a35' : '#333');
+      g.fillStyle = room ? '#fff' : '#888'; g.font = 'bold 26px system-ui,sans-serif';
+      g.fillText(vOn ? '🎤 VOICE: ON' : '🎤 VOICE: OFF', 219, 737); g.fillText(voiceMutedAll ? '🔇 UNMUTE ALL' : '🔇 MUTE ALL', 549, 737);
+      footer(g, b, room ? 'Voice: hold B (VR) or V (computer) to talk to friends' : 'Voice chat only works in private rooms with friends');
     },
     async click(i, b) {
       sfx.click();
-      if (i < 12) { const k = keys[i]; if (k === 'CLR') roomEntry = ''; else if (k === '⌫') roomEntry = roomEntry.slice(0, -1); else if (roomEntry.length < 4) roomEntry += k; return; }
+      if (i < 12) { const k = keys[i]; if (k === 'CLR') roomEntry = ''; else if (k === '⌫') roomEntry = roomEntry.slice(0, -1); else if (roomEntry.length < 6) roomEntry += k; return; }
       if (i === 12) {
-        if (roomEntry.length !== 4) { sfx.no(); boardNote(b, 'Type 4 numbers first'); return; }
+        if (roomEntry.length !== 6) { sfx.no(); boardNote(b, 'Type 6 numbers first'); return; }
         boardNote(b, `Joining room ${roomEntry}...`);
         let ok = false; try { ok = await net.joinRoom(roomEntry); } catch (e) {}
         boardNote(b, ok ? `You joined room ${roomEntry}!` : 'Could not join (room full or offline)'); if (ok) { sfx.buy(); msg(`Joined room ${roomEntry}`); } else sfx.no();
-      } else {
+      } else if (i === 13) {
         boardNote(b, 'Going to a public lobby...');
-        try { await net.goPublic(); } catch (e) {}
+        try { voice()?.disable(); await net.goPublic(); } catch (e) {}
         boardNote(b, 'You are in a public lobby'); msg('Joined a public lobby');
+      } else if (i === 14) {
+        if (!inRoom()) { sfx.no(); boardNote(b, 'Join a private room with friends first'); return; }
+        const v = voice(); if (!v) { boardNote(b, 'Voice chat is not available'); return; }
+        if (v.enabled) { v.disable(); boardNote(b, 'Voice chat off'); }
+        else { boardNote(b, 'Asking for your microphone...'); let ok = false; try { ok = await v.enable(); } catch (e) {} boardNote(b, ok ? 'Voice on! Hold B / V to talk' : 'Microphone not allowed'); }
+      } else if (i === 15) {
+        if (!inRoom()) { sfx.no(); return; }
+        voiceMutedAll = !voiceMutedAll; try { voice()?.muteAll(voiceMutedAll); } catch (e) {}
+        boardNote(b, voiceMutedAll ? 'Everyone is muted' : 'Everyone can be heard');
       }
       uiDirty = true;
     },
   });
 }
+let voiceMutedAll = false;
 // --- portals (one on every map)
 const portalDiscs = [];
 const swirlTex = (() => {
@@ -1135,12 +1328,20 @@ for (const id of MAP_ORDER) if (maps[id]) {
 for (const b of boards) { const e = maps[b.mapId]; if (e && !e.objs.includes(b.mesh)) e.objs.push(b.mesh); }
 function showOnlyMap(id) { for (const mid of MAP_ORDER) { const e = maps[mid]; if (e) for (const o of e.objs) o.visible = mid === id; } }
 
+// medicine: the heal button (like elixirs) — heals half your health over a moment
+let healT = 0, healPerSec = 0;
 function drinkPotion() {
+  if (healT > 0) return;
   if (st.hp >= maxHP()) { msg('Your health is already full'); return; }
-  let i = -1;
-  if (maxHP() - st.hp >= 60 && st.pots[1] > 0) i = 1; else if (st.pots[0] > 0) i = 0; else if (st.pots[1] > 0) i = 1;
-  if (i < 0) { sfx.no(); msg('No potions! Monsters sometimes drop them'); return; }
-  st.pots[i]--; st.hp = Math.min(maxHP(), st.hp + POTIONS[i].heal); sfx.drink(); msg(`+${POTIONS[i].heal} HP`); changed();
+  if (st.med <= 0) { sfx.no(); msg('No medicine! Buy some from the TRADER'); return; }
+  st.med--; healT = 1.2; healPerSec = maxHP() * MED_HEAL / 1.2; sfx.drink(); msg('Healing...'); changed();
+  try { quests.event('heal', {}); } catch (e) {}
+  sparkle(head.x, head.y - 0.4, head.z, '#7dff9a', 10);
+}
+function updateHeal(dt) {
+  if (healT <= 0) return;
+  const k = Math.min(dt, healT); healT -= dt;
+  st.hp = Math.min(maxHP(), st.hp + healPerSec * k); uiDirty = true;
 }
 
 // =====================================================================
@@ -1179,11 +1380,14 @@ let flying = new URLSearchParams(location.search).has('fly');
 const keys = {};
 addEventListener('keydown', e => {
   keys[e.code] = true;
-  if (e.code === 'KeyQ' && mode === 'pc' && !flying) drinkPotion();
+  if ((e.code === 'KeyQ' || e.code === 'KeyH') && mode === 'pc' && !flying && !e.repeat) drinkPotion();
+  if (e.code === 'KeyF' && mode === 'pc' && !e.repeat) toggleRide();
+  if (e.code === 'KeyV' && mode === 'pc' && !e.repeat) { try { voice()?.setTalking(true); } catch (err) {} talking = true; uiDirty = true; }
   if (flying && mode === 'pc' && /^Digit[1-4]$/.test(e.code)) { const id = MAP_ORDER[+e.code.slice(5) - 1]; if (maps[id] && id !== cur.id) travelTo(id); else if (!maps[id]) msg('That map is not built yet'); }
   if (e.code === 'Space' || e.code === 'ControlLeft') e.preventDefault();
 });
-addEventListener('keyup', e => { keys[e.code] = false; });
+addEventListener('keyup', e => { keys[e.code] = false; if (e.code === 'KeyV') { try { voice()?.setTalking(false); } catch (err) {} talking = false; uiDirty = true; } });
+let talking = false;
 const canvas = renderer.domElement;
 document.addEventListener('mousemove', e => {
   if (mode !== 'pc' || document.pointerLockElement !== canvas) return;
@@ -1191,10 +1395,13 @@ document.addEventListener('mousemove', e => {
 });
 let pcHover = null, swingT = -1, swingHitDone = false;
 canvas.addEventListener('mousedown', e => {
-  if (mode !== 'pc' || document.pointerLockElement !== canvas || e.button !== 0) return;
+  if (mode !== 'pc' || document.pointerLockElement !== canvas) return;
+  if (e.button === 2) { if (swingT < 0 && stabT < 0 && !flying) { stabT = 0; stabHitDone = false; au.stab(); } return; }   // right-click = stab
+  if (e.button !== 0) return;
   if (pcHover) { pcHover.board.click(pcHover.row, pcHover.board); return; }
-  if (swingT < 0) { swingT = 0; swingHitDone = false; sfx.whoosh(); }
+  if (swingT < 0 && stabT < 0) { swingT = 0; swingHitDone = false; sfx.whoosh(); }
 });
+canvas.addEventListener('contextmenu', e => e.preventDefault());
 document.addEventListener('pointerlockchange', () => { if (mode === 'pc' && document.pointerLockElement !== canvas) { mode = 'menu'; showMenu(true); } });
 
 // ---------- input: VR controllers ----------
@@ -1308,12 +1515,16 @@ function updateSpawner(dt) {
   }
 }
 let lastHurt = -10, T = 0;
-function hurtPlayer(dmg) {
+function hurtPlayer(dmg, pierce = 0) {
   if (flying) return;
+  dmg = Math.max(1, Math.round(dmg * (1 - myDef() * (1 - pierce))));   // armour blocks part of the damage
   st.hp -= dmg; lastHurt = T; flashT = 0.5; flashCol = 'red'; sfx.hurt(); buzz('left', 0.7, 120); buzz('right', 0.7, 120); changed();
   if (st.hp <= 0) playerDefeated();
 }
 function playerDefeated() {
+  if (riding) dismountHorse(true);
+  if (pinned) { pinned = null; }
+  if (lastPvpHitBy && T - lastPvpHitT < 6 && inPvp()) { pvpDeath(lastPvpHitBy); return; }
   const lost = Math.floor(st.coins * 0.2);
   st.coins -= lost; st.hp = maxHP(); sfx.dead();
   placePlayer(cur.spawn.x, cur.spawn.z, cur.spawn.yaw);
@@ -1333,12 +1544,14 @@ function addXP(n) {
   if (up) { st.hp = maxHP(); msg(`⭐ LEVEL UP! You are level ${st.level}`); sfx.level(); flashT = 0.6; flashCol = 'gold'; levelBurst(); save(); }
   changed();
 }
-function hitMonster(m, dmg, dx, dz) {
-  if (m.dead || m.spawn < 1) return;
+function hitMonster(m, dmg, dx, dz, kind) {
+  if (m.dead || m.spawn < 1 || m.falling !== undefined) return;
+  if (kind === 'weak') { au.groan(); hitSparks(m.x, m.T.h * 0.55, m.z, '#ff8a5a'); }
+  else if (kind === 'armor') hitSparks(m.x, m.T.h * 0.6, m.z, '#dfe6ee');
   m.hp -= dmg; m.flash = 0.12; m.hitCd = 0.35;
   const d = Math.hypot(dx, dz) || 1; m.kx += dx / d * m.T.knock; m.kz += dz / d * m.T.knock;
   if (!m.T.rare) m.wind = 0;
-  sfx.hit(); dmgNumber(m.x, m.T.h + 0.4, m.z, String(dmg), dmg >= SWORDS[st.eq].dmg * 1.3 ? '#ffd23a' : '#ffffff');
+  sfx.hit(); dmgNumber(m.x, m.T.h + 0.4, m.z, String(dmg), kind === 'weak' ? '#ff5a5a' : dmg >= swordDmg() * 1.3 ? '#ffd23a' : '#ffffff');
   if (m.hp <= 0) killMonster(m);
 }
 function dropRewards(x, z, coinsRange, drops, many) {
@@ -1352,6 +1565,8 @@ function killMonster(m) {
   burst(m.x, m.T.h * 0.5, m.z, m.T.color || '#888', m.T.rare ? 26 : 14);
   dropRewards(m.x, m.z, m.T.coins, m.minion ? null : m.T.drops, m.T.rare);
   addXP(m.T.xp || 0);
+  if (ARMORED[m.type] !== undefined) au.groan();
+  try { questsDone(quests.event('kill', { type: m.type, map: cur.id })); } catch (e) {}
   removeMonster(m);
 }
 const tmpQ = new THREE.Quaternion();
@@ -1360,6 +1575,8 @@ function updateMonsters(dt) {
   camera.getWorldQuaternion(tmpQ);
   for (const m of monsters) {
     if (m.dead) continue;
+    if (m.falling !== undefined) { updateFalling(m, dt); continue; }
+    if (m.pinned) { m.hitCd = 99; continue; }   // stuck on your sword
     const T_ = m.T; m.t += dt;
     if (m.spawn < 1) { m.spawn = Math.min(1, m.spawn + dt * 1.6); m.g.scale.setScalar(0.01 + m.spawn * 0.99); }
     m.cd -= dt; m.hitCd -= dt;
@@ -1448,6 +1665,7 @@ function lootModel(id) {
     else if (id === 'ring') P(new THREE.TorusGeometry(0.12, 0.035, 12, 24));
     else if (id === 'horn') P(new THREE.ConeGeometry(0.08, 0.38, 10), 0, 0, 0, 0, 0.4);
     else if (id === 'crown') { P(new THREE.CylinderGeometry(0.16, 0.16, 0.12, 16, 1, true)); for (let k = 0; k < 5; k++) { const a = k / 5 * Math.PI * 2; P(new THREE.ConeGeometry(0.04, 0.1, 6), Math.cos(a) * 0.15, 0.1, Math.sin(a) * 0.15); } m.side = THREE.DoubleSide; }
+    else if (id === 'pelt') { P(new THREE.BoxGeometry(0.44, 0.05, 0.32)); P(new THREE.BoxGeometry(0.36, 0.05, 0.26), 0, 0.05, 0, 0, 0.05); m.emissiveIntensity = 0.12; m.roughness = 0.95; m.metalness = 0; }
     else if (id === 'pot' || id === 'bigpot') { P(new THREE.SphereGeometry(id === 'bigpot' ? 0.15 : 0.11, 14, 10)); P(new THREE.CylinderGeometry(0.035, 0.035, 0.1, 10), 0, id === 'bigpot' ? 0.18 : 0.14); }
     else P(new THREE.OctahedronGeometry(0.17, 0));   // generic gem for other maps' loot
     const geo = mergeGeometries(parts.map(g => g.index ? g.toNonIndexed() : g), false);
@@ -1456,25 +1674,46 @@ function lootModel(id) {
   return lootModels[id];
 }
 function dropLoot(x, z, id) {
+  if (id && id.startsWith('pelt:')) {
+    const P = PELT[id.slice(5)]; if (!P) return;
+    const L = lootModel('pelt'); const mesh = new THREE.Mesh(L.geo, L.mat.clone()); mesh.material.color.set(P.color || '#b08860'); mesh.material.emissive.set(P.color || '#b08860'); mesh.castShadow = true;
+    throwDrop(mesh, x, z, { kind: id }); return;
+  }
   if (id !== 'pot' && id !== 'bigpot' && !ITEM[id]) return;
   const L = lootModel(id);
   const mesh = L.obj ? L.obj.clone() : new THREE.Mesh(L.geo, L.mat); mesh.castShadow = true;
   throwDrop(mesh, x, z, { kind: id });
 }
+// how much bag space a drop needs (coins weigh nothing)
+function dropWeight(kind) {
+  if (kind === 'coin') return 0;
+  if (kind === 'pot' || kind === 'bigpot') return 0.5;
+  if (kind.startsWith('pelt:')) return PELT[kind.slice(5)]?.weight || 1;
+  if (kind.startsWith('mat:')) return MAT[kind.slice(4)]?.weight || 1;
+  return ITEM[kind] ? lootWeight(ITEM[kind]) : 1;
+}
+function canTake(c) {
+  if (c.kind === 'pot' || c.kind === 'bigpot') return st.med < MAX_MED && bagFits(0.5);
+  return bagFits(dropWeight(c.kind));
+}
+let fullMsgT = 0;
 function pickUp(c) {
-  if (c.kind === 'coin') { st.coins += c.value; sfx.coin(); }
-  else if (c.kind === 'pot' || c.kind === 'bigpot') { st.pots[c.kind === 'pot' ? 0 : 1]++; sfx.drink(); msg(`Got a ${c.kind === 'pot' ? 'Small' : 'Big'} Potion!`); }
+  if (c.kind === 'coin') { st.coins += c.value; sfx.coin(); try { quests.event('coins', { n: c.value }); } catch (e) {} }
+  else if (c.kind === 'pot' || c.kind === 'bigpot') { st.med = Math.min(MAX_MED, st.med + (c.kind === 'bigpot' ? 2 : 1)); sfx.drink(); msg('Got medicine!'); }
+  else if (c.kind.startsWith('pelt:')) { const id = c.kind.slice(5); st.pelts[id] = (st.pelts[id] || 0) + 1; sfx.coin(); msg(`Got a ${PELT[id]?.name || 'pelt'}!`); try { quests.event('pelt', { id }); } catch (e) {} }
+  else if (c.kind.startsWith('mat:')) { const id = c.kind.slice(4); st.mats[id] = (st.mats[id] || 0) + 1; sfx.coin(); }
   else { const it = ITEM[c.kind]; if (!it) return; st.items[it.id] = (st.items[it.id] || 0) + 1; sfx.coin(); if ((it.rare || 0) >= 2) sfx.buy(); msg(`Got ${it.name}! (sells for ${it.value})`); }
   changed();
 }
 function updateDrops(dt) {
-  const h = headPos();
+  const h = headPos(); fullMsgT -= dt;
   for (let i = drops.length - 1; i >= 0; i--) {
     const c = drops[i], p = c.mesh.position; c.age += dt;
     if (p.y > 0.25 || c.vy > 0) { c.vy -= 14 * dt; p.x += c.vx * dt; p.z += c.vz * dt; p.y += c.vy * dt; if (p.y < 0.25) { p.y = 0.25; c.vy = 0; c.vx = c.vz = 0; } }
     else p.y = 0.25 + Math.sin(c.age * 4) * 0.05;
     c.mesh.rotation.y += dt * (c.kind === 'coin' ? 4 : 2);
-    const full = (c.kind === 'pot' || c.kind === 'bigpot') && st.pots[0] + st.pots[1] >= MAX_POTIONS;
+    const full = !canTake(c);
+    if (full && c.age > 0.5 && fullMsgT <= 0 && Math.hypot(h.x - p.x, h.z - p.z) < 1.5) { fullMsgT = 4; msg(c.kind === 'pot' || c.kind === 'bigpot' ? 'You can\'t carry more medicine' : '🎒 Your bag is full! Sell or trade at the TRADER'); }
     const dx = h.x - p.x, dz = h.z - p.z, d = Math.hypot(dx, dz);
     if (c.age > 0.5 && d < 3.5 && !full) { const k = Math.min(1, dt * 7 / Math.max(d, 0.3)); p.x += dx * k; p.z += dz * k; }
     if ((c.age > 0.5 && d < 0.9 && !full) || c.age > 90) {
@@ -1512,6 +1751,9 @@ function hitSparks(x, y, z, color) {
   for (let i = 0; i < pCount(9); i++) addP(P_GLOW, { x, y, z, vx: (Math.random() - 0.5) * 7, vy: Math.random() * 5, vz: (Math.random() - 0.5) * 7, life: 0.25 + Math.random() * 0.2, size: 0.12 + Math.random() * 0.12, color, grav: 9 });
   addP(P_GLOW, { x, y, z, vx: 0, vy: 0, vz: 0, life: 0.14, size: 0.9, grow: 0.5, color: '#fff3c4', grav: 0 });
 }
+const sparkHit = (x, y, z, c) => hitSparks(x, y, z, c);
+const poof = (x, y, z, c, n) => burst(x, y, z, c, n);
+const dust = (x, z, s = 1) => addP(P_RING, { x, y: 0.07, z, vx: 0, vy: 0, vz: 0, life: 0.6, size: 0.5, grow: 3 * s, color: '#c8b49a', grav: 0, flat: true });
 function sparkle(x, y, z, color, n) { for (let i = 0; i < pCount(n); i++) addP(P_GLOW, { x, y, z, vx: (Math.random() - 0.5) * 1.5, vy: 0.5 + Math.random() * 1.2, vz: (Math.random() - 0.5) * 1.5, life: 0.3 + Math.random() * 0.25, size: 0.05 + Math.random() * 0.05, color, grav: 1 }); }
 // golden level-up burst around the player
 function levelBurst() {
@@ -1575,7 +1817,7 @@ const _pq2 = new THREE.Quaternion();
 //  MULTIPLAYER + BOSS FIGHTS
 // =====================================================================
 const net = createNet({ prefix: 'ss27-bigmoneyyt', maxPlayers: 20 });
-const avatars = createAvatars(THREE, scene, SWORDS.map(s => s.blade));
+const avatars = createAvatars(THREE, scene, SWORDS.map(s => s.blade), { envMap: envTex, gear: GEAR });
 const bossFights = {};   // mapId -> { active, b, view, bar, cdUntil, myDmg, emptyT, sendT, hitCd }
 const F_ = id => bossFights[id] || (bossFights[id] = { active: false, b: null, view: null, bar: null, cdUntil: 0, myDmg: 0, emptyT: 0, sendT: 0, hitCd: 0, flash: 0 });
 const snap = b => ({ x: +b.x.toFixed(2), z: +b.z.toFixed(2), rotY: +b.rotY.toFixed(3), state: b.state, stateT: +b.stateT.toFixed(2), hp: Math.round(b.hp), maxHp: Math.round(b.maxHp), t: +b.t.toFixed(2) });
@@ -1643,6 +1885,7 @@ function onBossDead({ map, x, z }) {
     if (eligible && def) {
       dropRewards(x, z, def.coins, def.drops, true);
       addXP(def.xp || 0);
+      try { questsDone(quests.event('boss', { map })); } catch (e) {}
       setTimeout(() => msg(`🏆 ${def.name} defeated! +${def.xp} XP`), 50);
     } else msg(`${def?.name || 'The boss'} was defeated by other knights!`);
     clearAttacks(); for (const m of monsters) if (m.minion) removeMonster(m);
@@ -1774,7 +2017,7 @@ function sendMyState() {
   else { _p.set(-0.28, -0.42, -0.35); camera.localToWorld(_p); l = [r2(_p.x), r2(_p.y), r2(_p.z)]; }
   swordHolder.getWorldPosition(_p); const r = [r2(_p.x), r2(_p.y), r2(_p.z)];
   swordHolder.getWorldQuaternion(_q); _q.multiply(_fixQ); const rq = [r2(_q.x), r2(_q.y), r2(_q.z), r2(_q.w)];
-  try { net.setMyState({ map: cur.id, name: st.name, level: st.level, sword: st.eq, h, hq, l, r, rq }); } catch (e) {}
+  try { net.setMyState({ map: cur.id, name: st.name, level: st.level, sword: st.eq, h, hq, l, r, rq, ar: [st.armor.helmet, st.armor.chest, st.armor.legs], pvp: inPvp() ? 1 : 0, ride: riding ? 1 : 0 }); } catch (e) {}
 }
 
 // =====================================================================
@@ -1784,29 +2027,127 @@ const vA = new THREE.Vector3(), vB = new THREE.Vector3(), vP = new THREE.Vector3
 let havePrevTip = false, whooshCd = 0;
 const lerp = (a, b, t) => a + (b - a) * t;
 const ease = t => t * t * (3 - 2 * t);
+// ---------- who can be hit: monsters, animals, the boss, other players in the PvP arena ----------
+const ARMORED = { goblin: 1, brute: 2, mummy: 1, obsidianKnight: 4 };          // humanoid monsters wear armour
+const armorOfTier = t => { const c = k => Math.max(0, Math.min(t, ARMOR[k].length - 1)); return { helmet: c('helmet'), chest: c('chest'), legs: c('legs') }; };
+function pvpTargets() {
+  const out = []; if (!inPvp()) return out;
+  try {
+    for (const [id, o] of net.others) {
+      const s2 = o && o.state; if (!s2 || s2.map !== cur.id || !s2.h) continue;
+      if (Math.hypot(s2.h[0] - PVP.x, s2.h[2] - PVP.z) > PVP.r) continue;
+      const q = s2.hq || [0, 0, 0, 1], yaw = Math.atan2(2 * (q[3] * q[1] + q[0] * q[2]), 1 - 2 * (q[1] * q[1] + q[0] * q[0])) + Math.PI;
+      out.push({ id, x: s2.h[0], z: s2.h[2], h: s2.h[1] + 0.15, r: 0.35, rotY: yaw, ar: Array.isArray(s2.ar) ? { helmet: s2.ar[0] | 0, chest: s2.ar[1] | 0, legs: s2.ar[2] | 0 } : armorOfTier(0) });
+    }
+  } catch (e) {}
+  return out;
+}
+const pvpCd = new Map();
+function hitPlayerRemote(t, dmg, weak) {
+  if ((pvpCd.get(t.id) || 0) > T) return;
+  pvpCd.set(t.id, T + 0.45);
+  try { net.sendTo ? net.sendTo(t.id, 'pvpHit', { dmg: Math.round(dmg), weak: !!weak }) : net.send('pvpHit', { to: t.id, dmg: Math.round(dmg), weak: !!weak }); } catch (e) {}
+  sfx.hit(); au.groan(); dmgNumber(t.x, t.h + 0.3, t.z, String(Math.round(dmg)), weak ? '#ff5a5a' : '#ffffff'); sparkHit(t.x, t.h - 0.4, t.z, weak ? '#ff7a5a' : '#ffe9a0');
+}
+// stab: blade pushed forward along its own length
+let pinned = null;   // { m, t } monster stuck on the sword (weak point, went all the way through)
+function tryStab(a, b, thrust) {
+  // humanoid monsters with armour
+  for (const m of monsters) {
+    if (m.dead || m.spawn < 1 || m.falling !== undefined || m.hitCd > 0) continue;
+    const tier = ARMORED[m.type]; if (tier === undefined) continue;
+    let r; try { r = stabTest(a, b, { x: m.x, z: m.z, rotY: m.g.rotation.y, height: m.T.h }, armorOfTier(tier)); } catch (e) { r = null; }
+    if (!r || !r.hit) continue;
+    const dmg = Math.round(swordDmg() * (r.dmgMul || 1) * thrust);
+    if (r.weak && r.through && !m.T.rare) { pinMonster(m); return true; }
+    hitMonster(m, dmg, m.x - head.x, m.z - head.z, r.weak ? 'weak' : 'armor');
+    return true;
+  }
+  // players in the PvP arena
+  for (const t of pvpTargets()) {
+    let r; try { r = stabTest(a, b, { x: t.x, z: t.z, rotY: t.rotY, height: t.h }, t.ar); } catch (e) { r = null; }
+    if (!r || !r.hit) continue;
+    hitPlayerRemote(t, swordDmg() * (r.dmgMul || 1) * thrust, r.weak); return true;
+  }
+  return false;
+}
+function pinMonster(m) {
+  pinned = { m, t: 0 }; m.pinned = true; m.hitCd = 99; m.wind = 0;
+  au.stab(); au.groan(); sfx.hit(); buzz('right', 1, 160); sparkHit(m.x, m.T.h * 0.55, m.z, '#ffe9a0');
+  dmgNumber(m.x, m.T.h + 0.4, m.z, 'WEAK!', '#ff5a5a');
+}
+function updatePinned(dt, a, b) {
+  if (!pinned) return;
+  const m = pinned.m; pinned.t += dt;
+  if (m.dead) { pinned = null; return; }
+  // still on the blade? (any point of the blade inside the body)
+  let inside = false;
+  if (a && b) for (let k = 0; k <= 6; k++) { vP.lerpVectors(a, b, k / 6); if (vP.y > 0.1 && vP.y < m.T.h && Math.hypot(vP.x - m.x, vP.z - m.z) < m.T.r + 0.05) { inside = true; break; } }
+  if (!inside || pinned.t > 3.5) { au.pullOut(); fallBack(m); pinned = null; }
+}
+function fallBack(m) { m.pinned = false; m.falling = 0; m.hp = 0; m.bar.grp.visible = false; }
+function updateFalling(m, dt) {
+  m.falling += dt;
+  const p = Math.min(1, m.falling / 0.75);
+  m.g.rotation.order = 'YXZ'; m.g.rotation.x = -ease(p) * 1.45;     // tips over backwards, away from you
+  m.g.position.y = Math.sin(p * Math.PI) * 0.05;
+  if (m.falling > 0.75 && !m.landed) { m.landed = true; au.bodyFall(); dust(m.x, m.z, 1); }
+  if (m.falling > 1.3) killMonster(m);
+}
 function updateSword(dt) {
   whooshCd -= dt;
-  if (flying) { swingT = -1; }
+  if (flying) { swingT = -1; stabT = -1; }
   const inVR = renderer.xr.isPresenting;
   swordHolder.visible = !flying && !(inVR && swordHolder.parent === camera);
   const F = bossFights[cur.id], boss = F && F.active && F.view ? F : null, bdef = BOSSES[cur.id];
+  const animals = cur.id && !flying ? wl.targets() : [];
   if (inVR) {
     if (swordHolder.parent === camera) { havePrevTip = false; return; }
     swordObj.localToWorld(vB.set(0, bladeTip, 0));
+    swordObj.localToWorld(vA.set(0, bladeBase, 0));
     if (!havePrevTip) { prevTip.copy(vB); havePrevTip = true; return; }
     const speed = vB.distanceTo(prevTip) / Math.max(dt, 1e-3);
-    const vx = vB.x - prevTip.x, vz = vB.z - prevTip.z;
+    const vx = vB.x - prevTip.x, vy = vB.y - prevTip.y, vz = vB.z - prevTip.z;
     prevTip.copy(vB);
+    updatePinned(dt, vA, vB);
+    if (pinned) return;
     if (speed > 3.5 && whooshCd <= 0) { sfx.whoosh(); whooshCd = 0.35; }
     if (speed < 1.5) return;
-    swordObj.localToWorld(vA.set(0, bladeBase, 0));
-    const dmg = Math.round(SWORDS[st.eq].dmg * Math.max(0.7, Math.min(1.6, speed / 3)));
+    // a stab = the tip moves mostly along the blade direction
+    const ux = vB.x - vA.x, uy = vB.y - vA.y, uz = vB.z - vA.z, ul = Math.hypot(ux, uy, uz) || 1;
+    const along = (vx * ux + vy * uy + vz * uz) / ul / Math.max(dt, 1e-3);
+    if (along > 1.6 && along > speed * 0.7 && tryStab(vA, vB, Math.min(1.4, along / 2.5))) return;
+    const dmg = Math.round(swordDmg() * Math.max(0.7, Math.min(1.6, speed / 3)));
     const touches = (x, z, r, hgt) => { for (let k = 0; k <= 5; k++) { vP.lerpVectors(vA, vB, k / 5); if (vP.y > -0.1 && vP.y < hgt + 0.1 && Math.hypot(vP.x - x, vP.z - z) < r + 0.08) return true; } return false; };
     for (const m of monsters) {
-      if (m.dead || m.hitCd > 0 || m.spawn < 1) continue;
-      if (touches(m.x, m.z, m.T.r, m.T.h)) { hitMonster(m, dmg, vx || (m.x - head.x), vz || (m.z - head.z)); buzz('right', 0.9, 70); }
+      if (m.dead || m.hitCd > 0 || m.spawn < 1 || m.falling !== undefined) continue;
+      if (touches(m.x, m.z, m.T.r, m.T.h)) { hitMonster(m, ARMORED[m.type] !== undefined ? Math.round(dmg * 0.7) : dmg, vx || (m.x - head.x), vz || (m.z - head.z), ARMORED[m.type] !== undefined ? 'armor' : null); buzz('right', 0.9, 70); }
     }
+    for (const a of animals) if (!a._cd || a._cd < T) { if (touches(a.x, a.z, a.r, a.h)) { a._cd = T + 0.35; hitAnimal(a, dmg, vx || (a.x - head.x), vz || (a.z - head.z)); buzz('right', 0.8, 60); } }
+    for (const t of pvpTargets()) if (touches(t.x, t.z, t.r, t.h)) { hitPlayerRemote(t, dmg * 0.6, false); buzz('right', 0.9, 70); }
     if (boss && boss.hitCd <= 0 && touches(boss.b.x, boss.b.z, bdef.r || 1.5, bdef.h || 4)) { if (hitBoss(cur.id, dmg)) buzz('right', 1, 90); }
+    return;
+  }
+  // ----- computer: click = slash, right-click = stab (aim with the dot: aim at the belly for a weak point!)
+  if (stabT >= 0) {
+    stabT += dt;
+    const p = Math.min(1, stabT / 0.22), back = stabT > 0.55 ? Math.min(1, (stabT - 0.55) / 0.2) : 0;
+    swordHolder.position.set(0.12, -0.2, -0.45 - ease(p) * 0.55 + ease(back) * 0.55);
+    swordHolder.rotation.set(-1.5, 0, 0.05);
+    if (!stabHitDone && p >= 1) {
+      stabHitDone = true;
+      const h = headPos(); camera.getWorldDirection(lookDir);
+      vA.copy(h).addScaledVector(lookDir, 0.3); vB.copy(h).addScaledVector(lookDir, 2.4);
+      if (!tryStab(vA, vB, 1)) {
+        // stab anything else in front (animals, slimes, the boss) like a normal hit
+        const inFront = (x, z, r) => { const dx = x - h.x, dz = z - h.z, d = Math.hypot(dx, dz); return d < r + 2.2 && (dx * lookDir.x + dz * lookDir.z) / (d || 1) > 0.6; };
+        for (const m of monsters) if (!m.dead && m.falling === undefined && inFront(m.x, m.z, m.T.r)) { hitMonster(m, swordDmg(), m.x - h.x, m.z - h.z); break; }
+        for (const a of animals) if (inFront(a.x, a.z, a.r)) { hitAnimal(a, swordDmg(), a.x - h.x, a.z - h.z); break; }
+        if (boss && inFront(boss.b.x, boss.b.z, (bdef.r || 1.5) + 0.8)) hitBoss(cur.id, swordDmg());
+      }
+    }
+    if (pinned && stabT > 0.6) { au.pullOut(); fallBack(pinned.m); pinned = null; }
+    if (stabT > 0.8) stabT = -1;
     return;
   }
   let p = swingT >= 0 ? swingT / 0.38 : -1;
@@ -1823,10 +2164,23 @@ function updateSword(dt) {
       swingHitDone = true;
       const h = headPos(), fx_ = -Math.sin(pcYaw), fz_ = -Math.cos(pcYaw);
       const inFront = (x, z, r) => { const dx = x - h.x, dz = z - h.z, d = Math.hypot(dx, dz); return d < r + 2.0 && (d < r + 0.5 || (dx * fx_ + dz * fz_) / d > 0.45); };
-      for (const m of monsters) if (!m.dead && inFront(m.x, m.z, m.T.r)) hitMonster(m, SWORDS[st.eq].dmg, m.x - h.x, m.z - h.z);
-      if (boss && inFront(boss.b.x, boss.b.z, (bdef.r || 1.5) + 0.8)) hitBoss(cur.id, SWORDS[st.eq].dmg);
+      for (const m of monsters) if (!m.dead && m.falling === undefined && inFront(m.x, m.z, m.T.r)) hitMonster(m, ARMORED[m.type] !== undefined ? Math.round(swordDmg() * 0.7) : swordDmg(), m.x - h.x, m.z - h.z, ARMORED[m.type] !== undefined ? 'armor' : null);
+      for (const an of animals) if (inFront(an.x, an.z, an.r)) hitAnimal(an, swordDmg(), an.x - h.x, an.z - h.z);
+      for (const tg of pvpTargets()) if (inFront(tg.x, tg.z, tg.r)) hitPlayerRemote(tg, swordDmg() * 0.6, false);
+      if (boss && inFront(boss.b.x, boss.b.z, (bdef.r || 1.5) + 0.8)) hitBoss(cur.id, swordDmg());
     }
     if (swingT > 0.38) swingT = -1;
+  }
+}
+let stabT = -1, stabHitDone = false;
+function hitAnimal(a, dmg, dx, dz) {
+  let r = null; try { r = a.hit(dmg, dx, dz); } catch (e) {}
+  sfx.hit(); dmgNumber(a.x, a.h + 0.3, a.z, String(dmg), '#ffffff'); sparkHit(a.x, a.h * 0.6, a.z, '#ffe9a0');
+  if (a.roar && a.roar !== 'none') au.roar(a.roar);
+  if (r && r.killed) {
+    if (r.pelt) dropLoot(r.x ?? a.x, r.z ?? a.z, 'pelt:' + r.pelt);
+    addXP(r.xp || 5); poof(r.x ?? a.x, a.h * 0.5, r.z ?? a.z, '#c9a27a', 10);
+    try { const c = quests.event('hunt', { animal: a.name, map: cur.id }); questsDone(c); } catch (e) {}
   }
 }
 
@@ -1937,8 +2291,13 @@ function updatePlayer(dt) {
       const pressed = !!(gp.buttons[4]?.pressed);
       if (pressed && !o.btn) drinkPotion();
       o.btn = pressed;
+      const b5 = !!(gp.buttons[5]?.pressed);
+      if (o.hand === 'left' && b5 && !o.btn5) toggleRide();
+      if (o.hand === 'right' && b5 !== !!o.btn5) { talking = b5; try { voice()?.setTalking(b5); } catch (e) {} uiDirty = true; }
+      o.btn5 = b5;
     }
-    if (mx || mz) speed *= 1 + 1.3 * sprint;
+    if (riding) speed = (riding.speed || 7) * (0.55 + 0.45 * sprint) ;
+    else if (mx || mz) speed *= 1 + 1.3 * sprint;
   } else {
     rig.rotation.y = pcYaw; camera.rotation.set(pcPitch, 0, 0);
     const fx_ = -Math.sin(pcYaw), fz_ = -Math.cos(pcYaw), rx = Math.cos(pcYaw), rz = -Math.sin(pcYaw);
@@ -1946,9 +2305,11 @@ function updatePlayer(dt) {
     const s = (keys.KeyD || keys.ArrowRight ? 1 : 0) - (keys.KeyA || keys.ArrowLeft ? 1 : 0);
     mx = fx_ * f + rx * s; mz = fz_ * f + rz * s;
     if (keys.ShiftLeft || keys.ShiftRight) speed = 6.5;
+    if (riding) speed = (riding.speed || 7) * (keys.ShiftLeft || keys.ShiftRight ? 1 : 0.55);
   }
   const len = Math.hypot(mx, mz); if (len > 1) { mx /= len; mz /= len; }
   movePlayer(mx * speed * dt, mz * speed * dt);
+  if (riding) { try { wl.animateRidden(riding.model, Math.min(1, Math.hypot(mx, mz) * speed / (riding.speed || 7)), dt); } catch (e) {} }
   h = headPos(); if (walkable(h.x, h.z)) { safeX = h.x; safeZ = h.z; }
   const MA_ = cur.monsterArea, BA_ = cur.bossArena;
   const fighting = (MA_ && Math.hypot(h.x - MA_.x, h.z - MA_.z) < MA_.r + 3) || (BA_ && Math.hypot(h.x - BA_.x, h.z - BA_.z) < BA_.r + 3);
@@ -1964,12 +2325,60 @@ function applyLook(e) {
   const d = e.def, skyC = new THREE.Color(d.sky || '#9fd4ff');
   scene.fog.color.copy(skyC); setSky(skyC, d.sunColor || '#fff1d6');
   // maps that bring their own sky dome (a big back-side mesh in their live group) don't get ours on top
-  if (e.ownSky === undefined) { e.ownSky = false; if (d.live) d.live.traverse(o => { if (o.isMesh && o.material && o.material.side === THREE.BackSide && (o.renderOrder >= 1000 || o.frustumCulled === false)) e.ownSky = true; }); }
+  if (e.ownSky === undefined) { e.ownSky = false; if (d.live) d.live.traverse(o => { if (o.isMesh && o.material && o.material.side === THREE.BackSide && (o.renderOrder >= 1000 || o.frustumCulled === false)) { e.ownSky = true; e.skyDome = o; } }); }
   sky.visible = !e.ownSky;
   const [near, far] = d.fog || [120, 320]; scene.fog.near = near; scene.fog.far = Math.min(far, 360);
   sun.color.set(d.sunColor || '#fff1d6'); sun.intensity = d.sunIntensity ?? 2.4;
   const hm = d.hemi || ['#cfe6ff', '#3a2a1c', 1.1]; hemi.color.set(hm[0]); hemi.groundColor.set(hm[1]); hemi.intensity = hm[2];
+  // remember the daytime look so day/night can blend from it
+  dayLook = { fog: skyC.clone(), sun: sun.color.clone(), sunI: sun.intensity, hemiC: hemi.color.clone(), hemiG: hemi.groundColor.clone(), hemiI: hemi.intensity,
+    top: skyUni.top.value.clone(), hor: skyUni.hor.value.clone(), bot: skyUni.bot.value.clone(), cloud: skyUni.cloudCol.value.clone(), sunSky: skyUni.sunCol.value.clone(), map: e };
+  lastNight = -1;
   followShadow(headPos());
+}
+
+// =====================================================================
+//  DAY / NIGHT — everyone shares the same clock (based on real time), 20-minute days
+// =====================================================================
+const DAY_MS = 20 * 60 * 1000;
+const timeOverride = (() => { const v = new URLSearchParams(location.search).get('time'); return v === null ? null : Math.max(0, Math.min(1, +v || 0)); })();
+let dayLook = null, lastNight = -1, nightAmt = 0;
+const dayTime = () => timeOverride !== null ? timeOverride : (Date.now() % DAY_MS) / DAY_MS;   // 0 = midnight, 0.5 = noon
+const smooth = (a, b, x) => { const t = Math.max(0, Math.min(1, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
+function nightness(t) { return 1 - smooth(0.2, 0.3, t) * (1 - smooth(0.72, 0.82, t)); }
+const NIGHT_FOG = new THREE.Color('#0b1430'), NIGHT_SUN = new THREE.Color('#8fa8ff'), NIGHT_HEMI = new THREE.Color('#33406e'), NIGHT_GROUND = new THREE.Color('#141420');
+const NIGHT_TOP = new THREE.Color('#030714'), NIGHT_HOR = new THREE.Color('#14204a'), DUSK = new THREE.Color('#ff8a4a');
+const _nc = new THREE.Color();
+const starField = (() => {
+  const n = 700, pos = new Float32Array(n * 3);
+  for (let i = 0; i < n; i++) { const u = Math.random() * 2 - 1, a = Math.random() * Math.PI * 2, y = Math.abs(u) * 0.95 + 0.05, r = Math.sqrt(1 - y * y); pos.set([Math.cos(a) * r * 280, y * 280, Math.sin(a) * r * 280], i * 3); }
+  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  const p = new THREE.Points(g, new THREE.PointsMaterial({ color: '#ffffff', size: 1.6, sizeAttenuation: false, transparent: true, opacity: 0, depthWrite: false, fog: false }));
+  p.renderOrder = 1e6 + 1; p.frustumCulled = false; p.visible = false; scene.add(p);
+  p.onBeforeRender = (r, s, cam) => { cam.getWorldPosition(p.position); p.updateMatrixWorld(); };
+  return p;
+})();
+const moon = new THREE.Sprite(new THREE.SpriteMaterial({ map: GLOW_TEX, color: '#e8f0ff', transparent: true, opacity: 0, depthWrite: false, fog: false }));
+moon.scale.set(40, 40, 1); moon.renderOrder = 1e6 + 2; moon.frustumCulled = false; scene.add(moon);
+moon.onBeforeRender = (r, s, cam) => { cam.getWorldPosition(moon.position); moon.position.addScaledVector(SUN_DIR, 260); moon.updateMatrixWorld(); };
+function updateDayNight() {
+  if (!dayLook) return;
+  const t = dayTime(), n = nightness(t);
+  nightAmt = n;
+  // a warm glow around sunrise / sunset
+  const dusk = Math.max(0, 1 - Math.abs(n - 0.5) * 2) * 0.6;
+  if (Math.abs(n - lastNight) < 0.004 && lastNight >= 0) return;
+  lastNight = n;
+  const L = dayLook;
+  _nc.copy(L.fog).lerp(DUSK, dusk * 0.35).lerp(NIGHT_FOG, n * 0.9); scene.fog.color.copy(_nc); renderer.setClearColor(_nc);
+  sun.color.copy(L.sun).lerp(DUSK, dusk * 0.5).lerp(NIGHT_SUN, n); sun.intensity = L.sunI * (1 - 0.7 * n);
+  hemi.color.copy(L.hemiC).lerp(NIGHT_HEMI, n * 0.85); hemi.groundColor.copy(L.hemiG).lerp(NIGHT_GROUND, n * 0.85); hemi.intensity = L.hemiI * (1 - 0.3 * n);
+  skyUni.top.value.copy(L.top).lerp(NIGHT_TOP, n * 0.95); skyUni.hor.value.copy(L.hor).lerp(DUSK, dusk * 0.5).lerp(NIGHT_HOR, n * 0.9);
+  skyUni.bot.value.copy(L.bot).lerp(NIGHT_HOR, n * 0.9); skyUni.cloudCol.value.copy(L.cloud).lerp(NIGHT_HOR, n * 0.8); skyUni.sunCol.value.copy(L.sunSky).lerp(NIGHT_SUN, n);
+  const dome = L.map.skyDome;
+  if (dome && dome.material && dome.material.color) { dome.material.color.setRGB(1, 1, 1).lerp(DUSK, dusk * 0.25).lerp(_nc.setRGB(0.12, 0.15, 0.3), n * 0.92); }
+  starField.visible = n > 0.05; starField.material.opacity = Math.min(1, n * 1.3);
+  moon.visible = n > 0.05; moon.material.opacity = n;
 }
 function travelTo(id, silent) {
   const e = maps[id]; if (!e) return;
@@ -1978,7 +2387,13 @@ function travelTo(id, silent) {
   P_CHUNK.list.length = P_GLOW.list.length = P_RING.list.length = 0;
   clearAttacks();
   for (const mid of MAP_ORDER) removeBossView(mid);
+  if (riding) dismountHorse(true);
+  pinned = null;
+  try { wl.clear(); } catch (e) {}
+  for (const n of npcs) n.g.visible = n.mapId === id;
   cur = e; if (!flying) st.map = id;
+  try { wl.setMap(e); } catch (err) { console.error('wildlife', err); }
+  if (!silent) { try { questsDone(quests.event('travel', { map: id })); } catch (err) {} }
   showOnlyMap(id);
   applyLook(e);
   placePlayer(e.spawn.x, e.spawn.z, e.spawn.yaw || 0);
@@ -1988,6 +2403,210 @@ function travelTo(id, silent) {
   for (const b of boards) b._k = '';
   if (!silent) { sfx.portal(); flashT = 0.8; flashCol = 'white'; msg(`Welcome to the ${e.def.name}!`); }
   changed(); save();
+}
+
+// =====================================================================
+//  SOUNDS, QUESTS, WILDLIFE, HORSES, NPCs, PvP, FOOTSTEPS
+// =====================================================================
+const au = (() => { try { return createAudio(); } catch (e) { console.error(e); return null; } })() || {};
+for (const k of ['step', 'groan', 'roar', 'slice', 'stab', 'pullOut', 'bodyFall', 'speak', 'resume']) if (typeof au[k] !== 'function') au[k] = () => {};
+const quests = (() => { try { return createQuests(); } catch (e) { console.error(e); return null; } })() || { list: () => [], event: () => [], claim: () => null, resetsIn: () => ({ daily: 0, weekly: 0 }) };
+function questsDone(list) {
+  if (!Array.isArray(list) || !list.length) return;
+  msg(`📜 Quest complete: ${list[0].text}! Claim it at the QUEST board`); sfx.level(); uiDirty = true;
+}
+const wl = (() => { try { return createWildlife({ THREE, scene, mat }); } catch (e) { console.error(e); return null; } })() ||
+  { setMap() {}, update() {}, targets: () => [], nearestHorse: () => null, mount: () => null, dismount() {}, animateRidden() {}, clear() {} };
+wl.onHurtPlayer = (dmg, name) => { if (!flying) hurtPlayer(dmg); };
+wl.onRoar = (kind, x, z) => { if (Math.hypot(x - head.x, z - head.z) < 25) au.roar(kind); };
+
+// ---------- shop NPCs that talk ----------
+const npcs = [];
+function addNPC(kind, mapId, x, z, rotY, voiceP) {
+  let built; try { built = buildNPC(THREE, mat, kind); } catch (e) { console.error('npc', e); return null; }
+  built.g.position.set(x, 0, z); built.g.rotation.y = rotY; built.g.traverse(o => { if (o.isMesh) o.castShadow = true; });
+  scene.add(built.g);
+  // speech bubble
+  const c = document.createElement('canvas'); c.width = 512; c.height = 128;
+  const tex = new THREE.CanvasTexture(c); tex.colorSpace = THREE.SRGBColorSpace;
+  const bub = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthWrite: false, fog: false })); bub.scale.set(2.4, 0.6, 1); bub.visible = false; bub.renderOrder = 950;
+  scene.add(bub);
+  const n = { kind, mapId, g: built.g, upd: built.update, x, z, voice: voiceP, bub, c, tex, talkT: 0, greetT: 0, lastLine: '' };
+  npcs.push(n); return n;
+}
+function bubbleText(n, text) {
+  const g = n.c.getContext('2d'); g.clearRect(0, 0, 512, 128);
+  g.fillStyle = 'rgba(255,248,232,0.95)'; roundRect(g, 6, 6, 500, 96, 22); g.fill(); g.beginPath(); g.moveTo(236, 100); g.lineTo(256, 124); g.lineTo(276, 100); g.fill();
+  g.fillStyle = '#2a1a0c'; g.textAlign = 'center'; g.textBaseline = 'middle';
+  let fs = 30; do { g.font = `bold ${fs}px system-ui,sans-serif`; fs -= 2; } while (g.measureText(text).width > 470 && fs > 16);
+  if (g.measureText(text).width > 470) { const w = text.split(' '), h = Math.ceil(w.length / 2); g.fillText(w.slice(0, h).join(' '), 256, 36); g.fillText(w.slice(h).join(' '), 256, 72); }
+  else g.fillText(text, 256, 54);
+  n.tex.needsUpdate = true;
+}
+function npcSay(kind, cat) {
+  const n = npcs.find(o => o.kind === kind && o.mapId === cur.id); if (!n) return;
+  const lines = (NPC_LINES[kind] && NPC_LINES[kind][cat]) || []; if (!lines.length) return;
+  if (n.talkT > 0 && cat !== 'poor' && cat !== 'greet' && Math.random() < 0.5) return;   // don't chatter on every click
+  let line = lines[Math.floor(Math.random() * lines.length)];
+  if (line === n.lastLine && lines.length > 1) line = lines[(lines.indexOf(line) + 1) % lines.length];
+  n.lastLine = line; bubbleText(n, line); n.talkT = 3.2; n.bub.visible = true;
+  au.speak(line, n.voice);
+}
+function updateNPCs(dt) {
+  const h = headPos();
+  for (const n of npcs) {
+    if (n.mapId !== cur.id) continue;
+    const d = Math.hypot(n.x - h.x, n.z - h.z);
+    n.greetT -= dt;
+    if (d < 5.5 && n.greetT <= 0 && !flying) { n.greetT = 40; npcSay(n.kind, 'greet'); }
+    if (d > 9 && n.greetT > 0 && n.greetT < 38) n.greetT = Math.min(n.greetT, 6);
+    if (n.talkT > 0) { n.talkT -= dt; if (n.talkT <= 0) n.bub.visible = false; }
+    n.bub.position.set(n.x, 2.55, n.z);
+    if (d < 25) { try { n.upd(dt, n.talkT > 0, d < 12 ? h : null); } catch (e) {} }
+  }
+}
+{
+  const I = maps.island.def.extra;
+  const behind = (info, dz) => { const o = new THREE.Vector3(0, 0, dz).applyAxisAngle(Yaxis, info.rotY); return [info.x + o.x, info.z + o.z]; };
+  const [sx, sz] = behind(I.smithStall, 0.4); addNPC('smith', 'island', sx, sz, I.smithStall.rotY, 'smith');
+  const [tx, tz] = behind(I.traderStall, 0.4); addNPC('trader', 'island', tx, tz, I.traderStall.rotY, 'trader');
+  addNPC('room', 'island', I.KIOSK.x + 0.2, I.KIOSK.z + 1.6, -Math.PI / 2, 'keeper');
+  addNPC('quest', 'island', QUEST_SPOT.x - 1.9, QUEST_SPOT.z - 0.4, QUEST_SPOT.rotY, 'quest');
+  maps.island.cols.push([QUEST_SPOT.x - 1.9, QUEST_SPOT.z - 0.4, 0.4], [I.KIOSK.x + 0.2, I.KIOSK.z + 1.6, 0.4]);
+  for (const id of MAP_ORDER) { const e = maps[id]; if (!e || !e.portal) continue;
+    const o = new THREE.Vector3(-3.4, 0, 0.6).applyAxisAngle(Yaxis, e.portal.rotY);
+    const n = addNPC('portal', id, e.portal.x + o.x, e.portal.z + o.z, e.portal.rotY, 'keeper'); if (n) e.cols.push([n.x, n.z, 0.4]); }
+}
+// ---------- quest board (next to the quest giver, by the plaza) ----------
+{
+  const Q = QUEST_SPOT;
+  const post = new THREE.Mesh(new THREE.BoxGeometry(2.6, 0.18, 0.2), tmat('#6b4226', WOOD_TEX)); post.position.set(Q.x, 3.0, Q.z); post.rotation.y = Q.rotY; scene.add(shadowed(post));
+  for (const sx of [-1.2, 1.2]) { const o = new THREE.Vector3(sx, 0, 0).applyAxisAngle(Yaxis, Q.rotY); const p = new THREE.Mesh(new THREE.BoxGeometry(0.16, 3.1, 0.16), tmat('#5a341b', WOOD_TEX)); p.position.set(Q.x + o.x, 1.55, Q.z + o.z); scene.add(shadowed(p)); maps.island.cols.push([Q.x + o.x, Q.z + o.z, 0.25]); }
+  const f = new THREE.Vector3(0, 0, 0.05).applyAxisAngle(Yaxis, Q.rotY);
+  makeBoard('island', Q.x + f.x, 1.75, Q.z + f.z, Q.rotY, 2.2, 1024, 700, {
+    rects: () => quests.list().map((q, i) => (q.done && !q.claimed) ? [800, 112 + i * 88 + (i >= 3 ? 40 : 0), 196, 70] : [0, 0, 0, 0]),
+    key: () => JSON.stringify(quests.list().map(q => [q.progress, q.done, q.claimed])) + Math.floor(Date.now() / 60000),
+    draw(g, b) {
+      boardBg(g, b, 'QUESTS');
+      const L = quests.list(), R = quests.resetsIn ? quests.resetsIn() : { daily: 0, weekly: 0 };
+      const hm = ms => { const m = Math.max(0, Math.floor(ms / 60000)); return m >= 1440 ? `${Math.floor(m / 1440)}d ${Math.floor(m % 1440 / 60)}h` : `${Math.floor(m / 60)}h ${m % 60}m`; };
+      g.textAlign = 'left'; g.font = 'bold 26px system-ui,sans-serif'; g.fillStyle = '#ffd27a';
+      g.fillText(`DAILY  (new in ${hm(R.daily)})`, 30, 96); g.fillText(`WEEKLY  (new in ${hm(R.weekly)})`, 30, 96 + 3 * 88 + 40);
+      L.forEach((q, i) => {
+        const y = 112 + i * 88 + (i >= 3 ? 40 : 0);
+        g.fillStyle = q.claimed ? '#2e3a2a' : '#46291a'; roundRect(g, 24, y, 976, 78, 12); g.fill();
+        g.fillStyle = q.claimed ? '#8fa88a' : '#fff'; g.font = 'bold 26px system-ui,sans-serif'; g.textAlign = 'left'; g.fillText(q.text, 44, y + 24);
+        const frac = Math.min(1, q.progress / Math.max(1, q.goal));
+        g.fillStyle = '#20140b'; roundRect(g, 44, y + 44, 420, 18, 9); g.fill(); g.fillStyle = q.done ? '#6dff8a' : '#5fb8ff'; roundRect(g, 44, y + 44, Math.max(18, 420 * frac), 18, 9); g.fill();
+        g.fillStyle = '#d9c3a3'; g.font = '20px system-ui,sans-serif'; g.fillText(`${Math.min(q.progress, q.goal)} / ${q.goal}`, 476, y + 54);
+        const rw = q.reward || {}; g.fillStyle = '#ffe08a'; g.fillText(`${rw.coins ? rw.coins + ' coins ' : ''}${rw.xp ? rw.xp + ' XP ' : ''}${matsText(rw.mats)}`, 560, y + 54);
+        if (q.done && !q.claimed) { btn(g, b, i, 800, y + 4, 186, 70, '#2c6a2a', '#3f8a3a'); g.fillStyle = '#fff'; g.font = 'bold 28px system-ui,sans-serif'; g.textAlign = 'center'; g.fillText('CLAIM', 893, y + 40); }
+        else if (q.claimed) { g.fillStyle = '#6dff8a'; g.textAlign = 'right'; g.font = 'bold 24px system-ui,sans-serif'; g.fillText('✓ DONE', 980, y + 24); }
+      });
+      footer(g, b, 'Quests reset every day and every week');
+    },
+    click(i, b) {
+      const q = quests.list()[i]; if (!q) return;
+      const r = quests.claim(q.id); if (!r) return;
+      st.coins += r.coins || 0; for (const [k, n] of Object.entries(r.mats || {})) st.mats[k] = (st.mats[k] || 0) + n;
+      addXP(r.xp || 0); sfx.buy(); npcSay('quest', 'done'); boardNote(b, 'Reward claimed!'); changed(); save();
+    },
+  });
+}
+// ---------- PvP arena warning sign ----------
+makeBoard('island', PB.x + 2.4, 1.7, PB.z1 + 0.6, 0, 1.6, 768, 420, {
+  rects: () => [], key: () => '',
+  draw(g, b) {
+    g.fillStyle = '#2a0e0e'; g.fillRect(0, 0, 768, 420); g.fillStyle = '#4a1a1a'; g.fillRect(10, 10, 748, 400);
+    g.textAlign = 'center'; g.fillStyle = '#ff6b5b'; g.font = 'bold 64px Georgia, serif'; g.fillText('⚔ PvP ARENA ⚔', 384, 80);
+    g.fillStyle = '#ffe2c0'; g.font = '30px system-ui,sans-serif';
+    ['Inside the arena, other knights', 'can fight you — and you can fight them.', 'Beat a knight to loot part of their backpack.', 'Outside the arena, everyone is safe.'].forEach((t, i) => g.fillText(t, 384, 160 + i * 52));
+  },
+});
+const inPvp = () => cur.id === 'island' && !flying && Math.hypot(head.x - PVP.x, head.z - PVP.z) < PVP.r;
+let lastPvpHitBy = null, lastPvpHitT = -99, wasInPvp = false;
+try {
+  net.on('pvpHit', (d, from) => {
+    if (!d || (d.to && d.to !== net.id) || !inPvp()) return;
+    const o = net.others.get(from), s2 = o && o.state;
+    if (!s2 || s2.map !== 'island' || !s2.h || Math.hypot(s2.h[0] - head.x, s2.h[2] - head.z) > 4.5) return;   // must really be next to you
+    lastPvpHitBy = from; lastPvpHitT = T;
+    au.groan(); hurtPlayer(Math.max(0, Math.min(250, +d.dmg || 0)), d.weak ? 0.7 : 0);
+  });
+  net.on('pvpLoot', (d, from) => {
+    if (!d || !d.items || cur.id !== 'island') return;
+    let n = 0;
+    for (const [kind, cnt] of Object.entries(d.items)) for (let k = 0; k < Math.min(cnt | 0, 8) && n < 24; k++, n++) {
+      if (kind === 'coin') dropCoin(+d.x || head.x, +d.z || head.z, Math.min(500, cnt | 0)), k = 99;
+      else dropLoot(+d.x || head.x, +d.z || head.z, kind);
+    }
+    const name = net.others.get(from)?.state?.name;
+    msg(`⚔ You beat ${/^Knight \d{4}$/.test(name) ? name : 'a knight'}! Grab their loot!`); sfx.level();
+  });
+} catch (e) {}
+function pvpDeath(killer) {
+  // lose about a third of your backpack to the knight who beat you
+  const items = {}; let any = false;
+  const take = (obj, prefix) => { for (const k in obj) { const n = Math.floor(obj[k] * 0.35); if (n > 0) { obj[k] -= n; items[prefix + k] = n; any = true; } } };
+  take(st.items, ''); take(st.pelts, 'pelt:'); take(st.mats, 'mat:');
+  const coins = Math.floor(st.coins * 0.1); if (coins > 0) { st.coins -= coins; items.coin = coins; any = true; }
+  try { if (any) net.sendTo ? net.sendTo(killer, 'pvpLoot', { items, x: r2(head.x), z: r2(head.z) }) : net.send('pvpLoot', { to: killer, items, x: head.x, z: head.z }); } catch (e) {}
+  lastPvpHitBy = null; st.hp = maxHP(); sfx.dead(); au.bodyFall();
+  placePlayer(cur.spawn.x, cur.spawn.z, cur.spawn.yaw);
+  msg(any ? 'You were beaten in the arena and lost some loot!' : 'You were beaten in the arena!'); changed(); save();
+}
+// ---------- horses ----------
+let riding = null, rideDist = 0;
+const RIDE_H = 0.85;
+function toggleRide() {
+  if (flying) return;
+  if (riding) { dismountHorse(false); return; }
+  const h = headPos(), hr = wl.nearestHorse(h.x, h.z, 3.2);
+  if (!hr) { msg('Walk up to a wild horse to ride it'); return; }
+  if (!st.saddle) { sfx.no(); msg('You need a Saddle! Craft one at the BLACKSMITH (Gear tab)'); return; }
+  const r = wl.mount(hr.id); if (!r || !r.model) return;
+  riding = r; rideDist = 0;
+  rig.add(r.model); r.model.position.set(0, -RIDE_H, 0); r.model.rotation.set(0, 0, 0);
+  rig.position.y = RIDE_H; sfx.buy(); msg(`🐎 Riding ${r.name || 'a horse'} (speed ${Math.round((r.speed || 7) * 3.6)} km/h). Press F / Y to get off`);
+}
+function dismountHorse(silent) {
+  if (!riding) return;
+  const m = riding.model, h = headPos();
+  rig.remove(m); rig.position.y = 0;
+  const yaw = rig.rotation.y + (renderer.xr.isPresenting ? 0 : 0);
+  try { wl.dismount(m, h.x + Math.cos(yaw) * 1.6, h.z - Math.sin(yaw) * 1.6, yaw); } catch (e) {}
+  if (rideDist > 1) { try { questsDone(quests.event('ride', { meters: Math.round(rideDist) })); } catch (e) {} }
+  riding = null; if (!silent) msg('You got off the horse');
+}
+// ---------- footsteps (sound depends on the ground) ----------
+let stepAcc = 0, lastStepX = 0, lastStepZ = 0;
+function surfaceHere(x, z) {
+  const d = cur.def, lx = x - cur.ox, lz = z - cur.oz;
+  if (d.surfaceAt) { try { return d.surfaceAt(lx, lz); } catch (e) {} }
+  const inC = A => A && Math.hypot(x - A.x, z - A.z) < A.r + 2;
+  if (cur.id === 'desert') return inC(cur.bossArena) || Math.hypot(x - cur.spawn.x, z - cur.spawn.z) < 9 ? 'stone' : 'sand';
+  if (cur.id === 'snow') return inC(cur.monsterArea) ? 'ice' : inC(cur.bossArena) ? 'stone' : 'snow';
+  if (cur.id === 'volcano') return 'rock';
+  return 'grass';
+}
+function updateFootsteps(dt) {
+  const h = headPos(), d = Math.hypot(h.x - lastStepX, h.z - lastStepZ); lastStepX = h.x; lastStepZ = h.z;
+  if (flying || d > 3) { stepAcc = 0; return; }
+  stepAcc += d;
+  const stride = riding ? 1.6 : 0.8;
+  if (stepAcc >= stride) { stepAcc = 0; au.step(riding ? 'dirt' : surfaceHere(h.x, h.z)); if (riding) au.step(riding ? 'dirt' : 'dirt'); }
+  if (riding) rideDist += d;
+}
+// ---------- first-person armour on your hands ----------
+let armorFP = null;
+function buildFPArmor() {
+  if (armorFP) { for (const o of [armorFP.left, armorFP.right]) if (o && o.parent) o.parent.remove(o); }
+  try { armorFP = buildArmorFP(THREE, st.armor, GEAR_ENV || envTex); } catch (e) { armorFP = null; }
+  if (!armorFP) return;
+  gauntlet.add(armorFP.left); swordHolder.add(armorFP.right);
+  const hasArmor = st.armor.chest > 0 || st.armor.helmet > 0 || st.armor.legs > 0;
+  gauntlet.children.forEach(c => { if (c !== armorFP.left) c.visible = !hasArmor; });
+  changed();
 }
 
 // =====================================================================
@@ -2005,7 +2624,7 @@ if (navigator.xr && navigator.xr.isSessionSupported) {
   }).catch(() => { vrBtn.textContent = 'VR not available here'; });
 } else { vrBtn.textContent = 'VR not available here'; vrNote.textContent = 'Open this page in your VR headset\'s browser (like Meta Quest Browser) to play in VR.'; }
 vrBtn.onclick = async () => {
-  audioOn();
+  audioOn(); au.resume();
   try {
     try { renderer.xr.setFramebufferScaleFactor(fastGfx() ? 0.8 : 1.0); } catch (e) {}
     const session = await navigator.xr.requestSession('immersive-vr', { optionalFeatures: ['local-floor', 'bounded-floor'] });
@@ -2035,20 +2654,26 @@ function applyGfx() {
 if ($('gfxBtn')) $('gfxBtn').onclick = () => { gfx = fastGfx() ? 'high' : 'fast'; try { localStorage.setItem(GFX_KEY, gfx); } catch (e) {} applyGfx(); };
 applyGfx();
 pcBtn.onclick = () => {
-  audioOn();
+  audioOn(); au.resume();
   mode = 'pc'; menu.style.display = 'none'; $('hud').style.display = 'block'; $('cross').style.display = 'block'; _domKey = ''; uiDirty = true;
   $('flyHelp').style.display = flying ? 'block' : 'none';
   canvas.requestPointerLock?.();
 };
 $('resetBtn').onclick = () => {
   if (!confirm('Erase all your coins, swords, levels and loot and start over?')) return;
-  st.coins = 0; st.owned = SWORDS.map((_, i) => i === 0); st.eq = 0; st.pots = [0, 0]; st.level = 1; st.xp = 0; st.hp = maxHP();
+  st.coins = 0; st.owned = SWORDS.map((_, i) => i === 0); st.eq = 0; st.med = 2; st.level = 1; st.xp = 0; st.hp = maxHP();
   for (const it of ITEMS) st.items[it.id] = 0;
-  buildSword(); travelTo('island', true); save(); changed(); msg('Progress reset');
+  for (const k in st.pelts) st.pelts[k] = 0; for (const k in st.mats) st.mats[k] = 0;
+  st.armor = { helmet: 0, chest: 0, legs: 0 }; st.ownedArmor = { helmet: [true], chest: [true], legs: [true] }; st.up = { sword: {}, helmet: {}, chest: {}, legs: {} }; st.saddle = false; st.bag = 0;
+  buildSword(); buildFPArmor(); travelTo('island', true); save(); changed(); msg('Progress reset');
 };
 addEventListener('resize', () => { if (renderer.xr.isPresenting) return; camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight); });
 
 // ---------- go! ----------
+try { GEAR_ENV = makeEnv(THREE, renderer); } catch (e) { GEAR_ENV = null; }
+buildSword(); buildFPArmor();
+menu.style.display = 'none';
+playIntro({ audio: au }).catch(() => {}).then(() => { if (mode === 'menu' && !renderer.xr.isPresenting) menu.style.display = 'flex'; });
 travelTo(maps[st.map] && st.level >= MAP_UNLOCK[st.map] ? st.map : 'island', true);
 if (flying) setFlying(true);
 try { net.start(); } catch (e) {}
@@ -2066,7 +2691,12 @@ renderer.setAnimationLoop(() => {
     updateMonsters(dt);
     updateDrops(dt);
     updateAttacks(dt);
+    updateHeal(dt);
+    updateFootsteps(dt);
+    const pv = inPvp(); if (pv !== wasInPvp) { wasInPvp = pv; msg(pv ? '⚔ You entered the PvP ARENA — other knights can fight you here!' : 'You left the PvP arena. You are safe.'); uiDirty = true; }
   }
+  { const tday = dayTime(); try { wl.update(dt, { px: head.x, pz: head.z, time: tday, night: nightAmt > 0.5, flying }); } catch (e) {} }
+  updateNPCs(dt);
   camera.getWorldQuaternion(tmpQ);
   updateBosses(dt);
   sendMyState();
@@ -2087,6 +2717,7 @@ renderer.setAnimationLoop(() => {
   netT += dt; if (netT > 1) { netT = 0; uiDirty = true; }
   if (uiDirty) drawUI();
   saveTimer += dt; if (saveDirty && saveTimer > 2) { saveTimer = 0; save(); }
+  updateDayNight();
   renderer.render(scene, camera);
 });
 window.__ss27 = { renderer, scene, camera,
