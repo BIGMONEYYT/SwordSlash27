@@ -41,12 +41,12 @@
   <div id="vrNote"></div>
   <button id="pcBtn">Preview on computer (no headset)</button>
   <div class="controls">
-    <div><b>In VR</b>Left stick: walk<br>Right stick: turn<br>Swing your real arm to slash<br>Point + trigger: buy at a shop<br>X or A: drink a potion</div>
-    <div><b>Computer preview</b>WASD: walk · Shift: run<br>Mouse: look<br>Click: slash / buy<br>Q: drink a potion<br>Esc: pause</div>
+    <div><b>In VR</b>Left stick: walk<br>Swing arms while walking: sprint<br>Right stick: turn<br>Swing your sword arm to slash<br>Point + trigger: buy / sell at shops<br>X or A: drink a potion</div>
+    <div><b>Computer preview</b>WASD: walk · Shift: run<br>Mouse: look<br>Click: slash / buy / sell<br>Q: drink a potion<br>Esc: pause</div>
   </div>
   <button id="resetBtn">Reset saved progress</button>
 </div></div>
-<div id="hud"><div id="hpbar"><div id="hpfill"></div></div><div class="row" id="hpTxt"></div><div class="row" id="coinTxt"></div><div class="row" id="swordTxt"></div><div class="row" id="potTxt"></div></div>
+<div id="hud"><div id="hpbar"><div id="hpfill"></div></div><div class="row" id="hpTxt"></div><div class="row" id="coinTxt"></div><div class="row" id="swordTxt"></div><div class="row" id="potTxt"></div><div class="row" id="lootTxt"></div></div>
 <div id="cross"></div>
 <div id="toast"></div>
 
@@ -457,18 +457,6 @@ const torchFlames = [];
   }
   const hbar = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.1, 3.2), barMat);
   hbar.position.set(gateX, 4.0, AR.z); world.add(hbar);
-  // "MONSTER GROUNDS" sign facing the bridge
-  const c = document.createElement('canvas'); c.width = 1024; c.height = 192;
-  const ctx = c.getContext('2d');
-  ctx.fillStyle = '#4b4a50'; ctx.fillRect(0, 0, 1024, 192);
-  ctx.strokeStyle = '#c0392b'; ctx.lineWidth = 10; ctx.strokeRect(12, 12, 1000, 168);
-  let fsz = 96; do { ctx.font = `bold ${fsz}px Georgia, serif`; fsz -= 2; } while (ctx.measureText('MONSTER GROUNDS').width > 930);
-  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-  ctx.fillStyle = '#1b1b1f'; ctx.fillText('MONSTER GROUNDS', 516, 102);
-  ctx.fillStyle = '#ffd27a'; ctx.fillText('MONSTER GROUNDS', 512, 98);
-  const tex = new THREE.CanvasTexture(c); tex.colorSpace = THREE.SRGBColorSpace; tex.anisotropy = 4;
-  const signM = new THREE.Mesh(new THREE.PlaneGeometry(5.8, 1.09), new THREE.MeshStandardMaterial({ map: tex, roughness: 0.9 }));
-  signM.position.set(gateX + 0.91, 5.7, AR.z); signM.rotation.y = Math.PI / 2; world.add(signM);
 }
 
 // a few boulders inside the arena
@@ -538,12 +526,37 @@ const POTIONS = [
   { name: 'Small Potion', heal: 40, price: 15, color: '#ff5d73' },
   { name: 'Big Potion', heal: 100, price: 40, color: '#c13cff' },
 ];
+// loot that monsters drop — the TRADER buys it. Rarer loot sells for more.
+const ITEMS = [
+  { id: 'goo', name: 'Slime Goo', value: 4, color: '#6fe36a', rare: 0 },
+  { id: 'bone', name: 'Bone', value: 6, color: '#efe6d2', rare: 0 },
+  { id: 'ear', name: 'Goblin Ear', value: 9, color: '#79b13f', rare: 0 },
+  { id: 'dagger', name: 'Rusty Dagger', value: 16, color: '#a7adb4', rare: 1 },
+  { id: 'ring', name: 'Silver Ring', value: 30, color: '#dfe6ee', rare: 1 },
+  { id: 'gem', name: 'Blue Gem', value: 55, color: '#3aa0ff', rare: 2 },
+  { id: 'horn', name: 'Brute Horn', value: 80, color: '#e8d9b0', rare: 2 },
+  { id: 'crown', name: 'Gold Crown', value: 160, color: '#ffcc33', rare: 3 },
+];
+const ITEM = Object.fromEntries(ITEMS.map(it => [it.id, it]));
+const RARE_COLORS = ['#ffffff', '#7dff9a', '#6fc3ff', '#ffcc33'];
+// what each monster can drop: [thing, chance weight]  ('pot' = small potion, 'bigpot' = big potion)
+const DROPS = {
+  slime: { rolls: 1, table: [['none', 30], ['goo', 45], ['pot', 12], ['ring', 6], ['gem', 2]] },
+  goblin: { rolls: 2, table: [['none', 30], ['ear', 28], ['bone', 18], ['dagger', 14], ['pot', 8], ['ring', 6], ['gem', 3], ['crown', 1]] },
+  brute: { rolls: 4, table: [['horn', 28], ['bone', 10], ['dagger', 10], ['ring', 15], ['gem', 18], ['bigpot', 12], ['crown', 7]] },
+};
+function rollDrop(type) {
+  const t = DROPS[type].table, tot = t.reduce((a, [, w]) => a + w, 0);
+  let r = Math.random() * tot;
+  for (const [id, w] of t) { if ((r -= w) < 0) return id; }
+  return 'none';
+}
 const MAXHP = 100, MAX_POTIONS = 9;
 const START = { x: 28, z: -1.5, yaw: -Math.PI / 2 }; // in the market plaza, facing the two stalls
 
 // ---------- save / load ----------
 const SAVE_KEY = 'swordslash27_save_v1';
-const st = { coins: 0, owned: SWORDS.map((_, i) => i === 0), eq: 0, pots: [0, 0], hp: MAXHP };
+const st = { coins: 0, owned: SWORDS.map((_, i) => i === 0), eq: 0, pots: [0, 0], hp: MAXHP, items: Object.fromEntries(ITEMS.map(it => [it.id, 0])) };
 try {
   const d = JSON.parse(localStorage.getItem(SAVE_KEY) || 'null');
   if (d) {
@@ -552,11 +565,12 @@ try {
     if (Number.isInteger(d.eq) && st.owned[d.eq]) st.eq = d.eq;
     if (Array.isArray(d.pots)) st.pots = [0, 1].map(i => Math.max(0, Math.min(MAX_POTIONS, d.pots[i] | 0)));
     if (Number.isFinite(d.hp) && d.hp > 0) st.hp = Math.min(MAXHP, d.hp);
+    if (d.items && typeof d.items === 'object') for (const it of ITEMS) st.items[it.id] = Math.max(0, d.items[it.id] | 0);
   }
 } catch (e) {}
 let saveDirty = false, saveTimer = 0;
 function save() {
-  try { localStorage.setItem(SAVE_KEY, JSON.stringify({ coins: st.coins, owned: st.owned, eq: st.eq, pots: st.pots, hp: Math.ceil(st.hp) })); } catch (e) {}
+  try { localStorage.setItem(SAVE_KEY, JSON.stringify({ coins: st.coins, owned: st.owned, eq: st.eq, pots: st.pots, hp: Math.ceil(st.hp), items: st.items })); } catch (e) {}
   saveDirty = false;
 }
 function changed() { saveDirty = true; uiDirty = true; }
@@ -630,9 +644,9 @@ const gauntlet = new THREE.Group();
 
 // ---------- HUD ----------
 const $ = id => document.getElementById(id);
-const hudC = document.createElement('canvas'); hudC.width = 640; hudC.height = 200;
+const hudC = document.createElement('canvas'); hudC.width = 640; hudC.height = 240;
 const hudTex = new THREE.CanvasTexture(hudC); hudTex.colorSpace = THREE.SRGBColorSpace;
-const hudMesh = new THREE.Mesh(new THREE.PlaneGeometry(0.5, 0.156),
+const hudMesh = new THREE.Mesh(new THREE.PlaneGeometry(0.5, 0.1875),
   new THREE.MeshBasicMaterial({ map: hudTex, transparent: true, depthTest: false, depthWrite: false, fog: false, toneMapped: false }));
 hudMesh.position.set(0, -0.42, -1.0); hudMesh.rotation.x = -0.38; hudMesh.renderOrder = 1000; hudMesh.visible = false;
 camera.add(hudMesh);
@@ -654,6 +668,8 @@ function coinIcon(g, x, y, r) {
   g.fillStyle = '#b8860b'; g.font = `bold ${r * 1.2}px system-ui,sans-serif`; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText('$', x, y + 1);
 }
 function roundRect(g, x, y, w, h, r) { g.beginPath(); g.moveTo(x + r, y); g.arcTo(x + w, y, x + w, y + h, r); g.arcTo(x + w, y + h, x, y + h, r); g.arcTo(x, y + h, x, y, r); g.arcTo(x, y, x + w, y, r); g.closePath(); }
+const lootCount = () => ITEMS.reduce((a, it) => a + st.items[it.id], 0);
+const lootValue = () => ITEMS.reduce((a, it) => a + st.items[it.id] * it.value, 0);
 function drawUI() {
   const hp = Math.ceil(st.hp), sw = SWORDS[st.eq];
   // computer HUD
@@ -662,10 +678,11 @@ function drawUI() {
   $('coinTxt').textContent = `🪙 ${st.coins} coins`;
   $('swordTxt').innerHTML = `⚔ <span style="color:${sw.blade}">${sw.name}</span> (${sw.dmg} dmg)`;
   $('potTxt').textContent = `🧪 ${st.pots[0]} small · ${st.pots[1]} big  (Q to drink)`;
+  $('lootTxt').textContent = `🎒 ${lootCount()} loot (worth ${lootValue()} coins at the TRADER)`;
   // VR HUD
   const g = hudC.getContext('2d');
-  g.clearRect(0, 0, 640, 200);
-  g.fillStyle = 'rgba(15,18,28,0.72)'; roundRect(g, 4, 4, 632, 192, 26); g.fill();
+  g.clearRect(0, 0, 640, 240);
+  g.fillStyle = 'rgba(15,18,28,0.72)'; roundRect(g, 4, 4, 632, 232, 26); g.fill();
   g.fillStyle = '#2a0e10'; roundRect(g, 26, 22, 588, 40, 18); g.fill();
   g.fillStyle = hp > 30 ? '#e8414a' : '#ff8a1f'; roundRect(g, 26, 22, Math.max(36, 588 * hp / MAXHP), 40, 18); g.fill();
   g.fillStyle = '#fff'; g.font = 'bold 28px system-ui,sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
@@ -673,9 +690,10 @@ function drawUI() {
   g.textAlign = 'left';
   coinIcon(g, 46, 98, 18); g.fillStyle = '#ffe08a'; g.font = 'bold 32px system-ui,sans-serif'; g.fillText(String(st.coins), 74, 99);
   g.fillStyle = sw.blade; g.fillRect(210, 84, 10, 30); g.fillStyle = '#fff'; g.font = 'bold 28px system-ui,sans-serif'; g.fillText(sw.name, 232, 99);
-  g.fillStyle = '#ff7b8f'; g.font = 'bold 24px system-ui,sans-serif'; g.fillText(`Potions ${st.pots[0]}+${st.pots[1]}`, 480, 99);
-  if (msgT > 0) { g.fillStyle = '#ffe9a8'; g.font = 'bold 28px system-ui,sans-serif'; g.textAlign = 'center'; g.fillText(msgText, 320, 156); }
-  else { g.fillStyle = '#93a0b8'; g.font = '22px system-ui,sans-serif'; g.textAlign = 'center'; g.fillText('X / A: drink potion', 320, 156); }
+  g.fillStyle = '#ff7b8f'; g.font = 'bold 26px system-ui,sans-serif'; g.fillText(`Potions ${st.pots[0]} + ${st.pots[1]} big`, 30, 144);
+  g.fillStyle = '#9ad7ff'; g.fillText(`Loot ${lootCount()} (${lootValue()}c)`, 340, 144);
+  if (msgT > 0) { g.fillStyle = '#ffe9a8'; g.font = 'bold 28px system-ui,sans-serif'; g.textAlign = 'center'; g.fillText(msgText, 320, 198); }
+  else { g.fillStyle = '#93a0b8'; g.font = '22px system-ui,sans-serif'; g.textAlign = 'center'; g.fillText('X / A: drink potion', 320, 198); }
   hudTex.needsUpdate = true;
   uiDirty = false;
 }
@@ -692,43 +710,61 @@ function makeShop(info, kind) {
   scene.add(mesh);
   return { kind, mesh, c, tex, x: info.x, z: info.z, hover: -1, note: '', noteT: 0, key: '' };
 }
-const shops = [makeShop(smithStall, 'sword'), makeShop(traderStall, 'potion')];
-const ROW_TOP = 92, ROW_H = 66;
+const shops = [makeShop(smithStall, 'sword'), makeShop(traderStall, 'trader')];
+// row layout of each board: [top, height] in canvas pixels
+function rowsOf(sh) {
+  if (sh.kind === 'sword') return SWORDS.map((_, i) => [92 + i * 66, 66]);
+  return [...ITEMS.map((_, i) => [84 + i * 46, 46]), [456, 58]]; // last row = SELL ALL
+}
 queueMicrotask(() => shops.forEach(drawShop));
 function drawShop(sh) {
-  const key = [sh.hover, sh.note, st.coins, st.eq, st.owned.join(), st.pots.join()].join('|');
+  const key = [sh.hover, sh.note, st.coins, st.eq, st.owned.join(), JSON.stringify(st.items)].join('|');
   if (key === sh.key) return; sh.key = key;
-  const g = sh.c.getContext('2d');
+  const g = sh.c.getContext('2d'), rows = rowsOf(sh);
   g.fillStyle = '#3b2414'; g.fillRect(0, 0, 1024, 560);
   g.fillStyle = '#5a3a22'; g.fillRect(10, 10, 1004, 540);
   g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillStyle = '#ffe2a8'; g.font = 'bold 50px Georgia, serif';
-  g.fillText(sh.kind === 'sword' ? 'SWORDSMITH' : 'TRADER — Potions', 512, 48);
-  coinIcon(g, 860, 48, 20); g.fillStyle = '#ffe08a'; g.font = 'bold 34px system-ui,sans-serif'; g.textAlign = 'left'; g.fillText(String(st.coins), 888, 50);
-  const rows = sh.kind === 'sword' ? SWORDS : POTIONS;
-  const rh = sh.kind === 'sword' ? ROW_H : 110;
-  rows.forEach((it, i) => {
-    const y = ROW_TOP + i * rh;
-    g.fillStyle = sh.hover === i ? '#8a5a35' : '#46291a'; roundRect(g, 24, y + 4, 976, rh - 8, 14); g.fill();
-    if (sh.hover === i) { g.strokeStyle = '#ffd27a'; g.lineWidth = 4; g.stroke(); }
+  g.fillText(sh.kind === 'sword' ? 'SWORDSMITH' : 'TRADER — I buy loot!', 480, 46);
+  coinIcon(g, 860, 46, 20); g.fillStyle = '#ffe08a'; g.font = 'bold 34px system-ui,sans-serif'; g.textAlign = 'left'; g.fillText(String(st.coins), 888, 48);
+  rows.forEach(([y, rh], i) => {
+    const hov = sh.hover === i;
+    const isAll = sh.kind === 'trader' && i === ITEMS.length;
+    g.fillStyle = isAll ? (hov ? '#3f8a3a' : '#2c6a2a') : hov ? '#8a5a35' : '#46291a';
+    roundRect(g, 24, y + 3, 976, rh - 6, 12); g.fill();
+    if (hov) { g.strokeStyle = '#ffd27a'; g.lineWidth = 4; g.stroke(); }
     const cy = y + rh / 2;
-    g.fillStyle = sh.kind === 'sword' ? it.blade : it.color;
-    if (sh.kind === 'sword') g.fillRect(44, cy - 20, 14, 40); else { g.beginPath(); g.arc(56, cy + 4, 22, 0, 7); g.fill(); g.fillRect(50, cy - 30, 12, 16); }
-    g.fillStyle = '#fff'; g.textAlign = 'left'; g.font = `bold ${sh.kind === 'sword' ? 34 : 40}px system-ui,sans-serif`;
-    g.fillText(it.name, 96, cy);
-    g.fillStyle = '#d9c3a3'; g.font = `${sh.kind === 'sword' ? 28 : 32}px system-ui,sans-serif`;
-    g.fillText(sh.kind === 'sword' ? `Damage ${it.dmg}` : `+${it.heal} HP   (you have ${st.pots[i]})`, sh.kind === 'sword' ? 470 : 380, cy);
-    g.textAlign = 'right'; g.font = 'bold 32px system-ui,sans-serif';
-    if (sh.kind === 'sword' && st.eq === i) { g.fillStyle = '#6dff8a'; g.fillText('EQUIPPED', 980, cy); }
-    else if (sh.kind === 'sword' && st.owned[i]) { g.fillStyle = '#9ad7ff'; g.fillText('EQUIP', 980, cy); }
-    else {
-      g.fillStyle = st.coins >= it.price ? '#ffe08a' : '#ff6b6b'; g.fillText(String(it.price), 980, cy);
-      const w = g.measureText(String(it.price)).width; coinIcon(g, 980 - w - 26, cy, 17);
+    if (sh.kind === 'sword') {
+      const it = SWORDS[i];
+      g.fillStyle = it.blade; g.fillRect(44, cy - 20, 14, 40);
+      g.fillStyle = '#fff'; g.textAlign = 'left'; g.font = 'bold 34px system-ui,sans-serif'; g.fillText(it.name, 96, cy);
+      g.fillStyle = '#d9c3a3'; g.font = '28px system-ui,sans-serif'; g.fillText(`Damage ${it.dmg}`, 470, cy);
+      g.textAlign = 'right'; g.font = 'bold 32px system-ui,sans-serif';
+      if (st.eq === i) { g.fillStyle = '#6dff8a'; g.fillText('EQUIPPED', 980, cy); }
+      else if (st.owned[i]) { g.fillStyle = '#9ad7ff'; g.fillText('EQUIP', 980, cy); }
+      else {
+        g.fillStyle = st.coins >= it.price ? '#ffe08a' : '#ff6b6b'; g.fillText(String(it.price), 980, cy);
+        coinIcon(g, 980 - g.measureText(String(it.price)).width - 26, cy, 17);
+      }
+    } else if (isAll) {
+      g.fillStyle = '#fff'; g.textAlign = 'center'; g.font = 'bold 32px system-ui,sans-serif';
+      g.fillText(`SELL ALL LOOT  →  ${lootValue()} coins`, 512, cy);
+    } else {
+      const it = ITEMS[i], n = st.items[it.id];
+      g.globalAlpha = n ? 1 : 0.45;
+      g.fillStyle = it.color; g.beginPath(); g.arc(52, cy, 14, 0, 7); g.fill();
+      g.fillStyle = RARE_COLORS[it.rare]; g.textAlign = 'left'; g.font = 'bold 28px system-ui,sans-serif'; g.fillText(it.name, 84, cy);
+      g.fillStyle = '#d9c3a3'; g.font = '26px system-ui,sans-serif'; g.fillText(`you have ${n}`, 420, cy);
+      g.textAlign = 'right'; g.fillStyle = '#ffe08a'; g.font = 'bold 28px system-ui,sans-serif';
+      const label = `sell for ${it.value}`; g.fillText(label, 980, cy);
+      coinIcon(g, 980 - g.measureText(label).width - 22, cy, 13);
+      g.globalAlpha = 1;
     }
   });
-  g.textAlign = 'center'; g.font = 'bold 30px system-ui,sans-serif';
-  if (sh.note) { g.fillStyle = '#ffd27a'; g.fillText(sh.note, 512, 525); }
-  else { g.fillStyle = '#c9b08a'; g.font = '26px system-ui,sans-serif';
-    g.fillText(sh.kind === 'sword' ? 'Point and pull the trigger (or click) to buy' : 'Drink a potion: X / A button in VR, Q on computer', 512, 525); }
+  g.textAlign = 'center'; g.font = 'bold 28px system-ui,sans-serif';
+  const ny = sh.kind === 'sword' ? 525 : 536;
+  if (sh.note) { g.fillStyle = '#ffd27a'; g.fillText(sh.note, 512, ny); }
+  else { g.fillStyle = '#c9b08a'; g.font = '24px system-ui,sans-serif';
+    g.fillText(sh.kind === 'sword' ? 'Point and pull the trigger (or click) to buy' : 'Point and pull the trigger (or click) to sell', 512, ny); }
   sh.tex.needsUpdate = true;
 }
 function shopNote(sh, text) { sh.note = text; sh.noteT = 2.5; }
@@ -741,24 +777,27 @@ function shopClick(sh, row) {
       st.coins -= s.price; st.owned[row] = true; st.eq = row; buildSword(); sfx.buy();
       shopNote(sh, `You bought the ${s.name}!`); msg(`New sword: ${s.name}!`); changed(); save();
     } else { sfx.no(); shopNote(sh, `You need ${s.price - st.coins} more coins`); }
+  } else if (row === ITEMS.length) {
+    const v = lootValue();
+    if (!v) { sfx.no(); shopNote(sh, 'You have no loot to sell'); return; }
+    for (const it of ITEMS) st.items[it.id] = 0;
+    st.coins += v; sfx.buy(); shopNote(sh, `Sold everything for ${v} coins!`); msg(`+${v} coins`); changed(); save();
   } else {
-    const p = POTIONS[row]; if (!p) return;
-    if (st.pots[0] + st.pots[1] >= MAX_POTIONS) { sfx.no(); shopNote(sh, 'Your potion bag is full!'); }
-    else if (st.coins >= p.price) { st.coins -= p.price; st.pots[row]++; sfx.buy(); shopNote(sh, `Bought a ${p.name}!`); changed(); save(); }
-    else { sfx.no(); shopNote(sh, `You need ${p.price - st.coins} more coins`); }
+    const it = ITEMS[row]; if (!it) return;
+    if (!st.items[it.id]) { sfx.no(); shopNote(sh, `You don't have a ${it.name}`); return; }
+    st.items[it.id]--; st.coins += it.value; sfx.coin(); shopNote(sh, `Sold ${it.name} for ${it.value} coins`); changed(); save();
   }
 }
 function rowFromUV(sh, uv) {
   const y = (1 - uv.y) * 560;
-  const rh = sh.kind === 'sword' ? ROW_H : 110, n = sh.kind === 'sword' ? SWORDS.length : POTIONS.length;
-  const r = Math.floor((y - ROW_TOP) / rh);
-  return r >= 0 && r < n && uv.x > 0.02 && uv.x < 0.98 ? r : -1;
+  if (uv.x < 0.02 || uv.x > 0.98) return -1;
+  return rowsOf(sh).findIndex(([top, h]) => y >= top && y < top + h);
 }
 function drinkPotion() {
   if (st.hp >= MAXHP) { msg('Your health is already full'); return; }
   let i = -1;
   if (MAXHP - st.hp >= 60 && st.pots[1] > 0) i = 1; else if (st.pots[0] > 0) i = 0; else if (st.pots[1] > 0) i = 1;
-  if (i < 0) { sfx.no(); msg('No potions! Buy some at the TRADER'); return; }
+  if (i < 0) { sfx.no(); msg('No potions! Monsters sometimes drop them'); return; }
   st.pots[i]--; st.hp = Math.min(MAXHP, st.hp + POTIONS[i].heal); sfx.drink(); msg(`+${POTIONS[i].heal} HP`); changed();
 }
 
@@ -787,7 +826,7 @@ function placePlayer(x, z, yaw) {
   const h = headPos(); rig.position.x += x - h.x; rig.position.z += z - h.z;
   safeX = x; safeZ = z;
 }
-function snapTurn(a) {
+function turnAroundHead(a) {
   const h = headPos().clone();
   rig.rotation.y += a; rig.updateMatrixWorld(true);
   const h2 = headPos(); rig.position.x += h.x - h2.x; rig.position.z += h.z - h2.z;
@@ -820,7 +859,7 @@ const ctrls = [0, 1].map(i => {
   rig.add(c); rig.add(g);
   const laser = new THREE.Line(laserGeo, new THREE.LineBasicMaterial({ color: '#ffe08a', fog: false }));
   laser.visible = false; c.add(laser);
-  const o = { c, g, laser, hand: null, src: null, hit: null, btn: false, snapReady: true };
+  const o = { c, g, laser, hand: null, src: null, hit: null, btn: false, prevRel: null };
   c.addEventListener('connected', e => { o.src = e.data; o.hand = e.data.handedness; attachHand(o); });
   c.addEventListener('disconnected', () => { if (swordHolder.parent === o.g) o.g.remove(swordHolder); if (gauntlet.parent === o.g) o.g.remove(gauntlet); o.src = null; o.hand = null; });
   c.addEventListener('selectstart', () => { if (o.hit) shopClick(o.hit.shop, o.hit.row); });
@@ -913,7 +952,7 @@ function updateSpawner(dt) {
     spawnT = alive.length < 3 ? 1.2 : 3;
   }
 }
-let lastHurt = -10, T = 0, inArenaMsg = false;
+let lastHurt = -10, T = 0;
 function hurtPlayer(dmg) {
   st.hp -= dmg; lastHurt = T; flashT = 0.5; sfx.hurt(); buzz('left', 0.7, 120); buzz('right', 0.7, 120); changed();
   if (st.hp <= 0) playerDefeated();
@@ -941,6 +980,8 @@ function killMonster(m) {
   const [a, b] = m.T.coins; const total = a + Math.floor(Math.random() * (b - a + 1));
   const n = Math.min(total, m.type === 'brute' ? 8 : 4);
   for (let i = 0; i < n; i++) dropCoin(m.x, m.z, Math.floor(total / n) + (i === 0 ? total % n : 0));
+  const D = DROPS[m.type];
+  for (let r = 0; r < D.rolls; r++) { const id = rollDrop(m.type); if (id !== 'none') dropLoot(m.x, m.z, id); }
   scene.remove(m.g); scene.remove(m.bar.grp);
   m.g.traverse(o => { if (o.isMesh) { o.geometry.dispose(); o.material.dispose(); } });
 }
@@ -948,8 +989,6 @@ const tmpQ = new THREE.Quaternion();
 function updateMonsters(dt) {
   const h = headPos(), px = h.x, pz = h.z;
   const playerIn = Math.hypot(px - AR.x, pz - AR.z) < AR.r + 2.5;
-  if (playerIn && !inArenaMsg) { inArenaMsg = true; msg('You entered the Monster Grounds!'); }
-  if (!playerIn && Math.hypot(px - AR.x, pz - AR.z) > AR.r + 8) inArenaMsg = false;
   camera.getWorldQuaternion(tmpQ);
   for (const m of monsters) {
     if (m.dead) continue;
@@ -1025,9 +1064,47 @@ const coinMat = new THREE.MeshStandardMaterial({ color: '#ffcc33', metalness: 0.
 const coins = [];
 function dropCoin(x, z, value) {
   const mesh = new THREE.Mesh(coinGeo, coinMat); mesh.castShadow = true;
+  throwDrop(mesh, x, z, { kind: 'coin', value });
+}
+function throwDrop(mesh, x, z, info) {
   const a = Math.random() * Math.PI * 2, s = 1 + Math.random() * 2;
   mesh.position.set(x, 0.8, z); scene.add(mesh);
-  coins.push({ mesh, value, vx: Math.cos(a) * s, vz: Math.sin(a) * s, vy: 4 + Math.random() * 2, age: 0 });
+  coins.push({ mesh, ...info, vx: Math.cos(a) * s, vz: Math.sin(a) * s, vy: 4 + Math.random() * 2, age: 0 });
+}
+// little 3D models for each kind of loot (made once, reused)
+const lootModels = {};
+function lootModel(id) {
+  if (!lootModels[id]) {
+    const it = ITEM[id], col = id === 'pot' ? '#ff5d73' : id === 'bigpot' ? '#c13cff' : it.color;
+    const mat = new THREE.MeshStandardMaterial({ color: col, flatShading: true, roughness: 0.4, metalness: ['dagger', 'ring', 'crown'].includes(id) ? 0.8 : 0.1,
+      emissive: col, emissiveIntensity: it ? 0.15 + it.rare * 0.25 : 0.4 });
+    const parts = [];
+    const P = (geo, x = 0, y = 0, z = 0, rx = 0, rz = 0) => { geo.rotateX(rx); geo.rotateZ(rz); geo.translate(x, y, z); parts.push(geo); };
+    if (id === 'goo') P(new THREE.SphereGeometry(0.16, 10, 8));
+    else if (id === 'bone') { P(new THREE.CylinderGeometry(0.04, 0.04, 0.4, 6), 0, 0, 0, 0, Math.PI / 2); P(new THREE.SphereGeometry(0.07, 6, 5), 0.2); P(new THREE.SphereGeometry(0.07, 6, 5), -0.2); }
+    else if (id === 'ear') P(new THREE.ConeGeometry(0.1, 0.32, 4), 0, 0, 0, 0, 0.5);
+    else if (id === 'dagger') { P(new THREE.BoxGeometry(0.06, 0.34, 0.015), 0, 0.08); P(new THREE.BoxGeometry(0.16, 0.03, 0.04), 0, -0.1); P(new THREE.CylinderGeometry(0.02, 0.02, 0.12, 6), 0, -0.17); }
+    else if (id === 'ring') P(new THREE.TorusGeometry(0.12, 0.035, 8, 16));
+    else if (id === 'gem') P(new THREE.OctahedronGeometry(0.16, 0));
+    else if (id === 'horn') P(new THREE.ConeGeometry(0.08, 0.38, 6), 0, 0, 0, 0, 0.4);
+    else if (id === 'crown') { P(new THREE.CylinderGeometry(0.16, 0.16, 0.12, 10, 1, true)); for (let k = 0; k < 5; k++) { const a = k / 5 * Math.PI * 2; P(new THREE.ConeGeometry(0.04, 0.1, 4), Math.cos(a) * 0.15, 0.1, Math.sin(a) * 0.15); } }
+    else { P(new THREE.SphereGeometry(id === 'bigpot' ? 0.15 : 0.11, 10, 8)); P(new THREE.CylinderGeometry(0.035, 0.035, 0.1, 8), 0, id === 'bigpot' ? 0.18 : 0.14); }
+    const geo = mergeGeometries(parts.map(g => g.index ? g.toNonIndexed() : g), false);
+    if (id === 'crown') mat.side = THREE.DoubleSide;
+    lootModels[id] = { geo, mat };
+  }
+  return lootModels[id];
+}
+function dropLoot(x, z, id) {
+  const { geo, mat } = lootModel(id);
+  const mesh = new THREE.Mesh(geo, mat); mesh.castShadow = true;
+  throwDrop(mesh, x, z, { kind: id });
+}
+function pickUp(c) {
+  if (c.kind === 'coin') { st.coins += c.value; sfx.coin(); }
+  else if (c.kind === 'pot' || c.kind === 'bigpot') { st.pots[c.kind === 'pot' ? 0 : 1]++; sfx.drink(); msg(`Got a ${c.kind === 'pot' ? 'Small' : 'Big'} Potion!`); }
+  else { const it = ITEM[c.kind]; st.items[it.id]++; sfx.coin(); if (it.rare >= 2) sfx.buy(); msg(`Got ${it.name}! (sells for ${it.value})`); }
+  changed();
 }
 function updateCoins(dt) {
   const h = headPos();
@@ -1035,11 +1112,12 @@ function updateCoins(dt) {
     const c = coins[i], p = c.mesh.position; c.age += dt;
     if (p.y > 0.25 || c.vy > 0) { c.vy -= 14 * dt; p.x += c.vx * dt; p.z += c.vz * dt; p.y += c.vy * dt; if (p.y < 0.25) { p.y = 0.25; c.vy = 0; c.vx = c.vz = 0; } }
     else p.y = 0.25 + Math.sin(c.age * 4) * 0.05;
-    c.mesh.rotation.y += dt * 4;
+    c.mesh.rotation.y += dt * (c.kind === 'coin' ? 4 : 2);
     const dx = h.x - p.x, dz = h.z - p.z, d = Math.hypot(dx, dz);
-    if (c.age > 0.5 && d < 3.5) { const k = Math.min(1, dt * 7 / Math.max(d, 0.3)); p.x += dx * k; p.z += dz * k; }
-    if ((c.age > 0.5 && d < 0.9) || c.age > 60) {
-      if (c.age <= 60) { st.coins += c.value; sfx.coin(); changed(); }
+    if (c.age > 0.5 && d < 3.5 && !((c.kind === 'pot' || c.kind === 'bigpot') && st.pots[0] + st.pots[1] >= MAX_POTIONS)) { const k = Math.min(1, dt * 7 / Math.max(d, 0.3)); p.x += dx * k; p.z += dz * k; }
+    const potFull = (c.kind === 'pot' || c.kind === 'bigpot') && st.pots[0] + st.pots[1] >= MAX_POTIONS;
+    if ((c.age > 0.5 && d < 0.9 && !potFull) || c.age > 90) {
+      if (c.age <= 90) pickUp(c);
       scene.remove(c.mesh); coins.splice(i, 1);
     }
   }
@@ -1172,6 +1250,7 @@ function updatePointers(dt) {
 
 // ---------- the player each frame ----------
 const lookDir = new THREE.Vector3();
+let armSpeed = 0, sprint = 0;
 function updatePlayer(dt) {
   const inVR = renderer.xr.isPresenting;
   let h = headPos();
@@ -1180,6 +1259,17 @@ function updatePlayer(dt) {
   let mx = 0, mz = 0, speed = 4.2;
   if (inVR) {
     speed = 3.2;
+    // swinging your arms while you walk makes you sprint
+    let handSum = 0, handN = 0;
+    for (const o of ctrls) {
+      if (!o.src) { o.prevRel = null; continue; }
+      const rel = o.g.position.clone().sub(camera.position);
+      if (o.prevRel) { handSum += rel.distanceTo(o.prevRel) / Math.max(dt, 1e-3); handN++; }
+      o.prevRel = rel;
+    }
+    armSpeed += ((handN ? handSum / handN : 0) - armSpeed) * Math.min(1, dt * 6);
+    const sprintTarget = Math.max(0, Math.min(1, (armSpeed - 0.7) / 1.3));
+    sprint += (sprintTarget - sprint) * Math.min(1, dt * (sprintTarget > sprint ? 5 : 2));
     for (const o of ctrls) {
       const gp = o.src?.gamepad; if (!gp) continue;
       const ax = gp.axes.length >= 4 ? gp.axes[2] : gp.axes[0] || 0, ay = gp.axes.length >= 4 ? gp.axes[3] : gp.axes[1] || 0;
@@ -1190,13 +1280,13 @@ function updatePlayer(dt) {
           mx = rx * ax - lookDir.x * ay; mz = rz * ax - lookDir.z * ay;
         }
       } else if (o.hand === 'right') {
-        if (Math.abs(ax) > 0.65 && o.snapReady) { snapTurn(ax > 0 ? -Math.PI / 6 : Math.PI / 6); o.snapReady = false; }
-        if (Math.abs(ax) < 0.3) o.snapReady = true;
+        if (Math.abs(ax) > 0.2) turnAroundHead(-Math.sign(ax) * (Math.abs(ax) - 0.2) / 0.8 * 2.4 * dt); // smooth turning
       }
       const pressed = !!(gp.buttons[4]?.pressed);
       if (pressed && !o.btn) drinkPotion();
       o.btn = pressed;
     }
+    if (mx || mz) speed *= 1 + 1.3 * sprint;
   } else {
     rig.rotation.y = pcYaw; camera.rotation.set(pcPitch, 0, 0);
     const fx_ = -Math.sin(pcYaw), fz_ = -Math.cos(pcYaw), rx = Math.cos(pcYaw), rz = -Math.sin(pcYaw);
@@ -1250,7 +1340,7 @@ pcBtn.onclick = () => {
 };
 $('resetBtn').onclick = () => {
   if (!confirm('Erase all your coins, swords and potions and start over?')) return;
-  st.coins = 0; st.owned = SWORDS.map((_, i) => i === 0); st.eq = 0; st.pots = [0, 0]; st.hp = MAXHP;
+  st.coins = 0; st.owned = SWORDS.map((_, i) => i === 0); st.eq = 0; st.pots = [0, 0]; st.hp = MAXHP; for (const it of ITEMS) st.items[it.id] = 0;
   buildSword(); save(); changed(); msg('Progress reset');
 };
 
