@@ -5,14 +5,17 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
 <title>SwordSlash 27</title>
 <style>
-  html,body{margin:0;height:100%;background:#9fd4ff;overflow:hidden;font-family:system-ui,-apple-system,sans-serif;user-select:none;-webkit-user-select:none}
+  html,body{margin:0;height:100%;background:linear-gradient(#4f9be8,#9fd4ff 60%,#cfe9ff);overflow:hidden;font-family:system-ui,-apple-system,sans-serif;user-select:none;-webkit-user-select:none}
   canvas{display:block;touch-action:none}
-  #menu{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:rgba(10,14,24,.68);z-index:10}
-  .card{background:#1d2230;color:#e9eef8;border-radius:18px;padding:26px 30px;max-width:540px;width:calc(100% - 40px);box-shadow:0 20px 60px rgba(0,0,0,.5);text-align:center}
-  h1{margin:0 0 2px;font-size:42px;letter-spacing:1px} h1 span{color:#ffcc33}
+  #menu{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:radial-gradient(ellipse at center,rgba(10,14,24,.45),rgba(10,14,24,.8));z-index:10;overflow:auto}
+  .card{background:linear-gradient(170deg,#262d42,#181c29);color:#e9eef8;border-radius:22px;padding:26px 30px;max-width:540px;width:calc(100% - 40px);box-shadow:0 20px 60px rgba(0,0,0,.55),inset 0 1px 0 rgba(255,255,255,.08);border:1px solid rgba(255,214,120,.25);text-align:center}
+  h1{margin:0 0 2px;font-size:44px;letter-spacing:1px;text-shadow:0 3px 0 rgba(0,0,0,.35)} h1 span{color:#ffcc33;text-shadow:0 0 18px rgba(255,204,51,.45),0 3px 0 rgba(0,0,0,.35)}
+  .card button{transition:transform .08s,filter .15s} .card button:hover:not(:disabled){filter:brightness(1.1);transform:translateY(-1px)}
+  .row2{display:flex;gap:10px} .row2 button{flex:1}
+  #gfxBtn{background:#3d5a3a;color:#d9ffd2;font-size:15px!important;padding:11px!important} #gfxBtn.fast{background:#5a4a2a;color:#ffe6b0}
   .sub{color:#9fb0cc;margin-bottom:18px}
   .card button{font:inherit;font-weight:800;font-size:19px;border:0;border-radius:12px;padding:15px 18px;width:100%;margin:6px 0;cursor:pointer}
-  #vrBtn{background:#ffcc33;color:#2a1a00} #vrBtn:disabled{background:#4a4f5e;color:#9aa3b5;cursor:default}
+  #vrBtn{background:linear-gradient(#ffd95a,#f0b41c);color:#2a1a00;box-shadow:0 4px 0 #a87a08} #vrBtn:disabled{background:#4a4f5e;color:#9aa3b5;cursor:default}
   #pcBtn{background:#2f6fd1;color:#fff;font-size:15px!important;padding:11px!important}
   #flyBtn{background:#3a4152;color:#cfd8ea;font-size:15px!important;padding:11px!important} #flyBtn.on{background:#7df9ff;color:#0b2a33}
   #flyHelp{position:fixed;right:14px;top:14px;color:#7df9ff;font-weight:700;font-size:14px;line-height:1.6;text-align:right;text-shadow:0 2px 4px rgba(0,0,0,.8);display:none;z-index:5}
@@ -21,13 +24,13 @@
   .controls{display:flex;gap:12px;text-align:left;font-size:13px;color:#c4cede;margin-top:12px;line-height:1.5}
   .controls div{flex:1;background:#262c3c;border-radius:10px;padding:10px 12px}
   .controls b{color:#fff;display:block;margin-bottom:2px}
-  #hud{position:fixed;left:14px;top:14px;color:#fff;font-weight:800;text-shadow:0 2px 4px rgba(0,0,0,.7);display:none;z-index:5}
+  #hud{position:fixed;left:14px;top:14px;color:#fff;font-weight:800;text-shadow:0 2px 4px rgba(0,0,0,.7);display:none;z-index:5;background:linear-gradient(rgba(20,26,42,.55),rgba(12,15,26,.45));padding:12px 14px;border-radius:16px;border:1px solid rgba(255,214,120,.25);backdrop-filter:blur(3px)}
   #hpbar{width:230px;height:18px;background:rgba(0,0,0,.5);border-radius:9px;overflow:hidden;border:2px solid rgba(255,255,255,.8)}
-  #hpfill{height:100%;background:linear-gradient(#ff7b7b,#d63031);width:100%}
+  #hpfill{height:100%;background:linear-gradient(#ff8a8a,#d63031);width:100%;transition:width .2s;box-shadow:inset 0 3px 0 rgba(255,255,255,.3)}
   #hud .row{margin-top:6px;font-size:17px}
   #cross{position:fixed;left:50%;top:50%;width:6px;height:6px;margin:-3px;border-radius:50%;background:#fff;box-shadow:0 0 0 2px rgba(0,0,0,.5);display:none;z-index:5}
   #hud .xp{width:230px;height:8px;background:rgba(0,0,0,.5);border-radius:4px;overflow:hidden;margin-top:4px}
-  #xpfill{height:100%;background:#5fb8ff;width:0}
+  #xpfill{height:100%;background:linear-gradient(#9ad7ff,#2f8de0);width:0;transition:width .3s}
   #lobbyTxt{font-size:13px!important;opacity:.85}
   #bossbar{position:fixed;left:50%;top:14px;transform:translateX(-50%);width:420px;display:none;z-index:5;color:#fff;font-weight:800;text-align:center;text-shadow:0 2px 4px rgba(0,0,0,.8)}
   #bossbar .bar{height:16px;background:rgba(0,0,0,.6);border:2px solid #ffd27a;border-radius:8px;overflow:hidden;margin-top:4px}
@@ -48,8 +51,8 @@
   <button id="vrBtn" disabled>Checking for VR headset…</button>
   <div id="vrNote"></div>
   <button id="pcBtn">Preview on computer (no headset)</button>
-  <button id="flyBtn">Fly Mode: OFF</button>
-  <div style="font-size:12px;color:#8fa0bd">Fly Mode lets you fly anywhere and visit every map to look around. Your progress isn't changed.</div>
+  <div class="row2"><button id="flyBtn">Fly Mode: OFF</button><button id="gfxBtn">Graphics: HIGH ✨</button></div>
+  <div style="font-size:12px;color:#8fa0bd">Fly Mode lets you fly anywhere and visit every map to look around. Your progress isn't changed. Graphics FAST = smoother on older headsets.</div>
   <div class="controls">
     <div><b>In VR</b>Left stick: walk<br>Swing arms while walking: sprint<br>Right stick: turn<br>Swing your sword arm to slash<br>Point + trigger: use boards<br>X or A: drink a potion</div>
     <div><b>Computer preview</b>WASD: walk · Shift: run<br>Mouse: look<br>Click: slash / use boards<br>Q: drink a potion<br>Esc: pause</div>

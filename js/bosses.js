@@ -13,6 +13,7 @@
 // "rage" roar when it first drops under 50% hp, then attacks faster with extra moves.
 
 import { smoothTex, seeded } from './textures.js';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 
 const TAU = Math.PI * 2;
 const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
@@ -22,8 +23,21 @@ const lin = (t, a, b) => clamp((t - a) / (b - a), 0, 1);
 const easeOut = t => 1 - (1 - t) * (1 - t);
 
 // ---------------------------------------------------------------------------------
-// shared texture cache (textures are not disposed with materials, so share them)
-const TEX = {};
+// PERFORMANCE DESIGN (Quest @ 72 fps)
+//  Every boss is built from many small primitives, but they are NOT separate meshes:
+//  each primitive is baked into one big geometry PER MATERIAL, with a vertex colour and a
+//  "bone" index = the animated group it belongs to (legs, arms, head, tail links ...).
+//  Those groups become the bones of a THREE.Skeleton and the result is a rigid SkinnedMesh.
+//  So anim() still just rotates/moves the same groups as before, but a whole boss is
+//  only 3–5 draw calls (+ the same again for the shadow) instead of 60–100.
+//  Colour-only materials are gone: one matte "body" material and one "shiny" (metal) material
+//  per boss, both multiplied by a neutral detail texture and the vertex colours.
+// ---------------------------------------------------------------------------------
+
+// shared caches (textures + materials that the core does not dispose: built once, reused)
+const TEX = {}, CACHE = {};
+const cached = (key, make) => CACHE[key] || (CACHE[key] = make());
+// neutral (white/grey) detail texture: multiplied with the vertex colours
 function tex(THREE, key, base, specks, repeat, opts = {}) {
   if (!TEX[key]) {
     let h = 7; for (const c of key) h = (h * 31 + c.charCodeAt(0)) % 100000;
@@ -31,58 +45,194 @@ function tex(THREE, key, base, specks, repeat, opts = {}) {
   }
   return TEX[key];
 }
-// smooth stripes (horizontal bands along v), e.g. pharaoh headdress, dragon belly
-function stripeTex(THREE, key, cols, n, repeat = [1, 1], vertical = false) {
+function canvasTex(THREE, key, w, h, draw, repeat = [1, 1], wrapS = true) {
   if (TEX[key]) return TEX[key];
-  const c = document.createElement('canvas'); c.width = vertical ? 256 : 64; c.height = vertical ? 64 : 256;
-  const g = c.getContext('2d');
-  const bh = 256 / n;
-  for (let i = 0; i < n; i++) {
-    g.fillStyle = cols[i % cols.length];
-    if (vertical) g.fillRect(i * bh, 0, bh + 1, 64); else g.fillRect(0, i * bh, 64, bh + 1);
-  }
-  // soften the edges a little
-  g.globalAlpha = 0.35; g.filter = 'blur(2px)'; g.drawImage(c, 0, 0); g.filter = 'none'; g.globalAlpha = 1;
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  draw(c.getContext('2d'), w, h);
   const t = new THREE.CanvasTexture(c);
-  t.wrapS = t.wrapT = THREE.RepeatWrapping; t.colorSpace = THREE.SRGBColorSpace;
-  t.magFilter = THREE.LinearFilter; t.minFilter = THREE.LinearMipmapLinearFilter; t.anisotropy = 8;
+  t.wrapS = wrapS ? THREE.RepeatWrapping : THREE.ClampToEdgeWrapping; t.wrapT = THREE.RepeatWrapping;
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.magFilter = THREE.LinearFilter; t.minFilter = THREE.LinearMipmapLinearFilter; t.anisotropy = 4;
   t.repeat.set(repeat[0], repeat[1]);
   return (TEX[key] = t);
 }
+// soft horizontal bands (along v)
+function bands(g, x, w, h, cols, n) {
+  const bh = h / n;
+  for (let i = 0; i < n; i++) { g.fillStyle = cols[i % cols.length]; g.fillRect(x, Math.floor(i * bh), w, Math.ceil(bh) + 1); }
+}
+// overlapping scale pattern (dragon), neutral greys
+function scaleTex(THREE) {
+  return canvasTex(THREE, 'dr-scales', 256, 256, (g, w, h) => {
+    g.fillStyle = '#ffffff'; g.fillRect(0, 0, w, h);
+    const R = seeded(77), s = 32;
+    for (let row = -1; row < h / (s * 0.5) + 1; row++) {
+      for (let col = -1; col < w / s + 1; col++) {
+        const x = col * s + (row % 2 ? s / 2 : 0), y = row * s * 0.5;
+        const grd = g.createRadialGradient(x, y - s * 0.15, 1, x, y, s * 0.62);
+        const v = 235 + Math.floor(R() * 20);
+        grd.addColorStop(0, `rgb(${v},${v},${v})`); grd.addColorStop(0.75, `rgb(${v - 25},${v - 25},${v - 25})`); grd.addColorStop(1, 'rgb(195,195,195)');
+        g.fillStyle = grd; g.beginPath(); g.arc(x, y, s * 0.6, 0, Math.PI); g.fill();
+      }
+    }
+  }, [2, 2]);
+}
+
+// lock castShadow off (the core sets castShadow = true on every mesh of the boss)
+function noShadow(o) { Object.defineProperty(o, 'castShadow', { get: () => false, set() {}, configurable: true }); return o; }
 
 // ---------------------------------------------------------------------------------
 // model building kit
+//  paint(color, kind)        -> a colour on one of the boss's merged materials ('body', 'shiny', ...)
+//  M(geo, paintOrMat, parent, x,y,z, rx,ry,rz, sx,sy,sz) -> a placeholder (Object3D) that gets baked
+//  G(parent, x,y,z)          -> an animated group (becomes a bone)
+//  finish(g, { kind: material })  bakes everything (call at the end of build)
 function kit(THREE) {
-  const mats = [];
-  const M = (geo, material, parent, x = 0, y = 0, z = 0, rx = 0, ry = 0, rz = 0, sx = 1, sy = 1, sz = 1) => {
-    const m = new THREE.Mesh(geo, material);
-    m.position.set(x, y, z); m.rotation.set(rx, ry, rz); m.scale.set(sx, sy, sz);
-    m.castShadow = true; m.receiveShadow = true;
-    parent.add(m); return m;
+  const mats = [], slots = [];
+  const paint = (color, kind = 'body', uv = null) => ({ isPaint: true, kind, color: new THREE.Color(color), uv });
+  const M = (geo, m, parent, x = 0, y = 0, z = 0, rx = 0, ry = 0, rz = 0, sx = 1, sy = 1, sz = 1) => {
+    const o = new THREE.Object3D();
+    o.position.set(x, y, z); o.rotation.set(rx, ry, rz); o.scale.set(sx, sy, sz);
+    o.userData.slot = { geo, m, two: false };
+    parent.add(o); slots.push(o); return o;
   };
+  // two-sided part (open cylinders, wings, capes): baked with a back face copy, no DoubleSide needed
+  const M2 = (...a) => { const o = M(...a); o.userData.slot.two = true; return o; };
   const G = (parent, x = 0, y = 0, z = 0) => { const g = new THREE.Group(); g.position.set(x, y, z); if (parent) parent.add(g); return g; };
-  // unique material (core flashes these white when hit and disposes them)
-  const U = (color, extra = {}) => { const m = new THREE.MeshStandardMaterial({ color, roughness: 0.8, ...extra }); mats.push(m); return m; };
-  // glowing material we animate ourselves (NOT in mats: core resets emissive of mats every frame)
-  const Glow = (color, emissive, intensity = 1, extra = {}) => new THREE.MeshStandardMaterial({ color, emissive, emissiveIntensity: intensity, roughness: 0.4, ...extra });
-  const S = (r, w = 22, h = 16) => new THREE.SphereGeometry(r, w, h);
-  const Cap = (r, l, s = 14) => new THREE.CapsuleGeometry(r, l, 6, s);
-  const Cyl = (rt, rb, h, s = 18, open = false) => new THREE.CylinderGeometry(rt, rb, h, s, 1, open);
-  const Cone = (r, h, s = 12) => new THREE.ConeGeometry(r, h, s);
+  // merged boss materials (core flashes these white when hit and disposes them)
+  const U = (extra = {}) => { const m = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.75, ...extra }); mats.push(m); return m; };
+  const S = (r, w = 16, h = 12) => new THREE.SphereGeometry(r, w, h);
+  const Cap = (r, l, s = 12) => new THREE.CapsuleGeometry(r, l, 4, s);
+  const Cyl = (rt, rb, h, s = 14, open = false) => new THREE.CylinderGeometry(rt, rb, h, s, 1, open);
+  const Cone = (r, h, s = 8) => new THREE.ConeGeometry(r, h, s);
   // flat expanding "shockwave" ring on the ground (in g space, so it ignores bob/leap)
-  const fx = (parent, color) => {
-    const m = new THREE.Mesh(new THREE.RingGeometry(0.72, 1, 56),
-      new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.8, depthWrite: false, side: THREE.DoubleSide }));
-    m.rotation.x = -Math.PI / 2; m.position.y = 0.07; m.visible = false; m.renderOrder = 2; parent.add(m); return m;
+  const fx = (parent, key, color) => {
+    const m = new THREE.Mesh(cached('fxgeo', () => new THREE.RingGeometry(0.72, 1, 40, 1)),
+      cached('fx-' + key, () => new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.8, depthWrite: false, side: THREE.DoubleSide })));
+    m.rotation.x = -Math.PI / 2; m.position.y = 0.07; m.visible = false; m.renderOrder = 2; noShadow(m); parent.add(m); return m;
   };
-  return { mats, M, G, U, Glow, S, Cap, Cyl, Cone, fx };
+  function finish(g, matFor, opts = {}) {
+    g.updateMatrixWorld(true);
+    const bones = [], bIdx = new Map();
+    g.traverse(o => { if (o.isGroup) { bIdx.set(o, bones.length); bones.push(o); } });
+    const buckets = new Map(), white = new THREE.Color('#ffffff');
+    for (const s of slots) {
+      const { geo, m, two } = s.userData.slot;
+      const material = m.isPaint ? matFor[m.kind] : m, color = m.isPaint ? m.color : white;
+      let gg = geo.clone();
+      for (const k of Object.keys(gg.attributes)) if (k !== 'position' && k !== 'normal' && k !== 'uv') gg.deleteAttribute(k);
+      if (!gg.index) { const n = gg.attributes.position.count, idx = new Array(n); for (let i = 0; i < n; i++) idx[i] = i; gg.setIndex(idx); }
+      if (m.isPaint && m.uv) {   // texture atlas column: u fixed, v = pattern coordinate
+        const uv = gg.attributes.uv, { col, cols, swap, rep = 1 } = m.uv;
+        for (let i = 0; i < uv.count; i++) uv.setXY(i, (col + 0.5) / cols, (swap ? uv.getX(i) : uv.getY(i)) * rep);
+      }
+      gg.applyMatrix4(s.matrixWorld);
+      if (s.matrixWorld.determinant() < 0) flip(gg);
+      if (two) gg = mergeGeometries([gg, inside(gg.clone())]);
+      if (s.userData.slot.inner) inside(gg);
+      const n = gg.attributes.position.count, col = new Float32Array(n * 3), si = new Uint16Array(n * 4), sw = new Float32Array(n * 4);
+      const bi = bIdx.get(s.parent) || 0;
+      for (let i = 0; i < n; i++) { col[i * 3] = color.r; col[i * 3 + 1] = color.g; col[i * 3 + 2] = color.b; si[i * 4] = bi; sw[i * 4] = 1; }
+      gg.setAttribute('color', new THREE.BufferAttribute(col, 3));
+      gg.setAttribute('skinIndex', new THREE.Uint16BufferAttribute(si, 4));
+      gg.setAttribute('skinWeight', new THREE.BufferAttribute(sw, 4));
+      if (!buckets.has(material)) buckets.set(material, []);
+      buckets.get(material).push(gg);
+      s.parent.remove(s);
+    }
+    const skeleton = new THREE.Skeleton(bones), meshes = [];
+    for (const [material, list] of buckets) {
+      const geo = mergeGeometries(list); list.forEach(x => x.dispose());
+      const mesh = new THREE.SkinnedMesh(geo, material);
+      mesh.frustumCulled = false; mesh.castShadow = true; mesh.receiveShadow = true;
+      if ((opts.noShadow || []).includes(material)) noShadow(mesh);
+      mesh.bind(skeleton, new THREE.Matrix4());
+      g.add(mesh); meshes.push(mesh);
+    }
+    return meshes;
+  }
+  return { mats, paint, M, M2, G, U, S, Cap, Cyl, Cone, fx, finish };
 }
+// turn a surface inside out (inner side of capes / open cylinders)
+function inside(geo) { flip(geo); const nn = geo.attributes.normal; for (let i = 0; i < nn.count; i++) nn.setXYZ(i, -nn.getX(i), -nn.getY(i), -nn.getZ(i)); return geo; }
+function flip(geo) { const ix = geo.index; for (let i = 0; i < ix.count; i += 3) { const a = ix.getX(i + 1); ix.setX(i + 1, ix.getX(i + 2)); ix.setX(i + 2, a); } }
+// glowing material we animate ourselves (NOT in mats: core resets emissive of mats every frame)
+function glowMat(THREE, key, color, emissive, intensity = 1, extra = {}) {
+  return cached(key, () => new THREE.MeshStandardMaterial({ color, emissive, emissiveIntensity: intensity, roughness: 0.35, ...extra }));
+}
+// hide/show a bone (a skinned part can't use .visible): collapse it to a point
+function show(o, on, s = 1) { o.scale.setScalar(on ? s : 1e-4); }
+
 // show an expanding ring: p = 0..1 progress (hidden outside), centre (x,z) in g space
 function fxSet(m, p, x, z, r0, r1, op = 0.85) {
   if (!(p > 0 && p < 1)) { m.visible = false; return; }
   m.visible = true; const r = r0 + (r1 - r0) * easeOut(p);
   m.scale.set(r, r, 1); m.position.x = x; m.position.z = z; m.material.opacity = op * (1 - p * p);
 }
+
+// ---------------------------------------------------------------------------------
+// cheap attack particles ("puffs" of dust / sand / snow / fire): ONE InstancedMesh per boss,
+// simulated in WORLD space (they stay where they were kicked up even if the boss moves).
+const PUFF_N = 40;
+function makePuffs(THREE, g, kind) {
+  const geo = new THREE.IcosahedronGeometry(1, 1);
+  const material = kind === 'fire'
+    ? cached('puff-fire', () => new THREE.MeshBasicMaterial({ transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, toneMapped: false }))
+    : cached('puff-dust', () => new THREE.MeshStandardMaterial({ roughness: 1, emissive: '#ffffff', emissiveIntensity: 0.22, transparent: true, opacity: 0.9, depthWrite: false }));
+  const mesh = new THREE.InstancedMesh(geo, material, PUFF_N);
+  mesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(PUFF_N * 3), 3);
+  mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage); mesh.instanceColor.setUsage(THREE.DynamicDrawUsage);
+  mesh.count = 0; mesh.visible = false; mesh.frustumCulled = false; mesh.receiveShadow = false; mesh.renderOrder = 3;
+  noShadow(mesh);
+  mesh.matrixAutoUpdate = false;
+  mesh.updateMatrixWorld = function () { this.matrixWorld.identity(); };   // world-space particles
+  g.add(mesh);
+  return { mesh, g, kind, ps: [], v: new THREE.Vector3(), d: new THREE.Vector3(), c: new THREE.Color() };
+}
+// emit one puff at g-local point (lx,ly,lz) with g-local velocity
+function puff(F, lx, ly, lz, vx, vy, vz, size, life, color, grav = 0) {
+  if (!F) return;
+  const p = F.v.set(lx, ly, lz); F.g.localToWorld(p);
+  const d = F.d.set(vx, vy, vz).applyQuaternion(F.g.quaternion);
+  puffW(F, p, d, size, life, color, grav);
+}
+// same, with a world position p and world velocity d (Vector3s)
+function puffW(F, p, d, size, life, color, grav = 0) {
+  if (F.ps.length >= PUFF_N) F.ps.shift();
+  F.ps.push({ x: p.x, y: p.y, z: p.z, vx: d.x, vy: d.y, vz: d.z, s: size * (0.75 + Math.random() * 0.5), life: life * (0.8 + Math.random() * 0.4), age: 0, col: F.c.set(color).clone(), grav });
+}
+// a ring of puffs kicked outward from (cx,cz) at radius r (g-local)
+function puffRing(F, cx, cz, r, n, color, speed = 3, size = 0.45, life = 0.8, up = 1.2) {
+  for (let i = 0; i < n; i++) {
+    const a = (i / n) * TAU + Math.random() * 0.5, c = Math.cos(a), s = Math.sin(a);
+    puff(F, cx + c * r, 0.25, cz + s * r, c * speed, up + Math.random(), s * speed, size, life, color, 2);
+  }
+}
+function updPuffs(F, dt) {
+  const ps = F.ps, mesh = F.mesh, M = mesh.instanceMatrix.array, C = mesh.instanceColor.array, fire = F.kind === 'fire';
+  let j = 0;
+  const drag = Math.exp(-2.5 * dt);
+  for (let i = 0; i < ps.length; i++) {
+    const p = ps[i]; p.age += dt;
+    if (p.age >= p.life) continue;
+    p.vx *= drag; p.vz *= drag; p.vy = p.vy * drag - p.grav * dt;
+    p.x += p.vx * dt; p.y += p.vy * dt; p.z += p.vz * dt;
+    if (p.y < 0.1) { p.y = 0.1; p.vy = 0; }
+    const t = p.age / p.life, s = p.s * (t < 0.15 ? 0.4 + 4 * t : 1 + 0.6 * (t - 0.15)) * (t > 0.6 ? 1 - (t - 0.6) / 0.4 : 1) + 1e-4;
+    const o = j * 16;
+    M[o] = s; M[o + 1] = 0; M[o + 2] = 0; M[o + 3] = 0; M[o + 4] = 0; M[o + 5] = s; M[o + 6] = 0; M[o + 7] = 0;
+    M[o + 8] = 0; M[o + 9] = 0; M[o + 10] = s; M[o + 11] = 0; M[o + 12] = p.x; M[o + 13] = p.y; M[o + 14] = p.z; M[o + 15] = 1;
+    // fire: hot yellow -> orange -> dark (additive, so dark = fades out). dust: just its colour
+    const f = fire ? (1 - t) * (1 - t) : 1, h = fire ? 1 - t * 0.6 : 1;
+    C[j * 3] = p.col.r * f; C[j * 3 + 1] = p.col.g * f * h; C[j * 3 + 2] = p.col.b * f * h;
+    ps[j++] = p;
+  }
+  ps.length = j;
+  mesh.count = j; mesh.visible = j > 0;
+  if (j) { mesh.instanceMatrix.needsUpdate = true; mesh.instanceColor.needsUpdate = true; }
+}
+// call once per frame: fires `fn` the first frame that progress p becomes > 0
+function onStart(P, key, p, fn) { if (p > 0 && !(P['_' + key] > 0)) fn(); P['_' + key] = p; }
 
 // ---------------------------------------------------------------------------------
 // animation helpers (critically damped-ish smoothing toward target poses)
@@ -231,88 +381,100 @@ const KING = {
   hp: 1500, xp: 600, coins: [80, 120],
   drops: { rolls: 4, table: [['gem', 26], ['crown', 10], ['ring', 18], ['horn', 12], ['dagger', 8], ['bigpot', 18], ['pot', 10], ['kingcrown', 7]] },
   r: 1.6, h: 4.5,
-  build(THREE, mat) {
-    const { mats, M, G, U, Glow, S, Cap, Cyl, Cone, fx } = kit(THREE);
+  build(THREE) {
+    const { mats, paint, M, M2, G, U, S, Cap, Cyl, Cone, fx, finish } = kit(THREE);
     const g = new THREE.Group(), root = G(g);
-    const skin = U('#ffffff', { map: tex(THREE, 'gk-skin', '#74b23f', ['#5e9a30', '#8ccb55', '#669f36'], [2, 2]), roughness: 0.7 });
-    const pants = U('#6b4a2b'), robe = U('#c4243a', { side: THREE.DoubleSide, roughness: 0.6 });
-    const belly = mat('#a8d870'), dark = mat('#3a1414'), white = mat('#ffffff'), tooth = mat('#fff4d6');
-    const fur = mat('#f6f0e2'), spot = mat('#1c1c1c'), gold = mat('#ffc933', { metalness: 0.45, roughness: 0.35 });
-    const wood = mat('#7a4b25'), band = mat('#4b2e16'), brow = mat('#2f5a1a'), nose = mat('#66a336');
-    const ruby = mat('#ff2b4a', { metalness: 0.3, roughness: 0.2 }), sapph = mat('#3aa0ff', { metalness: 0.3, roughness: 0.2 });
-    const pupil = Glow('#1b0d00', '#ff2200', 0);
+    const detail = tex(THREE, 'gk-detail', '#ffffff', ['#e2e2e2', '#f6f6f6', '#dcdcdc'], [2, 2], { rMin: 4, rMax: 18 });
+    const body = U({ map: detail, roughness: 0.7 }), shiny = U({ map: detail, metalness: 0.45, roughness: 0.32 });
+    const pupilM = glowMat(THREE, 'gk-pupil', '#1b0d00', '#ff2200', 0);
+    const B = c => paint(c), SH = c => paint(c, 'shiny');
+    const skin = B('#7dbb46'), pants = B('#6b4a2b'), robe = B('#c4243a'), robeIn = B('#8f1528');
+    const belly = B('#b4e07c'), dark = B('#3a1414'), white = B('#ffffff'), tooth = B('#fff4d6');
+    const fur = B('#f6f0e2'), spot = B('#1c1c1c'), gold = SH('#ffc933');
+    const wood = B('#7a4b25'), band = B('#4b2e16'), brow = B('#2f5a1a'), nose = B('#6aab38'), earIn = B('#e59a8f');
+    const ruby = SH('#ff2b4a'), sapph = SH('#3aa0ff'), steel = SH('#d8d4cc'), nail = B('#e9e2c8');
     // legs
     const legs = [];
     for (const sx of [-1, 1]) {
       const L = G(root, sx * 0.55, 1.3, 0);
-      M(Cap(0.36, 0.5), pants, L, 0, -0.5, 0);
-      M(S(0.42), skin, L, 0, -1.08, 0.2, 0, 0, 0, 1, 0.55, 1.45);
+      M(Cap(0.36, 0.5, 10), pants, L, 0, -0.5, 0);
+      M(S(0.42, 14, 10), skin, L, 0, -1.08, 0.2, 0, 0, 0, 1, 0.55, 1.45);
+      for (let t = -1; t <= 1; t++) M(S(0.09, 8, 6), nail, L, t * 0.15, -1.12, 0.78, 0, 0, 0, 1, 0.7, 0.8);
       legs.push(L);
     }
     // torso
     const torso = G(root, 0, 1.3, 0);
-    M(S(1.15, 30, 22), skin, torso, 0, 0.8, 0, 0, 0, 0, 1.05, 0.95, 0.95);
-    M(S(0.85, 24, 16), belly, torso, 0, 0.62, 0.5, 0, 0, 0, 1, 1, 0.75);
-    M(Cyl(1.08, 1.08, 0.26, 28), band, torso, 0, 0.22, 0, 0, 0, 0, 1, 1, 0.9);
+    M(S(1.15, 24, 18), skin, torso, 0, 0.8, 0, 0, 0, 0, 1.05, 0.95, 0.95);
+    M(S(0.85, 18, 12), belly, torso, 0, 0.62, 0.5, 0, 0, 0, 1, 1, 0.75);
+    M(S(0.07, 8, 6), dark, torso, 0, 0.55, 1.13, 0, 0, 0, 1, 1, 0.5);   // belly button
+    M(Cyl(1.08, 1.08, 0.26, 22), band, torso, 0, 0.22, 0, 0, 0, 0, 1, 1, 0.9);
     M(new THREE.BoxGeometry(0.42, 0.34, 0.12), gold, torso, 0, 0.22, 1.0);
-    M(new THREE.CylinderGeometry(0.95, 1.55, 2.6, 24, 1, true, Math.PI * 0.5 - 0.35, Math.PI + 0.7), robe, torso, 0, 0.42, -0.05);
-    M(new THREE.TorusGeometry(0.82, 0.28, 12, 28), fur, torso, 0, 1.68, -0.02, Math.PI / 2);
+    M(S(0.06, 8, 6), ruby, torso, 0, 0.22, 1.07);
+    // cape: outside red, inside darker red
+    M(new THREE.CylinderGeometry(0.95, 1.55, 2.6, 18, 1, true, Math.PI * 0.5 - 0.35, Math.PI + 0.7), robe, torso, 0, 0.42, -0.05);
+    M(new THREE.CylinderGeometry(0.95, 1.55, 2.6, 18, 1, true, Math.PI * 0.5 - 0.35, Math.PI + 0.7), robeIn, torso, 0, 0.42, -0.05, 0, 0, 0, 0.985, 1, 0.985).userData.slot.inner = true;
+    M(new THREE.TorusGeometry(0.82, 0.28, 8, 20), fur, torso, 0, 1.68, -0.02, Math.PI / 2);
     for (let i = 0; i < 9; i++) {
       const a = (i / 9) * TAU;
-      M(S(0.06, 8, 6), spot, torso, Math.cos(a) * 0.82, 1.9, Math.sin(a) * 0.82 - 0.02);
+      M(S(0.06, 6, 4), spot, torso, Math.cos(a) * 0.82, 1.9, Math.sin(a) * 0.82 - 0.02);
     }
-    M(Cyl(0.26, 0.26, 0.08, 20), gold, torso, 0, 1.2, 1.04, Math.PI / 2 - 0.35);
-    M(S(0.11, 12, 8), ruby, torso, 0, 1.21, 1.09);
+    M(Cyl(0.26, 0.26, 0.08, 16), gold, torso, 0, 1.2, 1.04, Math.PI / 2 - 0.35);
+    M(S(0.11, 10, 8), ruby, torso, 0, 1.21, 1.09);
     // head
     const head = G(torso, 0, 1.98, 0.1);
-    M(S(0.75, 28, 20), skin, head, 0, 0, 0, 0, 0, 0, 1.12, 0.95, 1);
+    M(S(0.75, 22, 16), skin, head, 0, 0, 0, 0, 0, 0, 1.12, 0.95, 1);
     for (const sx of [-1, 1]) {
-      M(Cone(0.3, 1.35, 14), skin, head, sx * 1.22, 0.32, -0.08, 0, 0, -sx * 1.2, 1, 1, 0.55);
-      M(Cone(0.18, 0.95, 12), mat('#e59a8f'), head, sx * 1.16, 0.3, 0.0, 0, 0, -sx * 1.2, 1, 1, 0.3);
-      M(S(0.2, 16, 12), white, head, sx * 0.3, 0.18, 0.6, 0, 0, 0, 1, 1.1, 0.65);
-      M(S(0.1, 12, 8), pupil, head, sx * 0.29, 0.16, 0.73);
+      M(Cone(0.3, 1.35, 10), skin, head, sx * 1.22, 0.32, -0.08, 0, 0, -sx * 1.2, 1, 1, 0.55);
+      M(Cone(0.18, 0.95, 8), earIn, head, sx * 1.16, 0.3, 0.02, 0, 0, -sx * 1.2, 1, 1, 0.3);
+      M(S(0.2, 14, 10), white, head, sx * 0.3, 0.18, 0.6, 0, 0, 0, 1, 1.1, 0.65);
+      M(S(0.1, 10, 8), pupilM, head, sx * 0.29, 0.16, 0.73);
+      M(S(0.03, 6, 4), white, head, sx * 0.26, 0.2, 0.825);           // little eye shine
       M(new THREE.BoxGeometry(0.4, 0.1, 0.14), brow, head, sx * 0.31, 0.43, 0.62, 0, 0, sx * 0.38);
-      M(Cone(0.075, 0.28, 8), tooth, head, sx * 0.26, -0.24, 0.73, 0.15);
+      M(Cone(0.075, 0.28, 6), tooth, head, sx * 0.26, -0.24, 0.73, 0.15);
+      M(S(0.09, 8, 6), B('#ff9a8a'), head, sx * 0.55, -0.05, 0.55, 0, 0, 0, 1, 0.7, 0.5);  // rosy cheeks
     }
-    M(S(0.24, 16, 12), nose, head, 0, -0.04, 0.82, 0.35, 0, 0, 0.9, 0.85, 1.7);
-    M(S(0.34, 20, 12), dark, head, 0, -0.38, 0.55, 0, 0, 0, 1.4, 0.42, 0.5);
+    M(S(0.24, 14, 10), nose, head, 0, -0.04, 0.82, 0.35, 0, 0, 0.9, 0.85, 1.7);
+    M(S(0.34, 16, 10), dark, head, 0, -0.38, 0.55, 0, 0, 0, 1.4, 0.42, 0.5);
     const crown = G(head, 0.05, 0.6, -0.02); crown.rotation.z = -0.13;
-    M(new THREE.CylinderGeometry(0.52, 0.47, 0.36, 24, 1, true), mat('#ffc933', { metalness: 0.45, roughness: 0.35, side: THREE.DoubleSide }), crown, 0, 0.12, 0);
-    M(new THREE.TorusGeometry(0.5, 0.05, 8, 26), gold, crown, 0, -0.04, 0, Math.PI / 2);
+    M2(new THREE.CylinderGeometry(0.52, 0.47, 0.36, 18, 1, true), gold, crown, 0, 0.12, 0);
+    M(new THREE.TorusGeometry(0.5, 0.05, 6, 20), gold, crown, 0, -0.04, 0, Math.PI / 2);
     for (let i = 0; i < 6; i++) {
       const a = (i / 6) * TAU;
       M(Cone(0.12, 0.42, 6), gold, crown, Math.sin(a) * 0.48, 0.5, Math.cos(a) * 0.48);
-      M(S(0.07, 10, 8), gold, crown, Math.sin(a) * 0.48, 0.74, Math.cos(a) * 0.48);
-      M(S(0.075, 10, 8), i % 2 ? sapph : ruby, crown, Math.sin(a) * 0.52, 0.12, Math.cos(a) * 0.52);
+      M(S(0.07, 8, 6), gold, crown, Math.sin(a) * 0.48, 0.74, Math.cos(a) * 0.48);
+      M(S(0.075, 8, 6), i % 2 ? sapph : ruby, crown, Math.sin(a) * 0.52, 0.12, Math.cos(a) * 0.52);
     }
     // arms (armL at +x, armR at -x: model faces +z so its right hand is at -x)
     const arms = [];
     for (const sx of [1, -1]) {
       const A = G(torso, sx * 1.12, 1.45, 0);
-      M(S(0.42, 18, 14), robe, A, 0, 0, 0);
-      M(Cap(0.27, 0.62), skin, A, 0, -0.6, 0);
-      M(new THREE.TorusGeometry(0.29, 0.08, 8, 18), gold, A, 0, -0.92, 0, Math.PI / 2);
-      M(S(0.37, 18, 14), skin, A, 0, -1.2, 0);
+      M(S(0.42, 14, 10), robe, A, 0, 0, 0);
+      M(Cap(0.27, 0.62, 10), skin, A, 0, -0.6, 0);
+      M(new THREE.TorusGeometry(0.29, 0.08, 6, 14), gold, A, 0, -0.92, 0, Math.PI / 2);
+      M(S(0.37, 14, 10), skin, A, 0, -1.2, 0);
       arms.push(A);
     }
     const [armL, armR] = arms;
     // big spiked club in the right hand
     const club = G(armR, 0, -1.2, 0.05); club.rotation.x = -1.0;
-    M(Cyl(0.13, 0.36, 2.1, 14).translate(0, -1.05, 0), wood, club);
-    M(new THREE.TorusGeometry(0.2, 0.05, 8, 16), band, club, 0, -0.55, 0, Math.PI / 2);
+    M(Cyl(0.13, 0.36, 2.1, 12).translate(0, -1.05, 0), wood, club);
+    M(new THREE.TorusGeometry(0.2, 0.05, 6, 12), band, club, 0, -0.55, 0, Math.PI / 2);
     for (let i = 0; i < 10; i++) {
       const a = (i / 5) * TAU + (i > 4 ? 0.6 : 0), y = i > 4 ? -1.85 : -1.45, rr = i > 4 ? 0.36 : 0.3;
-      const sp = M(Cone(0.07, 0.26, 6), mat('#d8d4cc', { metalness: 0.5 }), club, Math.cos(a) * rr, y, Math.sin(a) * rr);
+      const sp = M(Cone(0.07, 0.26, 5), steel, club, Math.cos(a) * rr, y, Math.sin(a) * rr);
       sp.lookAt(new THREE.Vector3(Math.cos(a) * 3, y, Math.sin(a) * 3)); sp.rotateX(Math.PI / 2);
     }
-    // bomb in left hand (only visible while throwing)
+    // bomb in left hand (only shown while throwing)
     const bomb = G(armL, 0, -1.45, 0.1);
-    M(S(0.3, 16, 12), mat('#2b2b33', { metalness: 0.4, roughness: 0.4 }), bomb);
-    M(Cyl(0.04, 0.04, 0.22, 6), mat('#c9a36a'), bomb, 0, 0.32, 0);
-    M(S(0.07, 8, 6), Glow('#ffdd55', '#ff9900', 2), bomb, 0, 0.45, 0);
-    bomb.visible = false;
-    const fxA = fx(g, '#fff1c4'), fxB = fx(g, '#d9b37a');
-    return { g, mats, parts: { root, torso, head, legs, armL, armR, club, bomb, pupil, fxA, fxB } };
+    M(S(0.3, 12, 10), SH('#2b2b33'), bomb);
+    M(Cyl(0.04, 0.04, 0.22, 6), B('#c9a36a'), bomb, 0, 0.32, 0);
+    M(S(0.08, 8, 6), B('#ffe066'), bomb, 0, 0.45, 0);
+    show(bomb, false);
+    const meshes = finish(g, { body, shiny }, {});
+    meshes.filter(m => m.material === pupilM).forEach(noShadow);
+    const fxA = fx(g, 'gk-a', '#fff1c4'), fxB = fx(g, 'gk-b', '#d9b37a');
+    const puffs = makePuffs(THREE, g, 'dust');
+    return { g, mats, parts: { root, torso, head, legs, armL, armR, club, bomb, pupil: pupilM, fxA, fxB, puffs } };
   },
   anim(b, view, dt) {
     const P = view.parts, T = localT(P, b, dt), tt = P.tt, p2 = isP2(b);
@@ -380,10 +542,20 @@ const KING = {
     rot(P.head, hx, 0, hz, a);
     rot(P.armL, aLx, 0, aLz, a); rot(P.armR, aRx, 0, aRz, a);
     rot(P.legs[0], lR, 0, 0, a); rot(P.legs[1], lL, 0, 0, a);
-    P.bomb.visible = bomb;
+    show(P.bomb, bomb);
     fxSet(view.parts.fxA, fa, 0, faZ, faR[0], faR[1]);
     fxSet(view.parts.fxB, fb, 0, 0, 0.5, 5, 0.6);
     P.pupil.emissiveIntensity = p2 ? 1.6 + Math.sin(tt * 8) * 0.6 : 0;
+    // dust puffs
+    const F = P.puffs, dust = '#d8c39a';
+    onStart(P, 'fa', fa, () => {
+      if (b.state === 'slam') puffRing(F, 0, faZ, 0.9, 10, dust, 3.5);
+      else if (b.state === 'stomp') puffRing(F, 0, 0, 2.0, 14, dust, 5, 0.55);
+      else puffRing(F, 0, 0, 1.4, 14, dust, 4.5, 0.55);
+    });
+    onStart(P, 'fb', b.state === 'summon' ? fb : 0, () => puffRing(F, 0, 0, 2.2, 12, '#a5e27f', 1.5, 0.6, 1.1, 2));
+    if (b.state === 'charge' && T > 1.0 && Math.random() < dt * 14) puff(F, (Math.random() - 0.5) * 1.4, 0.2, -0.4, 0, 1.2, -2, 0.4, 0.7, dust, 1);
+    updPuffs(F, dt);
   },
 };
 Object.assign(KING, makeBrain({
@@ -445,80 +617,98 @@ const PHARAOH = {
   hp: 3000, xp: 1500, coins: [200, 300],
   drops: { rolls: 4, table: [['gem', 26], ['crown', 16], ['ring', 14], ['bigpot', 22], ['pot', 8], ['pharaohmask', 8]] },
   r: 1.4, h: 6.0,
-  build(THREE, mat) {
-    const { mats, M, G, U, Glow, S, Cap, Cyl, Cone, fx } = kit(THREE);
+  build(THREE) {
+    const { mats, paint, M, M2, G, U, S, Cap, Cyl, Cone, fx, finish } = kit(THREE);
     const g = new THREE.Group(), root = G(g, 0, 0.9, 0);
-    const wrap = U('#ffffff', { map: stripeTex(THREE, 'ph-wrap', ['#efe4c8', '#ddcda6', '#f4ecd6', '#d6c59c'], 12, [1, 1]), roughness: 0.9 });
     root.scale.setScalar(1.15);
-    const goldU = U('#ffd04a', { metalness: 0.45, roughness: 0.35 });
-    const gold = mat('#ffd04a', { metalness: 0.45, roughness: 0.35 });
-    const lapis = mat('#1f4fb5', { metalness: 0.3, roughness: 0.35 });
-    const stripes = U('#ffffff', { map: stripeTex(THREE, 'ph-nemes', ['#ffd04a', '#2456c8'], 14), metalness: 0.3, roughness: 0.35, side: THREE.DoubleSide });
-    const black = mat('#141414');
-    const eye = Glow('#bff9ff', '#38e6ff', 2.2);
-    const gem = Glow('#7ff3ff', '#22d6ff', 1.5, { metalness: 0.2 });
-    const sandT = tex(THREE, 'ph-sand', '#e0bf7d', ['#c9a35c', '#f0d9a2', '#b98f4a'], [3, 1], { rMin: 3, rMax: 12 });
-    const sand = new THREE.MeshStandardMaterial({ map: sandT, transparent: true, opacity: 0.42, depthWrite: false, side: THREE.DoubleSide, roughness: 1 });
+    // body detail = soft linen bandage bands (neutral, tinted by vertex colours)
+    const linen = canvasTex(THREE, 'ph-linen', 64, 256, (c, w, h) => {
+      bands(c, 0, w, h, ['#ffffff', '#f2f2f2', '#fbfbfb', '#eaeaea'], 12);
+      c.globalAlpha = 0.5; c.filter = 'blur(2px)'; c.drawImage(c.canvas, 0, 0); c.filter = 'none'; c.globalAlpha = 1;
+      c.fillStyle = 'rgba(0,0,0,0.07)'; for (let i = 0; i < 12; i++) c.fillRect(0, Math.floor(i * h / 12), w, 2);
+    });
+    // shiny atlas: column 0 plain white (gold, lapis), 1 = nemes stripes, 2 = kilt stripes
+    const atlas = canvasTex(THREE, 'ph-atlas', 256, 256, (c, w, h) => {
+      c.fillStyle = '#ffffff'; c.fillRect(0, 0, w, h);
+      bands(c, 64, 64, h, ['#ffd04a', '#2456c8'], 14);
+      bands(c, 128, 64, h, ['#ffd04a', '#2456c8', '#ffd04a', '#f4ecd6'], 40);
+      c.fillStyle = '#ffffff'; c.fillRect(192, 0, 64, h);
+    }, [1, 1], false);
+    const body = U({ map: linen, roughness: 0.85 }), shiny = U({ map: atlas, metalness: 0.4, roughness: 0.35 });
+    const glow = glowMat(THREE, 'ph-glow', '#aaf6ff', '#38e6ff', 2.2);
+    const sandM = cached('ph-sandM', () => new THREE.MeshStandardMaterial({
+      map: tex(THREE, 'ph-sand', '#e0bf7d', ['#c9a35c', '#f0d9a2', '#b98f4a'], [3, 1], { rMin: 3, rMax: 12 }),
+      transparent: true, opacity: 0.42, depthWrite: false, side: THREE.DoubleSide, roughness: 1 }));
+    const wrap = paint('#f1e6cb'), cape = paint('#2346a8'), black = paint('#141414'), grain = paint('#d9b470');
+    const gold = paint('#ffd04a', 'shiny', { col: 0, cols: 4 }), lapis = paint('#1f4fb5', 'shiny', { col: 0, cols: 4 });
+    const nemes = paint('#ffffff', 'shiny', { col: 1, cols: 4 }), kilt = paint('#ffffff', 'shiny', { col: 2, cols: 4, swap: true });
+    const sand = paint('#ffffff', 'sand');
     // swirling sand tornado he floats on (on g: ignores hover)
     const swirl = G(g);
-    const tw1 = M(new THREE.CylinderGeometry(0.55, 1.8, 1.8, 24, 4, true), sand, swirl, 0, 0.9, 0);
-    const tw2 = M(new THREE.CylinderGeometry(0.4, 1.25, 1.5, 20, 3, true), sand, swirl, 0, 0.85, 0);
-    const tw3 = M(new THREE.TorusGeometry(1.75, 0.16, 8, 32), sand, swirl, 0, 0.12, 0, Math.PI / 2);
-    for (const m of [tw1, tw2, tw3]) m.castShadow = false;
+    const tw1 = G(swirl, 0, 0.9, 0), tw2 = G(swirl, 0, 0.85, 0), tw3 = G(swirl, 0, 0.12, 0); tw3.rotation.x = Math.PI / 2;
+    M(new THREE.CylinderGeometry(0.55, 1.8, 1.8, 18, 3, true), sand, tw1);
+    M(new THREE.CylinderGeometry(0.4, 1.25, 1.5, 14, 2, true), sand, tw2);
+    M(new THREE.TorusGeometry(1.75, 0.16, 6, 24), sand, tw3);
     const grains = G(swirl);
     for (let i = 0; i < 14; i++) {
       const a = (i / 14) * TAU;
-      M(S(0.09 + (i % 3) * 0.04, 8, 6), mat('#d9b470'), grains, Math.cos(a) * (1.2 + (i % 4) * 0.25), 0.2 + (i % 5) * 0.35, Math.sin(a) * (1.2 + (i % 4) * 0.25));
+      M(S(0.09 + (i % 3) * 0.04, 6, 4), grain, grains, Math.cos(a) * (1.2 + (i % 4) * 0.25), 0.2 + (i % 5) * 0.35, Math.sin(a) * (1.2 + (i % 4) * 0.25));
     }
     // robe (tapers into the sand)
-    M(Cyl(0.78, 0.4, 1.7, 22), wrap, root, 0, 1.35, 0);
-    M(new THREE.BoxGeometry(0.5, 1.25, 0.08), stripes, root, 0, 1.45, 0.66, -0.12);
-    M(new THREE.TorusGeometry(0.78, 0.1, 10, 28), goldU, root, 0, 2.2, 0, Math.PI / 2);
-    const kilt = stripeTex(THREE, 'ph-kilt', ['#ffd04a', '#2456c8', '#ffd04a', '#f4ecd6'], 40, [1, 1], true);
-    M(Cyl(0.8, 1.0, 0.8, 30, true), U('#ffffff', { map: kilt, side: THREE.DoubleSide, roughness: 0.5 }), root, 0, 1.78, 0);
-    M(new THREE.CylinderGeometry(0.9, 1.25, 3.0, 22, 1, true, Math.PI * 0.5 - 0.25, Math.PI + 0.5), U('#1f3f9a', { side: THREE.DoubleSide, roughness: 0.6 }), root, 0, 1.95, -0.08);
-    M(Cyl(0.84, 0.74, 1.25, 22), wrap, root, 0, 2.85, 0);
+    M(Cyl(0.78, 0.4, 1.7, 18), wrap, root, 0, 1.35, 0);
+    M(new THREE.BoxGeometry(0.5, 1.25, 0.08), nemes, root, 0, 1.45, 0.66, -0.12);
+    M(new THREE.TorusGeometry(0.78, 0.1, 6, 22), gold, root, 0, 2.2, 0, Math.PI / 2);
+    M2(Cyl(0.8, 1.0, 0.8, 22, true), kilt, root, 0, 1.78, 0);
+    M2(new THREE.CylinderGeometry(0.9, 1.25, 3.0, 16, 1, true, Math.PI * 0.5 - 0.25, Math.PI + 0.5), cape, root, 0, 1.95, -0.08);
+    M(Cyl(0.84, 0.74, 1.25, 18), wrap, root, 0, 2.85, 0);
     // big collar
     const cols = [[1.2, gold], [1.03, lapis], [0.86, gold], [0.7, lapis]];
-    cols.forEach(([r, m], i) => M(Cyl(r, r + 0.04, 0.12, 32), m, root, 0, 3.42 + i * 0.07, 0));
+    cols.forEach(([r, m], i) => M(Cyl(r, r + 0.04, 0.12, 24), m, root, 0, 3.42 + i * 0.07, 0));
     // head
     const head = G(root, 0, 4.08, 0);
-    M(S(0.48, 24, 18), goldU, head, 0, 0, 0.02, 0, 0, 0, 0.9, 1.1, 0.95);
-    M(new THREE.SphereGeometry(0.6, 26, 16, Math.PI - 0.55, Math.PI + 1.1, 0, Math.PI * 0.62), stripes, head, 0, 0.1, -0.06, 0, 0, 0, 1.08, 1.05, 1.05);
-    M(new THREE.TorusGeometry(0.55, 0.05, 8, 26), gold, head, 0, 0.22, -0.02, Math.PI / 2 - 0.15);
+    M(S(0.48, 18, 14), gold, head, 0, 0, 0.02, 0, 0, 0, 0.9, 1.1, 0.95);
+    M2(new THREE.SphereGeometry(0.6, 20, 12, Math.PI - 0.55, Math.PI + 1.1, 0, Math.PI * 0.62), nemes, head, 0, 0.1, -0.06, 0, 0, 0, 1.08, 1.05, 1.05);
+    M(new THREE.TorusGeometry(0.55, 0.05, 6, 20), gold, head, 0, 0.22, -0.02, Math.PI / 2 - 0.15);
     for (const sx of [-1, 1]) {
-      M(new THREE.BoxGeometry(0.34, 1.25, 0.14), stripes, head, sx * 0.5, -0.62, 0.1, 0, 0, sx * 0.1);
+      M(new THREE.BoxGeometry(0.34, 1.25, 0.14), nemes, head, sx * 0.5, -0.62, 0.1, 0, 0, sx * 0.1);
       M(new THREE.BoxGeometry(0.28, 0.08, 0.05), black, head, sx * 0.19, 0.09, 0.44, 0, 0, sx * -0.1);
-      M(S(0.09, 12, 8), eye, head, sx * 0.18, 0.06, 0.43, 0, 0, 0, 1.6, 0.75, 0.5);
+      M(new THREE.BoxGeometry(0.16, 0.05, 0.04), black, head, sx * 0.32, 0.03, 0.41, 0, 0, sx * 0.35);   // eyeliner flick
+      M(S(0.09, 10, 8), glow, head, sx * 0.18, 0.06, 0.43, 0, 0, 0, 1.6, 0.75, 0.5);
     }
-    M(Cyl(0.25, 0.14, 0.9, 12), stripes, head, 0, -0.55, -0.48, 0.25);
-    M(Cone(0.06, 0.22, 8), gold, head, 0, -0.04, 0.5, Math.PI / 2 - 0.3);
-    M(Cyl(0.08, 0.11, 0.48, 10), stripes, head, 0, -0.66, 0.28, 0.35);
-    M(Cyl(0.05, 0.05, 0.25, 8), gold, head, 0, 0.6, 0.48, 0.3);
-    M(S(0.08, 10, 8), gold, head, 0, 0.74, 0.52);
+    M(Cyl(0.25, 0.14, 0.9, 10), nemes, head, 0, -0.55, -0.48, 0.25);
+    M(Cone(0.06, 0.22, 6), gold, head, 0, -0.04, 0.5, Math.PI / 2 - 0.3);
+    M(Cyl(0.08, 0.11, 0.48, 8), nemes, head, 0, -0.66, 0.28, 0.35);
+    // cobra on the forehead
+    M(Cyl(0.05, 0.05, 0.25, 6), gold, head, 0, 0.6, 0.48, 0.3);
+    M(S(0.08, 8, 6), gold, head, 0, 0.74, 0.52, 0, 0, 0, 1.3, 1, 0.7);
+    M(S(0.035, 6, 4), glow, head, 0, 0.75, 0.58);
     // arms
     const arms = [];
     for (const sx of [1, -1]) {
       const A = G(root, sx * 0.98, 3.22, 0);
-      M(S(0.36, 16, 12), wrap, A);
-      M(Cap(0.2, 0.75), wrap, A, 0, -0.55, 0);
-      M(Cyl(0.25, 0.25, 0.28, 16), goldU, A, 0, -0.95, 0);
-      M(S(0.22, 14, 10), wrap, A, 0, -1.25, 0);
+      M(S(0.36, 12, 10), wrap, A);
+      M(Cap(0.2, 0.75, 10), wrap, A, 0, -0.55, 0);
+      M(Cyl(0.25, 0.25, 0.28, 14), gold, A, 0, -0.95, 0);
+      M(S(0.22, 12, 8), wrap, A, 0, -1.25, 0);
       arms.push(A);
     }
     const [armL, armR] = arms;
     // staff (we keep it near-upright by counter-rotating against the arm)
     const staff = G(armR, 0, -1.25, 0.08);
-    M(Cyl(0.07, 0.07, 4.2, 10).translate(0, 0.5, 0), gold, staff);
-    M(new THREE.TorusGeometry(0.28, 0.07, 10, 20), gold, staff, 0, 3.0, 0);
+    M(Cyl(0.07, 0.07, 4.2, 8).translate(0, 0.5, 0), gold, staff);
+    M(new THREE.TorusGeometry(0.28, 0.07, 6, 16), gold, staff, 0, 3.0, 0);
     M(new THREE.BoxGeometry(0.75, 0.12, 0.12), gold, staff, 0, 2.62, 0);
-    M(S(0.2, 16, 12), gem, staff, 0, 3.0, 0);
-    M(Cone(0.1, 0.3, 8), gold, staff, 0, -1.75, 0, Math.PI);
-    // magic orb in left hand
-    const orb = M(S(0.3, 18, 12), Glow('#a6f6ff', '#30d8ff', 2.5, { transparent: true, opacity: 0.85 }), armL, 0, -1.55, 0.1);
-    orb.castShadow = false; orb.scale.setScalar(0.01);
-    const fxA = fx(g, '#ffe2a6'), fxB = fx(g, '#f0c070');
-    return { g, mats, parts: { root, swirl, tw1, tw2, tw3, grains, head, armL, armR, staff, orb, eye, gem, fxA, fxB } };
+    M(S(0.2, 14, 10), glow, staff, 0, 3.0, 0);
+    M(Cone(0.1, 0.3, 6), gold, staff, 0, -1.75, 0, Math.PI);
+    const meshes = finish(g, { body, shiny, sand: sandM }, { noShadow: [sandM] });
+    meshes.filter(m => m.material === glow).forEach(noShadow);
+    // magic orb in left hand (a plain mesh: it is scaled and hidden by anim)
+    const orb = noShadow(new THREE.Mesh(new THREE.SphereGeometry(0.3, 14, 10),
+      glowMat(THREE, 'ph-orb', '#a6f6ff', '#30d8ff', 2.5, { transparent: true, opacity: 0.85 })));
+    orb.position.set(0, -1.55, 0.1); orb.scale.setScalar(0.01); orb.visible = false; armL.add(orb);
+    const fxA = fx(g, 'ph-a', '#ffe2a6'), fxB = fx(g, 'ph-b', '#f0c070');
+    const puffs = makePuffs(THREE, g, 'dust');
+    return { g, mats, parts: { root, swirl, tw1, tw2, tw3, grains, head, armL, armR, staff, orb, eye: glow, gem: glow, fxA, fxB, puffs } };
   },
   anim(b, view, dt) {
     const P = view.parts, T = localT(P, b, dt), tt = P.tt, p2 = isP2(b);
@@ -566,22 +756,35 @@ const PHARAOH = {
     }
     const a = k(dt, rate);
     posY(P.root, y, b.state === 'sink' ? 1 : a);
-    P.root.visible = vis;
+    show(P.root, vis, 1.15);
     P.root.rotation.y = spin ? spin : wrapA(P.root.rotation.y) * (1 - a);
     rot(P.root, lean * 0.6, P.root.rotation.y, 0, a);
     rot(P.head, hx, 0, Math.sin(tt * 0.7) * 0.05, a);
     rot(P.armL, aLx, 0, aLz, a); rot(P.armR, aRx, 0, aRz, a);
     P.staff.rotation.x = staffA - P.armR.rotation.x;
-    const os = P.orb.scale.x + (orb - P.orb.scale.x) * a; P.orb.scale.setScalar(Math.max(0.01, os));
+    const os = P.orb.scale.x + (orb - P.orb.scale.x) * a; P.orb.scale.setScalar(Math.max(0.01, os)); P.orb.visible = os > 0.03;
     const ss = P.swirl.scale.x + (swirlS - P.swirl.scale.x) * k(dt, 10); P.swirl.scale.setScalar(Math.max(0.01, ss));
     P.tw1.rotation.y += dt * 2.2 * swirlSpd; P.tw2.rotation.y -= dt * 3.1 * swirlSpd; P.grains.rotation.y += dt * 2.6 * swirlSpd;
     P.tw3.rotation.z += dt * 1.5 * swirlSpd;
     P.grains.position.y = Math.sin(tt * 3) * 0.1;
     // eyes turn angry orange in phase 2
     P.eye.emissive.set(p2 ? '#ff5a1a' : '#38e6ff'); P.eye.emissiveIntensity = (p2 ? 2.6 : 2.0) + Math.sin(tt * 6) * 0.4;
-    P.gem.emissive.set(p2 ? '#ff7a2a' : '#22d6ff'); P.gem.emissiveIntensity = 1.2 + orb * 1.5;
+    P.eye.emissiveIntensity += orb * 0.6;   // eyes + staff gem share one glow material
     fxSet(P.fxA, fa, 0, faZ, faR[0], faR[1]);
     fxSet(P.fxB, fb, 0, 0, fbR[0], fbR[1]);
+    // sand puffs
+    const F = P.puffs, sandC = '#e6c98d';
+    onStart(P, 'fa', fa, () => {
+      if (b.state === 'staff') puffRing(F, 0, faZ, 0.8, 10, sandC, 3.5);
+      else if (b.state === 'nova') puffRing(F, 0, 0, 2.4, 16, sandC, 6, 0.55);
+      else if (b.state === 'pillars') {
+        const L = p2 ? 8 : 6, base = p2 ? Math.PI / 8 : 0;
+        for (let l = 0; l < L; l++) { const an = base + (l / L) * TAU; for (let i = 0; i < 3; i++) { const d = 2.6 + i * 2.3; puff(F, Math.sin(an) * d, 0.2, Math.cos(an) * d, 0, 3 + i, 0, 0.5, 0.7, sandC, 4); } }
+      }
+    });
+    onStart(P, 'sk', b.state === 'sink' ? 1 : 0, () => puffRing(F, 0, 0, 1.3, 14, sandC, 3, 0.55, 0.9, 2));
+    onStart(P, 'fb', fb, () => puffRing(F, 0, 0, 1.3, 14, sandC, 4, 0.55, 0.9, 2.5));
+    updPuffs(F, dt);
   },
 };
 Object.assign(PHARAOH, makeBrain({
@@ -642,29 +845,31 @@ const YETI = {
   hp: 6000, xp: 3500, coins: [450, 650],
   drops: { rolls: 5, table: [['gem', 30], ['crown', 22], ['ring', 10], ['bigpot', 24], ['pot', 6], ['frostheart', 8]] },
   r: 2.1, h: 6.2,
-  build(THREE, mat) {
-    const { mats, M, G, U, Glow, S, Cap, Cyl, Cone, fx } = kit(THREE);
+  build(THREE) {
+    const { mats, paint, M, G, U, S, Cap, Cyl, Cone, fx, finish } = kit(THREE);
     const g = new THREE.Group(), root = G(g);
-    const fur = U('#ffffff', { map: tex(THREE, 'yt-fur', '#f1f5fb', ['#d5e0ee', '#ffffff', '#c3d2e6'], [3, 3], { rMin: 3, rMax: 10, blobs: 260 }), roughness: 1 });
-    const skin = U('#9fb5d2', { roughness: 0.7 });
-    const skinDark = mat('#5d7596'), mouth = mat('#2a1530'), tooth = mat('#ffffff'), tongue = mat('#e06a8a');
-    const ice = Glow('#bfefff', '#5ad1ff', 0.35, { flatShading: true, transparent: true, opacity: 0.88, metalness: 0.1, roughness: 0.15 });
-    const eye = Glow('#0b1a2a', '#3cc8ff', 0.0);
-    const white = mat('#ffffff');
+    const furT = tex(THREE, 'yt-fur', '#ffffff', ['#d2d8e2', '#ffffff', '#bfc8d6'], [3, 3], { rMin: 3, rMax: 10, blobs: 260 });
+    const body = U({ map: furT, roughness: 0.95 });
+    const ice = glowMat(THREE, 'yt-ice', '#bfefff', '#5ad1ff', 0.35, { metalness: 0.1, roughness: 0.15 });
+    const eye = glowMat(THREE, 'yt-eye', '#0b1a2a', '#3cc8ff', 0.0);
+    const fur = paint('#f1f5fb'), skin = paint('#9fb5d2'), chest = paint('#b4c6dc');
+    const skinDark = paint('#5d7596'), mouth = paint('#2a1530'), tooth = paint('#ffffff'), tongue = paint('#e06a8a');
+    const white = paint('#ffffff'), snow = paint('#f8fbff'), nails = paint('#e8f4ff');
     // legs
     const legs = [];
     for (const sx of [-1, 1]) {
       const L = G(root, sx * 0.9, 1.6, 0);
-      M(Cap(0.6, 0.6), fur, L, 0, -0.6, 0);
-      M(S(0.6, 18, 12), skinDark, L, 0, -1.4, 0.3, 0, 0, 0, 1, 0.38, 1.4);
+      M(Cap(0.6, 0.6, 12), fur, L, 0, -0.6, 0);
+      M(S(0.6, 14, 10), skinDark, L, 0, -1.4, 0.3, 0, 0, 0, 1, 0.38, 1.4);
+      for (let t = -1; t <= 1; t++) M(Cone(0.07, 0.22, 5), nails, L, t * 0.25, -1.45, 1.1, Math.PI / 2);
       legs.push(L);
     }
     // body
     const torso = G(root, 0, 1.6, 0);
-    M(S(1.9, 32, 24), fur, torso, 0, 1.65, -0.1, 0, 0, 0, 1.12, 1.05, 0.95);
-    M(S(1.1, 26, 18), mat('#b4c6dc'), torso, 0, 1.5, 1.2, 0, 0, 0, 1, 1.1, 0.55);
+    M(S(1.9, 24, 18), fur, torso, 0, 1.65, -0.1, 0, 0, 0, 1.12, 1.05, 0.95);
+    M(S(1.1, 18, 14), chest, torso, 0, 1.5, 1.2, 0, 0, 0, 1, 1.1, 0.55);
     // fur tufts
-    const up = new THREE.Vector3(0, 1, 0), tuft = Cone(0.42, 0.75, 10);
+    const up = new THREE.Vector3(0, 1, 0), tuft = Cone(0.42, 0.75, 8);
     for (let i = 0; i < 14; i++) {
       const a = (i / 14) * TAU, dir = new THREE.Vector3(Math.sin(a) * 0.4, -1, Math.cos(a) * 0.4).normalize();
       const m = M(tuft, fur, torso, Math.sin(a) * 1.62 + dir.x * 0.4, 0.5 + dir.y * 0.4, Math.cos(a) * 1.38 - 0.1 + dir.z * 0.4);
@@ -673,9 +878,9 @@ const YETI = {
     // fluffy mane around the neck
     for (let i = 0; i < 9; i++) {
       const a = (i / 9) * TAU;
-      M(S(0.58, 16, 12), fur, torso, Math.sin(a) * 1.1, 3.1 + Math.cos(a) * 0.1, Math.cos(a) * 0.8 + 0.2);
+      M(S(0.58, 12, 8), fur, torso, Math.sin(a) * 1.1, 3.1 + Math.cos(a) * 0.1, Math.cos(a) * 0.8 + 0.2);
     }
-    // ice spikes on the back / shoulders
+    // ice spikes on the back / shoulders (flat-shaded crystals)
     const crystal = new THREE.OctahedronGeometry(0.35, 0);
     for (let i = 0; i < 9; i++) {
       const sx = i % 2 ? 1 : -1, j = Math.floor(i / 2);
@@ -684,43 +889,49 @@ const YETI = {
     }
     // head
     const head = G(torso, 0, 4.3, 0.8);
-    M(S(1.02, 28, 20), fur, head, 0, 0, -0.1);
-    M(S(0.78, 24, 16), skin, head, 0, -0.08, 0.45, 0, 0, 0, 1.08, 0.95, 0.65);
+    M(S(1.02, 20, 14), fur, head, 0, 0, -0.1);
+    M(S(0.78, 18, 12), skin, head, 0, -0.08, 0.45, 0, 0, 0, 1.08, 0.95, 0.65);
     const jaw = G(head, 0, -0.3, 0.6);
-    M(S(0.5, 20, 12, ), mouth, jaw, 0, -0.08, 0.05, 0, 0, 0, 1.15, 0.5, 0.5);
-    M(S(0.28, 14, 10), tongue, jaw, 0, -0.18, 0.1, 0, 0, 0, 1.1, 0.4, 0.6);
+    M(S(0.5, 14, 10), mouth, jaw, 0, -0.08, 0.05, 0, 0, 0, 1.15, 0.5, 0.5);
+    M(S(0.28, 10, 8), tongue, jaw, 0, -0.18, 0.1, 0, 0, 0, 1.1, 0.4, 0.6);
     for (const sx of [-1, 1]) {
-      M(Cone(0.1, 0.34, 8), tooth, jaw, sx * 0.36, 0.05, 0.12);
-      M(S(0.15, 14, 10), white, head, sx * 0.3, 0.2, 0.9, 0, 0, 0, 1, 1.1, 0.5);
-      M(S(0.09, 12, 8), eye, head, sx * 0.3, 0.2, 0.97);
+      M(Cone(0.1, 0.34, 6), tooth, jaw, sx * 0.36, 0.05, 0.12);
+      M(S(0.15, 12, 8), white, head, sx * 0.3, 0.2, 0.9, 0, 0, 0, 1, 1.1, 0.5);
+      M(S(0.09, 10, 8), eye, head, sx * 0.3, 0.2, 0.97);
+      M(S(0.025, 6, 4), white, head, sx * 0.27, 0.24, 1.055);          // eye shine
       M(new THREE.BoxGeometry(0.42, 0.14, 0.22), fur, head, sx * 0.32, 0.43, 0.88, 0, 0, sx * -0.3);
+      M(S(0.3, 10, 8), fur, head, sx * 0.95, 0.15, -0.15, 0, 0, 0, 0.5, 0.8, 0.6);  // fluffy ears
     }
-    M(S(0.16, 12, 10), skinDark, head, 0, 0.0, 1.0, 0, 0, 0, 1.2, 0.8, 0.8);
+    M(S(0.16, 10, 8), skinDark, head, 0, 0.0, 1.0, 0, 0, 0, 1.2, 0.8, 0.8);
     // ice crown
     const crown = G(head, 0, 0.82, -0.08);
     for (let i = 0; i < 7; i++) {
       const a = (i / 7) * TAU, h = i === 0 ? 1.6 : i % 2 ? 1.0 : 1.25;
       M(crystal, ice, crown, Math.sin(a) * 0.55, 0.2, Math.cos(a) * 0.55, Math.cos(a) * 0.2, 0, -Math.sin(a) * 0.2, 0.55, h, 0.55);
     }
-    M(new THREE.TorusGeometry(0.58, 0.1, 8, 24), ice, crown, 0, -0.05, 0, Math.PI / 2);
+    M(new THREE.TorusGeometry(0.58, 0.1, 6, 18), ice, crown, 0, -0.05, 0, Math.PI / 2);
     // arms (long, gorilla-like)
     const arms = [];
     for (const sx of [1, -1]) {
       const A = G(torso, sx * 2.0, 2.7, -0.1);
-      M(S(0.75, 20, 14), fur, A);
-      M(Cap(0.55, 1.6), fur, A, 0, -1.15, 0);
-      M(new THREE.TorusGeometry(0.55, 0.22, 10, 20), fur, A, 0, -2.25, 0, Math.PI / 2);
-      M(S(0.72, 20, 14), skin, A, 0, -2.7, 0.05, 0, 0, 0, 1, 0.9, 1.05);
-      for (let f = -1; f <= 1; f++) M(Cone(0.08, 0.3, 6), white, A, f * 0.3, -3.15, 0.45, 0.6);
-      const crys = M(crystal, ice, A, 0, 0.55, -0.1, 0, 0, sx * -0.5, 0.7, 1.6, 0.7);
+      M(S(0.75, 14, 10), fur, A);
+      M(Cap(0.55, 1.6, 12), fur, A, 0, -1.15, 0);
+      M(new THREE.TorusGeometry(0.55, 0.22, 8, 14), fur, A, 0, -2.25, 0, Math.PI / 2);
+      M(S(0.72, 14, 10), skin, A, 0, -2.7, 0.05, 0, 0, 0, 1, 0.9, 1.05);
+      for (let f = -1; f <= 1; f++) M(Cone(0.08, 0.3, 5), white, A, f * 0.3, -3.15, 0.45, 0.6);
+      M(crystal, ice, A, 0, 0.55, -0.1, 0, 0, sx * -0.5, 0.7, 1.6, 0.7);
       arms.push(A);
     }
     const [armL, armR] = arms;
-    // snowball (thrown)
-    const ball = M(S(1.0, 22, 16), U('#ffffff', { map: tex(THREE, 'yt-snow', '#f8fbff', ['#dfe9f5', '#ffffff'], [2, 2]), roughness: 1 }), root, 0, 7.2, 0.6);
-    ball.visible = false;
-    const fxA = fx(g, '#dff6ff'), fxB = fx(g, '#a9e4ff');
-    return { g, mats, parts: { root, torso, head, jaw, legs, armL, armR, ball, ice, eye, fxA, fxB } };
+    // snowball (thrown): its own bone, hidden by collapsing it
+    const ball = G(root, 0, 7.2, 0.6);
+    M(S(1.0, 16, 12), snow, ball);
+    show(ball, false);
+    const meshes = finish(g, { body });
+    meshes.filter(m => m.material === eye).forEach(noShadow);
+    const fxA = fx(g, 'yt-a', '#dff6ff'), fxB = fx(g, 'yt-b', '#a9e4ff');
+    const puffs = makePuffs(THREE, g, 'dust');
+    return { g, mats, parts: { root, torso, head, jaw, legs, armL, armR, ball, ice, eye, fxA, fxB, puffs } };
   },
   anim(b, view, dt) {
     const P = view.parts, T = localT(P, b, dt), tt = P.tt, p2 = isP2(b);
@@ -785,12 +996,29 @@ const YETI = {
     rot(P.torso, lean, 0, roll, a); rot(P.head, hx, 0, 0, a); rot(P.jaw, jaw, 0, 0, a);
     rot(P.armL, aLx, 0, aLz, a); rot(P.armR, aRx, 0, aRz, a);
     rot(P.legs[0], lR, 0, 0, a); rot(P.legs[1], lL, 0, 0, a);
-    if (ball) { P.ball.visible = true; P.ball.position.set(ball[0], ball[1], ball[2]); P.ball.scale.setScalar(Math.max(0.05, ball[3])); }
-    else P.ball.visible = false;
+    if (ball) { P.ball.position.set(ball[0], ball[1], ball[2]); P.ball.scale.setScalar(Math.max(0.05, ball[3])); }
+    else show(P.ball, false);
     P.eye.emissiveIntensity = p2 ? 2.2 + Math.sin(tt * 7) * 0.6 : 0.5;
     P.ice.emissiveIntensity = p2 ? 0.9 + Math.sin(tt * 5) * 0.3 : 0.35;
     fxSet(P.fxA, fa, 0, faZ, faR[0], faR[1]);
     fxSet(P.fxB, fb, 0, 0, fbR[0], fbR[1], 0.6);
+    // snow puffs
+    const F = P.puffs, snowC = '#f4faff', iceC = '#bfefff';
+    onStart(P, 'fa', fa, () => {
+      if (b.state === 'smash') puffRing(F, 0, faZ, 1.0, 12, snowC, 4);
+      else if (b.state === 'pound') puffRing(F, 0, 0, 2.6, 18, snowC, 6, 0.6);
+      else if (b.state === 'spikes') {
+        for (const da of p2 ? [-0.4, 0, 0.4] : [0]) for (let i = 0; i < 4; i++) { const d = 2.6 + i * 1.9; puff(F, Math.sin(da) * d, 0.3, Math.cos(da) * d, 0, 4, 0, 0.45, 0.6, iceC, 6); }
+      }
+    });
+    onStart(P, 'fb', b.state === 'pound' ? fb : 0, () => puffRing(F, 0, 0, 1.2, 12, snowC, 4));
+    onStart(P, 'sb', b.state === 'snowball' && T > 0.9 ? 1 : 0, () => { for (let i = 0; i < 6; i++) puff(F, (Math.random() - 0.5) * 1.5, 7.2 + (Math.random() - 0.5) * 1.5, 1.2, 0, 1, 2, 0.35, 0.6, snowC, 1); });
+    if (b.state === 'slide' && T > 1.0 && Math.random() < dt * 18) puff(F, (Math.random() - 0.5) * 2, 0.2, 1.5, (Math.random() - 0.5) * 3, 2, 1, 0.5, 0.7, snowC, 3);
+    if (b.state === 'blizzard' && T > 0.3 && T < 2.8 && Math.random() < dt * 20) {
+      const an = Math.random() * TAU, r = 2 + Math.random() * 7;
+      puff(F, Math.cos(an) * r, 6 + Math.random() * 2, Math.sin(an) * r, 2, -1, 0, 0.12, 1.6, snowC, 3);
+    }
+    updPuffs(F, dt);
   },
 };
 Object.assign(YETI, makeBrain({
@@ -859,80 +1087,73 @@ const DRAGON = {
   hp: 9000, xp: 8000, coins: [900, 1300],
   drops: { rolls: 6, table: [['gem', 30], ['crown', 26], ['ring', 8], ['bigpot', 24], ['dragontrophy', 8]] },
   r: 2.4, h: 6.0,
-  build(THREE, mat) {
-    const { mats, M, G, U, Glow, S, Cap, Cyl, Cone, fx } = kit(THREE);
+  build(THREE) {
+    const { mats, paint, M, M2, G, U, S, Cap, Cyl, Cone, fx, finish } = kit(THREE);
     const g = new THREE.Group(), root = G(g);
-    const scale = U('#ffffff', { map: tex(THREE, 'dr-scale', '#c8321f', ['#a4220f', '#e04a2a', '#b52a18'], [3, 3], { rMin: 3, rMax: 9, blobs: 260 }), roughness: 0.55 });
-    const bellyM = Glow('#ffffff', '#ff6a00', 0.0, { map: stripeTex(THREE, 'dr-belly', ['#ffb347', '#f59a2f'], 10), roughness: 0.6 });
-    const horn = mat('#f3e6c4'), claw = mat('#fff8e8'), spike = mat('#ffb02e', { roughness: 0.5 }), dark = mat('#2a0d08');
-    const wingM = U('#7e1d1a', { side: THREE.DoubleSide, roughness: 0.7 });
-    const wingIn = mat('#ff8a3a', { side: THREE.DoubleSide, roughness: 0.7 });
-    const eyeW = Glow('#fff2a0', '#ffb300', 0.6), white = mat('#ffffff');
-    const pupilM = mat('#1a0a00');
+    const body = U({ map: scaleTex(THREE), roughness: 0.5 });
+    const bellyM = glowMat(THREE, 'dr-belly', '#ffffff', '#ff6a00', 0.0, { roughness: 0.6,
+      map: canvasTex(THREE, 'dr-bellyT', 64, 256, (c, w, h) => { bands(c, 0, w, h, ['#ffb347', '#f59a2f'], 10); c.fillStyle = 'rgba(120,40,0,0.25)'; for (let i = 0; i < 10; i++) c.fillRect(0, Math.floor(i * h / 10), w, 3); }) });
+    const eyeW = glowMat(THREE, 'dr-eye', '#fff2a0', '#ffb300', 0.6);
+    const scale = paint('#c8321f'), belly = paint('#ffffff', 'belly');
+    const horn = paint('#f3e6c4'), claw = paint('#fff8e8'), spike = paint('#ffb02e'), dark = paint('#2a0d08');
+    const wingOut = paint('#7e1d1a'), wingIn = paint('#ff8a3a'), pupil = paint('#1a0a00'), mouth = paint('#5a0f12'), white = paint('#ffffff');
     // body
-    const body = G(root, 0, 2.5, 0);
-    M(S(1.5, 32, 22), scale, body, 0, 0, 0, 0, 0, 0, 1.15, 1.0, 1.7);
-    M(S(1.3, 28, 18), bellyM, body, 0, -0.35, 0.2, 0, 0, 0, 1.08, 0.85, 1.6);
+    const bodyG = G(root, 0, 2.5, 0);
+    M(S(1.5, 24, 16), scale, bodyG, 0, 0, 0, 0, 0, 0, 1.15, 1.0, 1.7);
+    M(S(1.3, 20, 14), belly, bodyG, 0, -0.35, 0.2, 0, 0, 0, 1.08, 0.85, 1.6);
     // back spikes
-    for (let i = 0; i < 6; i++) M(Cone(0.2, 0.6 - i * 0.05, 8), spike, body, 0, 1.45 - i * 0.03 - (i > 3 ? (i - 3) * 0.15 : 0), 1.6 - i * 0.65, -0.35);
+    for (let i = 0; i < 6; i++) M(Cone(0.2, 0.6 - i * 0.05, 6), spike, bodyG, 0, 1.45 - i * 0.03 - (i > 3 ? (i - 3) * 0.15 : 0), 1.6 - i * 0.65, -0.35);
     // legs (front at +z)
     const legs = [];
     for (const [sx, sz] of [[1, 1], [-1, 1], [1, -1], [-1, -1]]) {
       const L = G(root, sx * 1.25, 2.2, sz * 1.5);
-      M(S(0.7, 18, 12), scale, L, 0, 0, 0, 0, 0, 0, 1, 1.1, 1.2);
-      M(Cap(0.42, 1.0), scale, L, 0, -1.0, 0);
-      M(S(0.55, 16, 10), scale, L, 0, -1.92, 0.2, 0, 0, 0, 1, 0.5, 1.35);
-      for (let c = -1; c <= 1; c++) M(Cone(0.09, 0.32, 6), claw, L, c * 0.25, -2.05, 0.85, Math.PI / 2);
+      M(S(0.7, 14, 10), scale, L, 0, 0, 0, 0, 0, 0, 1, 1.1, 1.2);
+      M(Cap(0.42, 1.0, 10), scale, L, 0, -1.0, 0);
+      M(S(0.55, 12, 8), scale, L, 0, -1.92, 0.2, 0, 0, 0, 1, 0.5, 1.35);
+      for (let c = -1; c <= 1; c++) M(Cone(0.09, 0.32, 5), claw, L, c * 0.25, -2.05, 0.85, Math.PI / 2);
       legs.push(L);
     }
     // neck chain -> head
     const neck = [];
-    let parent = G(body, 0, 0.7, 2.0);
+    let parent = G(bodyG, 0, 0.7, 2.0);
     neck.push(parent);
     for (let i = 0; i < 4; i++) {
-      M(S(0.78 - i * 0.07, 20, 14), scale, parent, 0, 0, 0);
-      M(S(0.6 - i * 0.06, 16, 10), bellyM, parent, 0, -0.22, 0.28, 0, 0, 0, 1, 0.9, 0.8);
-      M(Cone(0.14, 0.4, 6), spike, parent, 0, 0.72 - i * 0.07, -0.1, -0.4);
+      M(S(0.78 - i * 0.07, 14, 10), scale, parent, 0, 0, 0);
+      M(S(0.6 - i * 0.06, 12, 8), belly, parent, 0, -0.22, 0.28, 0, 0, 0, 1, 0.9, 0.8);
+      M(Cone(0.14, 0.4, 5), spike, parent, 0, 0.72 - i * 0.07, -0.1, -0.4);
       const nx = G(parent, 0, 0.75, 0.35); neck.push(nx); parent = nx;
     }
     const head = parent;
-    M(S(0.85, 26, 18), scale, head, 0, 0.1, 0.1, 0, 0, 0, 1.05, 0.85, 1.1);
-    M(S(0.6, 22, 14), scale, head, 0, -0.05, 0.95, 0, 0, 0, 0.95, 0.62, 1.35);
+    M(S(0.85, 20, 14), scale, head, 0, 0.1, 0.1, 0, 0, 0, 1.05, 0.85, 1.1);
+    M(S(0.6, 16, 12), scale, head, 0, -0.05, 0.95, 0, 0, 0, 0.95, 0.62, 1.35);
     for (const sx of [-1, 1]) {
-      M(S(0.08, 8, 6), dark, head, sx * 0.2, 0.18, 1.55);
-      M(S(0.27, 18, 14), eyeW, head, sx * 0.48, 0.42, 0.5);
-      M(new THREE.SphereGeometry(0.13, 12, 10), pupilM, head, sx * 0.55, 0.44, 0.69, 0, 0, 0, 0.45, 1.3, 0.6);
+      M(S(0.08, 6, 4), dark, head, sx * 0.2, 0.18, 1.55);
+      M(S(0.27, 14, 10), eyeW, head, sx * 0.48, 0.42, 0.5);
+      M(new THREE.SphereGeometry(0.13, 10, 8), pupil, head, sx * 0.55, 0.44, 0.69, 0, 0, 0, 0.45, 1.3, 0.6);
+      M(S(0.035, 6, 4), white, head, sx * 0.53, 0.52, 0.75);        // eye shine
       M(new THREE.BoxGeometry(0.42, 0.1, 0.18), scale, head, sx * 0.45, 0.68, 0.56, 0.2, 0, sx * -0.25);
-      const h1 = M(Cone(0.17, 1.2, 10), horn, head, sx * 0.45, 0.85, -0.5, -1.0, 0, sx * -0.3);
-      M(Cone(0.12, 0.5, 8), horn, head, sx * 0.85, 0.2, -0.2, -0.6, 0, sx * -1.2);
-      for (let t = 0; t < 3; t++) M(Cone(0.06, 0.2, 6), claw, head, sx * (0.18 + t * 0.16), -0.38, 1.3 - t * 0.18, Math.PI);
+      M(Cone(0.17, 1.2, 8), horn, head, sx * 0.45, 0.85, -0.5, -1.0, 0, sx * -0.3);
+      M(Cone(0.12, 0.5, 6), horn, head, sx * 0.85, 0.2, -0.2, -0.6, 0, sx * -1.2);
+      for (let t = 0; t < 3; t++) M(Cone(0.06, 0.2, 5), claw, head, sx * (0.18 + t * 0.16), -0.38, 1.3 - t * 0.18, Math.PI);
     }
     const jaw = G(head, 0, -0.3, 0.3);
-    M(S(0.55, 20, 12), scale, jaw, 0, -0.08, 0.6, 0, 0, 0, 0.88, 0.35, 1.3);
-    M(S(0.45, 18, 10), mat('#5a0f12'), jaw, 0, 0.05, 0.55, 0, 0, 0, 0.75, 0.2, 1.2);
-    // fire breath
-    const fire = G(head, 0, -0.15, 1.6);
-    const fireM1 = new THREE.MeshBasicMaterial({ color: '#ff7a1a', transparent: true, opacity: 0.75, blending: THREE.AdditiveBlending, depthWrite: false });
-    const fireM2 = new THREE.MeshBasicMaterial({ color: '#ffe27a', transparent: true, opacity: 0.85, blending: THREE.AdditiveBlending, depthWrite: false });
-    const f1 = M(new THREE.ConeGeometry(1.7, 9, 18, 1, true).translate(0, -4.5, 0), fireM1, fire, 0, 0, 0, -Math.PI / 2);
-    const f2 = M(new THREE.ConeGeometry(0.8, 7, 14, 1, true).translate(0, -3.5, 0), fireM2, fire, 0, 0, 0, -Math.PI / 2);
-    f1.castShadow = f2.castShadow = false;
-    fire.visible = false;
+    M(S(0.55, 14, 10), scale, jaw, 0, -0.08, 0.6, 0, 0, 0, 0.88, 0.35, 1.3);
+    M(S(0.45, 12, 8), mouth, jaw, 0, 0.05, 0.55, 0, 0, 0, 0.75, 0.2, 1.2);
     // tail chain
     const tail = [];
-    parent = G(body, 0, -0.1, -2.3);
+    parent = G(bodyG, 0, -0.1, -2.3);
     tail.push(parent);
     for (let i = 0; i < 6; i++) {
       const r = 0.8 - i * 0.11;
-      M(S(r, 16, 12), scale, parent, 0, 0, 0, 0, 0, 0, 1, 1, 1.3);
-      M(Cone(0.12, 0.35, 6), spike, parent, 0, r * 0.95, 0, -0.5);
+      M(S(r, 12, 10), scale, parent, 0, 0, 0, 0, 0, 0, 1, 1, 1.3);
+      M(Cone(0.12, 0.35, 5), spike, parent, 0, r * 0.95, 0, -0.5);
       const nx = G(parent, 0, -0.08, -r * 1.35); tail.push(nx); parent = nx;
     }
     M(new THREE.ConeGeometry(0.5, 0.9, 4), spike, parent, 0, 0, -0.2, -Math.PI / 2, 0, 0, 1, 1, 0.35);
     // wings
     const wings = [];
     for (const sx of [1, -1]) {
-      const W = G(body, sx * 0.9, 1.1, 0.5);
+      const W = G(bodyG, sx * 0.9, 1.1, 0.5);
       const pts = [[0, 0], [sx * 2.0, 1.8], [sx * 4.6, 1.6], [sx * 5.2, -0.6], [sx * 3.6, -0.4], [sx * 3.2, -1.6], [sx * 1.8, -0.9], [sx * 1.2, -1.9]];
       const v = [];
       for (let i = 2; i < pts.length; i++) {
@@ -945,19 +1166,33 @@ const DRAGON = {
       const uv = []; for (let i = 0; i < v.length; i += 3) uv.push(v[i] * 0.2, v[i + 1] * 0.2);
       geo.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
       geo.computeVertexNormals();
-      const mem = M(geo, wingM, W, 0, 0, 0);
-      M(geo, wingIn, W, 0, 0, 0.03, 0, 0, 0, 0.92, 0.92, 1);
+      M2(geo, wingOut, W, 0, 0, 0);
+      M2(geo, wingIn, W, 0, 0, 0.03, 0, 0, 0, 0.92, 0.92, 1);
       // bones
       for (const [x, yy] of [pts[1], pts[2], pts[3], pts[5], pts[7]]) {
-        const len = Math.hypot(x, yy), bone = M(Cyl(0.06, 0.13, len, 8), scale, W, x / 2, yy / 2, 0.02);
+        const len = Math.hypot(x, yy), bone = M(Cyl(0.06, 0.13, len, 6), scale, W, x / 2, yy / 2, 0.02);
         bone.rotation.z = Math.atan2(-x, yy);
       }
-      M(Cone(0.1, 0.35, 6), claw, W, pts[1][0], pts[1][1] + 0.15, 0);
+      M(Cone(0.1, 0.35, 5), claw, W, pts[1][0], pts[1][1] + 0.15, 0);
       W.rotation.order = 'YXZ';
       wings.push(W);
     }
-    const fxA = fx(g, '#ffd08a'), fxB = fx(g, '#ff8a3a');
-    return { g, mats, parts: { root, body, legs, neck, head, jaw, fire, f1, f2, tail, wings, bellyM, eyeW, fxA, fxB } };
+    const meshes = finish(g, { body, belly: bellyM });
+    meshes.filter(m => m.material === eyeW).forEach(noShadow);
+    // fire breath: one additive mesh (outer orange + inner yellow cone, vertex coloured)
+    const fire = G(head, 0, -0.15, 1.6);
+    const cone = (r, h, s, col) => {
+      const c = new THREE.ConeGeometry(r, h, s, 1, true).translate(0, -h / 2, 0).rotateX(-Math.PI / 2);
+      c.deleteAttribute('uv'); const n = c.attributes.position.count, a = new Float32Array(n * 3), cc = new THREE.Color(col);
+      for (let i = 0; i < n; i++) cc.toArray(a, i * 3);
+      c.setAttribute('color', new THREE.BufferAttribute(a, 3)); return c;
+    };
+    const f1 = noShadow(new THREE.Mesh(mergeGeometries([cone(1.7, 9, 14, '#ff7a1a'), cone(0.8, 7, 10, '#ffe27a')]),
+      cached('dr-fire', () => new THREE.MeshBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.75, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide }))));
+    fire.add(f1); fire.visible = false;
+    const fxA = fx(g, 'dr-a', '#ffd08a'), fxB = fx(g, 'dr-b', '#ff8a3a');
+    const puffs = makePuffs(THREE, g, 'fire');
+    return { g, mats, parts: { root, body: bodyG, legs, neck, head, jaw, fire, f1, tail, wings, bellyM, eyeW, fxA, fxB, puffs } };
   },
   anim(b, view, dt) {
     const P = view.parts, T = localT(P, b, dt), tt = P.tt, p2 = isP2(b);
@@ -1051,6 +1286,23 @@ const DRAGON = {
     P.eyeW.emissiveIntensity = p2 ? 1.6 : 0.6;
     fxSet(P.fxA, fa, 0, faZ, faR[0], faR[1]);
     fxSet(P.fxB, fb, 0, 0, fbR[0], fbR[1], 0.6);
+    // fire puffs + embers
+    const F = P.puffs, hot = '#ffb040';
+    onStart(P, 'fa', fa, () => {
+      if (b.state === 'stomp') puffRing(F, 0, faZ, 1.3, 14, hot, 4.5, 0.5, 0.7);
+      else if (b.state === 'tail') puffRing(F, 0, 0, 3.0, 18, hot, 6, 0.5, 0.7);
+      else puffRing(F, 0, 0, 1.6, 16, hot, 5, 0.55, 0.7);
+    });
+    onStart(P, 'fb', b.state === 'inferno' ? fb : 0, () => puffRing(F, 0, 0, 8.5, 22, '#ff7a20', 2.5, 0.8, 0.9, 3));
+    const mouthOut = fire > 0 && T > 1.05 ? 30 : b.state === 'meteor' && T > 0.5 && T < 2.4 ? 10 : 0;
+    if (mouthOut && Math.random() < dt * mouthOut * 1.5) {
+      const p = P.fire.getWorldPosition(F.v), d = P.fire.getWorldDirection(F.d);
+      if (b.state === 'meteor') d.set(d.x * 0.3, 1, d.z * 0.3);
+      d.multiplyScalar(b.state === 'meteor' ? 7 : 11);
+      d.x += (Math.random() - 0.5) * 2; d.y += (Math.random() - 0.5) * 2; d.z += (Math.random() - 0.5) * 2;
+      puffW(F, p, d, 0.55, 0.65, hot, -2);
+    }
+    updPuffs(F, dt);
   },
 };
 Object.assign(DRAGON, makeBrain({

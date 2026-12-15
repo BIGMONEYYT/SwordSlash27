@@ -65,11 +65,141 @@ function lumpy(gm, amt, vamt = amt) {
 }
 
 // ---------------------------------------------------------------------------------------
+//  PALETTE: one small colour atlas (+ a matching glow atlas) shared by every solid-coloured
+//  prop and monster. Each prop's uvs point at its colour cell, so hundreds of differently
+//  coloured things share ONE material (= one draw call after the core merges the scenery).
+// ---------------------------------------------------------------------------------------
+const PAL = { N: 32, C: 8, cells: new Map(), n: 0, EMAX: 2.5 };
+function palette(THREE) {
+  if (PAL.tex) return PAL;
+  const mk = (fill) => {
+    const c = document.createElement('canvas'); c.width = c.height = PAL.N * PAL.C;
+    const g = c.getContext('2d'); g.fillStyle = fill; g.fillRect(0, 0, c.width, c.height);
+    const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace;
+    t.magFilter = THREE.LinearFilter; t.minFilter = THREE.LinearFilter; t.generateMipmaps = false;
+    return t;
+  };
+  PAL.tex = mk('#ffffff'); PAL.em = mk('#000000'); PAL.white = mk('#ffffff');
+  PAL.white.image.width = PAL.white.image.height = 4; PAL.white.image.getContext('2d').fillStyle = '#fff'; PAL.white.image.getContext('2d').fillRect(0, 0, 4, 4);
+  PAL.white.needsUpdate = true;
+  PAL.matte = new THREE.MeshStandardMaterial({ map: PAL.tex, emissiveMap: PAL.em, emissive: '#ffffff', emissiveIntensity: PAL.EMAX, roughness: 0.86 });
+  PAL.shiny = new THREE.MeshStandardMaterial({ map: PAL.tex, emissiveMap: PAL.em, emissive: '#ffffff', emissiveIntensity: PAL.EMAX, roughness: 0.28, metalness: 0.35 });
+  return PAL;
+}
+// paint(THREE, '#hex', { flatShading, metalness, roughness, emissive, emissiveIntensity }) -> token
+function paint(THREE, color, extra = {}) {
+  const P = palette(THREE);
+  const em = extra.emissive && extra.emissive !== '#000000' ? extra.emissive : null, ei = extra.emissiveIntensity ?? 1;
+  const ck = color + '|' + (em ? em + '*' + ei : '');
+  let cell = P.cells.get(ck);
+  if (!cell) {
+    const i = P.n++, cx = i % P.N, cy = Math.floor(i / P.N), C = P.C;
+    P.tex.image.getContext('2d').fillStyle = color; P.tex.image.getContext('2d').fillRect(cx * C, cy * C, C, C);
+    if (em) {
+      const c = new THREE.Color(em).multiplyScalar(Math.min(1, ei / P.EMAX));
+      P.em.image.getContext('2d').fillStyle = '#' + c.getHexString(); P.em.image.getContext('2d').fillRect(cx * C, cy * C, C, C);
+      P.em.needsUpdate = true;
+    }
+    P.tex.needsUpdate = true;
+    cell = { u: (cx + 0.5) / P.N, v: 1 - (cy + 0.5) / P.N };
+    P.cells.set(ck, cell);
+  }
+  const shiny = (extra.metalness ?? 0) >= 0.3 || (extra.roughness ?? 0.9) <= 0.35;
+  return { isPaint: true, key: ck + (extra.flatShading ? 'F' : ''), u: cell.u, v: cell.v, flat: !!extra.flatShading, shiny, glow: !!em,
+    mat: shiny ? P.shiny : P.matte, kind: em ? 'glow' : shiny ? 'shiny' : 'matte' };
+}
+// a copy of geometry g with flat normals (optional) and every uv on the paint's colour cell
+function paintGeo(g, p) {
+  return geo(g.uuid + '|' + p.key, () => applyPaint(g.clone(), p));
+}
+function applyPaint(g, p) {
+  if (p.flat) g = flatten(g);
+  const n = g.attributes.position.count, uv = new Float32Array(n * 2);
+  for (let i = 0; i < n; i++) { uv[i * 2] = p.u; uv[i * 2 + 1] = p.v; }
+  const P = g.attributes.position;
+  g.setAttribute('uv', new (Object.getPrototypeOf(P).constructor)(uv, 2));
+  return g;
+}
+function flatten(g) { const f = g.index ? g.toNonIndexed() : g; f.computeVertexNormals(); return f; }
+// merge non-indexed-able geometries that have position/normal/uv (small, for monsters)
+function mergeSimple(THREE, list) {
+  const parts = list.map(([g, m]) => { const q = g.index ? g.toNonIndexed() : g.clone(); q.applyMatrix4(m); return q; });
+  let n = 0; for (const q of parts) n += q.attributes.position.count;
+  const pos = new Float32Array(n * 3), nor = new Float32Array(n * 3), uv = new Float32Array(n * 2);
+  let o = 0;
+  for (const q of parts) {
+    pos.set(q.attributes.position.array, o * 3); nor.set(q.attributes.normal.array, o * 3);
+    if (q.attributes.uv) uv.set(q.attributes.uv.array, o * 2);
+    o += q.attributes.position.count;
+  }
+  const out = new THREE.BufferGeometry();
+  out.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  out.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
+  out.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+  return out;
+}
+
+// ---------------------------------------------------------------------------------------
+//  terrain material: ground texture + triplanar rock on steep slopes, soft colour variation,
+//  and a per-map extra (desert: sand ripples, snow: sparkles, volcano: glowing cracks/lava edges)
+// ---------------------------------------------------------------------------------------
+function terrainMaterial(THREE, groundTex, rockTex, o) {
+  const m = new THREE.MeshStandardMaterial({ map: groundTex, emissiveMap: palette(THREE).white, emissive: '#000000', roughness: o.rough ?? 0.95 });
+  const U = {
+    uRock: { value: rockTex }, uScale: { value: 1 / (o.scale ?? 12) }, uRockScale: { value: 1 / (o.rockScale ?? 9) },
+    uSlope: { value: new THREE.Vector2(...(o.slope ?? [0.28, 0.5])) }, uH: { value: new THREE.Vector2(...(o.h ?? [1.5, 4])) },
+    uTintA: { value: new THREE.Color(o.tintA ?? '#ffffff') }, uTintB: { value: new THREE.Color(o.tintB ?? '#ffffff') },
+    uGlow: { value: new THREE.Color(o.glow ?? '#000000') },
+  };
+  const mode = o.mode || 'plain';
+  m.onBeforeCompile = sh => {
+    Object.assign(sh.uniforms, U);
+    sh.vertexShader = 'varying vec3 vWP; varying vec3 vWN;\n' + sh.vertexShader.replace('#include <begin_vertex>',
+      '#include <begin_vertex>\n vWP = (modelMatrix * vec4(transformed, 1.0)).xyz; vWN = normalize(mat3(modelMatrix) * objectNormal);');
+    sh.fragmentShader = `varying vec3 vWP; varying vec3 vWN;
+uniform sampler2D uRock; uniform float uScale; uniform float uRockScale; uniform vec2 uSlope; uniform vec2 uH;
+uniform vec3 uTintA; uniform vec3 uTintB; uniform vec3 uGlow;
+float tHash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+float tNoise(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(tHash(i), tHash(i + vec2(1, 0)), f.x), mix(tHash(i + vec2(0, 1)), tHash(i + vec2(1, 1)), f.x), f.y); }
+` + sh.fragmentShader
+      .replace('#include <map_fragment>', `
+  vec3 gN = normalize(vWN);
+  float nz = tNoise(vWP.xz * 0.045) * 0.65 + tNoise(vWP.xz * 0.17) * 0.35;
+  vec3 gcol = texture2D(map, vWP.xz * uScale).rgb * mix(uTintA, uTintB, smoothstep(0.25, 0.75, nz));
+  ${mode === 'desert' ? `
+  float rip = sin(dot(vWP.xz, vec2(0.83, 0.41)) * 2.6 + nz * 9.0);
+  gcol *= 1.0 + 0.07 * rip * smoothstep(0.85, 0.98, gN.y);` : ''}
+  vec3 bw = pow(abs(gN), vec3(3.0)); bw /= (bw.x + bw.z + 0.0001);
+  vec3 rcol = texture2D(uRock, vWP.zy * uRockScale).rgb * bw.x + texture2D(uRock, vWP.xy * uRockScale).rgb * bw.z;
+  float rk = smoothstep(uSlope.x, uSlope.y, 1.0 - gN.y) * smoothstep(uH.x, uH.y, vWP.y);
+  diffuseColor.rgb *= mix(gcol, rcol, rk);`)
+      .replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
+  ${mode === 'snow' ? `
+  { vec2 c = floor(vWP.xz * 11.0); float h = tHash(c);
+    vec3 V = normalize(cameraPosition - vWP);
+    float tw = pow(fract(h * 61.7 + dot(V, vec3(3.7, 2.3, 5.1)) * 2.0), 40.0) * step(0.88, h);
+    float fade = 1.0 - smoothstep(6.0, 28.0, length(cameraPosition - vWP));
+    totalEmissiveRadiance += vec3(0.9, 0.95, 1.0) * tw * fade * (1.0 - rk) * 1.6; }` : ''}
+  ${mode === 'volcano' ? `
+  { float low = smoothstep(-0.15, -1.0, vWP.y);
+    float cr = 1.0 - smoothstep(0.0, 0.035, abs(tNoise(vWP.xz * 0.28) - 0.5));
+    cr *= smoothstep(0.55, 0.85, tNoise(vWP.xz * 0.06 + 3.0)) * (1.0 - rk);
+    diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.06, 0.02, 0.015), low * 0.8);
+    totalEmissiveRadiance += uGlow * (low * 1.6 + cr * 0.9); }` : ''}`);
+  };
+  m.customProgramCacheKey = () => 'ss27terrain-' + mode;
+  return m;
+}
+
+// ---------------------------------------------------------------------------------------
 //  map-building kit (one per map)
 // ---------------------------------------------------------------------------------------
 function makeKit(api, seed) {
-  const { THREE, mat, rand } = api;
-  const K = { THREE, mat, rand, api };
+  const { THREE, rand } = api;
+  const P = palette(THREE);
+  const mat = (color, extra = {}) => paint(THREE, color, extra);   // every map colour is a palette paint
+  const K = { THREE, mat, rand, api, P };
   K.root = new THREE.Group(); K.root.name = 'mapRoot';
   K.live = new THREE.Group(); K.live.name = 'mapLive';
   K.colliders = []; K.circles = []; K.caps = []; K.avoid = []; K.updaters = []; K.paths = []; K.flats = [];
@@ -95,10 +225,22 @@ function makeKit(api, seed) {
   K.flat = (x, z, r) => K.flats.push([x, z, r]);
   K.flatF = (x, z) => { let f = 1; for (const [fx, fz, r] of K.flats) f = Math.min(f, smooth(r, r + 5, Math.hypot(x - fx, z - fz))); return f; };
 
-  K.add = (o, cast = true) => { o.traverse(c => { if (c.isMesh) { c.castShadow = cast; c.receiveShadow = true; } }); K.root.add(o); return o; };
-  K.mesh = (g, m, x = 0, y = 0, z = 0, sx = 1, sy = sx, sz = sx) => { const o = new THREE.Mesh(g, m); o.position.set(x, y, z); o.scale.set(sx, sy, sz); return o; };
+  // far-away decoration (outside the shadow camera / playable area) never casts shadows
+  K.add = (o, cast = true) => {
+    if (cast && Math.hypot(o.position.x, o.position.z) > 84) cast = false;
+    o.traverse(c => { if (c.isMesh) { c.castShadow = cast; c.receiveShadow = true; } }); K.root.add(o); return o;
+  };
+  K.mesh = (g, m, x = 0, y = 0, z = 0, sx = 1, sy = sx, sz = sx) => {
+    const o = m.isPaint ? new THREE.Mesh(paintGeo(g, m), m.mat) : new THREE.Mesh(g, m);
+    o.position.set(x, y, z); o.scale.set(sx, sy, sz); return o;
+  };
   K.tex = (base, specks, opts = {}) => api.smoothTex(THREE, base, specks, { R: rand, ...opts });
-  K.tmat = (tex, extra = {}) => new THREE.MeshStandardMaterial({ map: tex, roughness: 0.95, ...extra });
+  // every textured material uses the same shader features (map + emissiveMap) -> one shader program
+  K.tmat = (tex, extra = {}) => {
+    const { flatShading, ...rest } = extra;
+    return new THREE.MeshStandardMaterial({ map: tex, emissiveMap: P.white, emissive: '#000000', roughness: 0.95, ...rest });
+  };
+  K.flatGeo = (key, make) => geo(key, () => flatten(make()));
   K.worldUV = (g, s) => {
     const p = g.attributes.position, uv = new Float32Array(p.count * 2);
     for (let i = 0; i < p.count; i++) { uv[i * 2] = p.getX(i) / s; uv[i * 2 + 1] = p.getZ(i) / s; }
@@ -107,11 +249,11 @@ function makeKit(api, seed) {
   // flat round floor pieces (already in world position, uv from world coords so textures line up)
   K.disc = (x, z, r, m, y = 0.02, seg = 56, s = 6) => {
     const g = new THREE.CircleGeometry(r, seg); g.rotateX(-Math.PI / 2); g.translate(x, y, z);
-    return K.add(new THREE.Mesh(K.worldUV(g, s), m), false);
+    return K.add(m.isPaint ? new THREE.Mesh(applyPaint(g, m), m.mat) : new THREE.Mesh(K.worldUV(g, s), m), !!m.isPaint);   // painted pieces join the one palette bucket
   };
   K.ring = (x, z, r1, r2, m, y = 0.03, seg = 64, s = 6) => {
-    const g = new THREE.RingGeometry(r1, r2, seg); g.rotateX(-Math.PI / 2); g.translate(x, y, z);
-    return K.add(new THREE.Mesh(K.worldUV(g, s), m), false);
+    const g = new THREE.RingGeometry(r1, r2, seg, 1); g.rotateX(-Math.PI / 2); g.translate(x, y, z);
+    return K.add(m.isPaint ? new THREE.Mesh(applyPaint(g, m), m.mat) : new THREE.Mesh(K.worldUV(g, s), m), !!m.isPaint);   // painted pieces join the one palette bucket
   };
   // a path: curve through pts; walkable capsules of half-width hw; a ribbon of width w to see it
   K.path = (pts, hw, w, m, y = 0.035) => {
@@ -141,44 +283,26 @@ function makeKit(api, seed) {
     }
     return curve;
   };
-  // the ground: one polar grid around the map origin. classify(cy, ny) picks a material per triangle.
-  K.terrain = (mats, classify, uvS = 12, R = 330, A = 240) => {
+  // the ground: one polar grid around the map origin, ONE mesh with the blended terrain material.
+  K.terrain = (m, uvS = 12, R = 330, A = 128) => {
     const rs = [0]; let r = 0;
-    while (r < R) { r += r < 82 ? 1.25 : r < 140 ? 1.25 + (r - 82) * 0.06 : 4.7 + (r - 140) * 0.08; rs.push(Math.min(r, R)); }
+    while (r < R) { r += r < 84 ? 2.0 : r < 140 ? 2.0 + (r - 84) * 0.1 : 7.6 + (r - 140) * 0.1; rs.push(Math.min(r, R)); }
     const nv = rs.length * A, pos = new Float32Array(nv * 3), uv = new Float32Array(nv * 2);
     for (let i = 0; i < rs.length; i++) for (let j = 0; j < A; j++) {
-      const a = j / A * Math.PI * 2, x = Math.cos(a) * rs[i], z = Math.sin(a) * rs[i], k = i * A + j;
+      const a = (j + (i % 2) * 0.5) / A * Math.PI * 2, x = Math.cos(a) * rs[i], z = Math.sin(a) * rs[i], k = i * A + j;
       pos[k * 3] = x; pos[k * 3 + 1] = K.H(x, z); pos[k * 3 + 2] = z; uv[k * 2] = x / uvS; uv[k * 2 + 1] = z / uvS;
     }
-    const base = new THREE.BufferGeometry();
-    base.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-    base.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
-    const all = [];
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    g.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+    const idx = [];
     for (let i = 0; i < rs.length - 1; i++) for (let j = 0; j < A; j++) {
       const a = i * A + j, b = (i + 1) * A + j, c = i * A + (j + 1) % A, d = (i + 1) * A + (j + 1) % A;
-      all.push(a, c, b, b, c, d);
+      if (i === 0) { idx.push(a, c, b); idx.push(b, c, d); continue; }
+      idx.push(a, c, b, b, c, d);
     }
-    base.setIndex(all); base.computeVertexNormals();
-    const idx = mats.map(() => []);
-    const v = (k, o) => pos[k * 3 + o];
-    for (let t = 0; t < all.length; t += 3) {
-      const a = all[t], b = all[t + 1], c = all[t + 2];
-      const ux = v(b, 0) - v(a, 0), uy = v(b, 1) - v(a, 1), uz = v(b, 2) - v(a, 2);
-      const wx = v(c, 0) - v(a, 0), wy = v(c, 1) - v(a, 1), wz = v(c, 2) - v(a, 2);
-      const nx = uy * wz - uz * wy, ny = uz * wx - ux * wz, nz = ux * wy - uy * wx;
-      const nl = Math.hypot(nx, ny, nz) || 1;
-      const cy = (v(a, 1) + v(b, 1) + v(c, 1)) / 3, cx = (v(a, 0) + v(b, 0) + v(c, 0)) / 3, cz = (v(a, 2) + v(b, 2) + v(c, 2)) / 3;
-      idx[classify(cy, ny / nl, cx, cz)].push(a, b, c);
-    }
-    mats.forEach((m, k) => {
-      if (!idx[k].length) return;
-      const g = new THREE.BufferGeometry();
-      g.setAttribute('position', base.attributes.position);
-      g.setAttribute('normal', base.attributes.normal);
-      g.setAttribute('uv', base.attributes.uv);
-      g.setIndex(idx[k]);
-      K.add(new THREE.Mesh(g, m), false);
-    });
+    g.setIndex(idx); g.computeVertexNormals();
+    K.add(new THREE.Mesh(g, m), false);
   };
   // random spots (around the origin, within maxR) that pass test(x, z, d)
   K.scatter = (n, test, fn, gap = 2, maxR = 115, minR = 0) => {
@@ -194,25 +318,56 @@ function makeKit(api, seed) {
   K.place = (o, x, z, sink = 0.1) => { o.position.set(x, K.H(x, z) - sink, z); return K.add(o); };
 
   // ---- live things
-  const flameMats = new Map();
-  const fm = c => { if (!flameMats.has(c)) flameMats.set(c, new THREE.MeshBasicMaterial({ color: c })); return flameMats.get(c); };
-  const flames = [];
-  K.flame = (x, y, z, s = 1, outer = '#ff9a2a', inner = '#ffe066') => {
-    const g = new THREE.Group();
-    const cone = geo('flameCone', () => new THREE.ConeGeometry(0.22, 0.7, 7));
-    const o = new THREE.Mesh(cone, fm(outer)); o.position.y = 0.3; g.add(o);
-    for (const sx of [-1, 1]) { const t = new THREE.Mesh(cone, fm(outer)); t.position.set(sx * 0.12, 0.2, sx * 0.05); t.scale.set(0.55, 0.65, 0.55); t.rotation.z = -sx * 0.35; g.add(t); }
-    const i = new THREE.Mesh(cone, fm(inner)); i.position.set(0, 0.2, 0.06); i.scale.set(0.6, 0.6, 0.6); g.add(i);
-    g.position.set(x, y, z); g.scale.setScalar(s); K.live.add(g);
-    flames.push({ g, s, ph: rand() * 10 });
-    return g;
+  // K.inst(geometry, paint, n): one InstancedMesh (= one draw call) for many copies of an animated thing
+  K.inst = (gm, p, n, cast = false) => {
+    const im = new THREE.InstancedMesh(p.isPaint ? applyPaint(gm, p) : gm, p.isPaint ? p.mat : p, n);
+    im.castShadow = cast; im.receiveShadow = true; im.frustumCulled = false;
+    im.instanceMatrix.setUsage(THREE.DynamicDrawUsage); K.live.add(im); return im;
   };
-  K.updaters.push((dt, t) => {
-    for (const f of flames) {
-      const k = 1 + 0.18 * Math.sin(t * 13 + f.ph) + 0.1 * Math.sin(t * 23 + f.ph * 2);
-      f.g.scale.set(f.s * (1.05 - 0.1 * k), f.s * k, f.s * (1.05 - 0.1 * k)); f.g.rotation.y = t * 2 + f.ph;
+  const flames = [];
+  K.flame = (x, y, z, s = 1, outer = '#ff9a2a', inner = '#ffe066') => { flames.push({ x, y, z, s, outer, inner, ph: rand() * 10 }); };
+  const _m = new THREE.Matrix4(), _q = new THREE.Quaternion(), _e = new THREE.Euler(), _p = new THREE.Vector3(), _s = new THREE.Vector3();
+  K.setInst = (im, i, x, y, z, rx, ry, rz, sx, sy = sx, sz = sx) => {
+    _q.setFromEuler(_e.set(rx, ry, rz)); _m.compose(_p.set(x, y, z), _q, _s.set(sx, sy, sz)); im.setMatrixAt(i, _m);
+  };
+  K.finishLive = () => {
+    const groups = new Map();
+    for (const f of flames) { const k = f.outer + f.inner; if (!groups.has(k)) groups.set(k, []); groups.get(k).push(f); }
+    for (const list of groups.values()) {
+      const { outer, inner } = list[0];
+      const po = mat(outer, { emissive: outer, emissiveIntensity: 1.6 }), pi = mat(inner, { emissive: inner, emissiveIntensity: 2.2 });
+      const cone = new THREE.ConeGeometry(0.22, 0.7, 6), parts = [];
+      const add = (p, x, y, z, sx, sy, sz, rz = 0) => { const m4 = new THREE.Matrix4().compose(new THREE.Vector3(x, y, z), new THREE.Quaternion().setFromEuler(new THREE.Euler(0, 0, rz)), new THREE.Vector3(sx, sy, sz)); parts.push([paintGeo(cone, p), m4]); };
+      add(po, 0, 0.3, 0, 1, 1, 1);
+      for (const sx of [-1, 1]) add(po, sx * 0.12, 0.2, sx * 0.05, 0.55, 0.65, 0.55, -sx * 0.35);
+      add(pi, 0, 0.22, 0.08, 0.6, 0.6, 0.6); add(pi, 0, 0.22, -0.08, 0.6, 0.6, 0.6);
+      const im = K.inst(mergeSimple(THREE, parts), P.matte, list.length);
+      K.updaters.push((dt, t) => {
+        list.forEach((f, i) => {
+          const k = 1 + 0.18 * Math.sin(t * 13 + f.ph) + 0.1 * Math.sin(t * 23 + f.ph * 2);
+          K.setInst(im, i, f.x, f.y, f.z, 0, t * 2 + f.ph, 0, f.s * (1.05 - 0.1 * k), f.s * k, f.s * (1.05 - 0.1 * k));
+        });
+        im.instanceMatrix.needsUpdate = true;
+      });
     }
-  });
+  };
+  // a gradient sky dome that follows the camera (horizon = fog colour, so the far land melts into it)
+  K.sky = (horizon, zenith, sunDir = null, sunCol = '#fff6d8') => {
+    const c = document.createElement('canvas'); c.width = 4; c.height = 256;
+    const g2 = c.getContext('2d'), grd = g2.createLinearGradient(0, 0, 0, 256);
+    grd.addColorStop(0, zenith); grd.addColorStop(0.42, horizon); grd.addColorStop(1, horizon);
+    g2.fillStyle = grd; g2.fillRect(0, 0, 4, 256);
+    const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace;
+    const sg = new THREE.SphereGeometry(370, 24, 12);
+    const uvA = sg.attributes.uv, pA = sg.attributes.position;
+    for (let i = 0; i < uvA.count; i++) uvA.setXY(i, 0.5, Math.max(0.0, pA.getY(i) / 370) * 0.58 + 0.42);
+    const dome = new THREE.Mesh(sg, new THREE.MeshBasicMaterial({ map: t, side: THREE.BackSide, fog: false, depthWrite: false }));
+    dome.renderOrder = 1e6; dome.frustumCulled = false;   // drawn after the scenery: only sky pixels get shaded
+    const v = new THREE.Vector3();
+    dome.onBeforeRender = (r, s, cam) => { cam.getWorldPosition(v); K.live.worldToLocal(v); dome.position.copy(v); dome.updateMatrixWorld(); };
+    K.live.add(dome);
+    return dome;
+  };
   // particles (snow, dust, embers) that wrap around the camera on the GPU — cheap and always nearby
   K.particles = (n, color, size, box, vel, { additive = false, opacity = 0.9, sway = 0.5 } = {}) => {
     const pos = new Float32Array(n * 3);
@@ -272,6 +427,7 @@ function makeKit(api, seed) {
   K.faceTo = (fx, fz, tx, tz) => Math.atan2(tx - fx, tz - fz);   // rotY so +z faces the target
   K.lookYaw = (fx, fz, tx, tz) => Math.atan2(-(tx - fx), -(tz - fz)); // spawn yaw that looks at the target
   K.def = (extra) => {
+    K.finishLive();
     const def = {
       root: K.root, live: K.live,
       update(dt, t) { for (const u of K.updaters) u(dt, t); },
@@ -286,7 +442,7 @@ function makeKit(api, seed) {
 
 // shared geometries for scenery
 const G = THREE => ({
-  sph: geo('s-sph', () => new THREE.SphereGeometry(1, 14, 10)),
+  sph: geo('s-sph', () => new THREE.SphereGeometry(1, 12, 8)),
   ico: geo('s-ico', () => new THREE.IcosahedronGeometry(1, 0)),
   ico1: geo('s-ico1', () => new THREE.IcosahedronGeometry(1, 1)),
   dod: geo('s-dod', () => new THREE.DodecahedronGeometry(1, 0)),
@@ -300,8 +456,10 @@ const G = THREE => ({
   cone5: geo('s-cone5', () => new THREE.ConeGeometry(1, 1, 5)),
   cone6: geo('s-cone6', () => new THREE.ConeGeometry(1, 1, 6)),
   cone7: geo('s-cone7', () => new THREE.ConeGeometry(1, 1, 7)),
-  cap: geo('s-cap', () => new THREE.CapsuleGeometry(1, 2, 3, 8)),
-  sphLo: geo('s-sphLo', () => new THREE.SphereGeometry(1, 8, 6)),   // radius 1, straight part 2
+  cap: geo('s-cap', () => new THREE.CapsuleGeometry(1, 2, 2, 8)),
+  sphLo: geo('s-sphLo', () => new THREE.SphereGeometry(1, 8, 6)),
+  leaf: geo('s-leaf', () => new THREE.SphereGeometry(1, 6, 3)),
+  capLo: geo('s-capLo', () => new THREE.CapsuleGeometry(1, 2, 1, 6)),   // radius 1, straight part 2
   taper: geo('s-taper', () => new THREE.CylinderGeometry(0.6, 1, 1, 8)),
 });
 
@@ -334,28 +492,25 @@ export function buildDesert(api) {
   const A = K.arena(BA, Math.atan2(-26 - BA.z, 8 - BA.x), -1);
   K.avoid.push([PORTAL.x, PORTAL.z, 5], [SP.x, SP.z, 4]);
 
-  // ---------- materials ----------
-  const sandTex = K.tex('#e4c68d', ['#d6b274', '#efd7a6', '#cfa767', '#f5e2b8', '#dcbc80'], { blobs: 240, rMin: 8, rMax: 40, alpha: [0.2, 0.5], grain: 0.035 });
-  const sand = K.tmat(sandTex);
-  const rockTex = K.tex('#c58a58', ['#b17446', '#d49c6a', '#9e653d', '#dcaa7a'], { blobs: 200, rMin: 5, rMax: 26, grain: 0.05 });
-  const rockM = K.tmat(rockTex, { flatShading: true });
+  // ---------- materials (few, shared: textured ones all use the same shader) ----------
+  const sandTex = K.tex('#e6c78c', ['#d9b475', '#f0d9a8', '#cfa767', '#f7e6c0', '#dcbc80', '#e9c27e'], { size: 512, blobs: 420, rMin: 10, rMax: 70, alpha: [0.18, 0.45], grain: 0.03 });
+  const rockTex = K.tex('#c58a58', ['#b17446', '#d49c6a', '#9e653d', '#dcaa7a', '#8f5a35'], { blobs: 220, rMin: 4, rMax: 22, grain: 0.05 });
+  drawCracks(rockTex.image, seededLocal(31), 10, 'rgba(120,70,40,0.55)', 2, 0.8); rockTex.needsUpdate = true;
+  const ground = terrainMaterial(THREE, sandTex, rockTex, { mode: 'desert', scale: 14, rockScale: 10, slope: [0.3, 0.52], h: [1.2, 4], tintA: '#fff3e0', tintB: '#e8c9a0' });
+  const rockM = K.tmat(rockTex);
   const pathM = K.tmat(K.tex('#b88a52', ['#a57a46', '#c79a62', '#97703f', '#cfa56d'], { blobs: 260, rMin: 3, rMax: 14, grain: 0.06 }));
-  const paveTex = drawBricks(K.tex('#d9b984', ['#cdac74', '#e3c594', '#c29f68'], { blobs: 160, rMin: 6, rMax: 26 }), 4, 4, '#9c7a4c', 4);
+  const paveTex = drawBricks(K.tex('#dcbd88', ['#cdac74', '#e6c998', '#c29f68', '#efd6a8'], { blobs: 160, rMin: 6, rMax: 26 }), 4, 4, '#9c7a4c', 4);
   const pave = K.tmat(paveTex);
   const ruinTex = drawBricks(K.tex('#d4b37c', ['#e0c391', '#c7a46c', '#e6cc9c', '#b9955e'], { blobs: 220, rMin: 10, rMax: 40 }), 3, 3, '#a8875a', 3);
   const ruinFloor = K.tmat(ruinTex);
   const brickTex = drawBricks(K.tex('#d8b47a', ['#c9a167', '#e5c792', '#bf955c'], { blobs: 160, rMin: 5, rMax: 22 }), 5, 2, '#946f43', 4);
   const brick = K.tmat(brickTex);
-  const pyrTex = K.tex('#dcb979', ['#cfa966', '#e8ca90', '#c39b5c'], { blobs: 150, rMin: 6, rMax: 30 });
-  drawBricks(pyrTex, 14, 6, '#a27d4a', 3);
-  pyrTex.repeat.set(3, 1);
-  const pyrM = K.tmat(pyrTex, { flatShading: true });
-  const water = new THREE.MeshStandardMaterial({ color: '#2fb5c9', roughness: 0.15, metalness: 0.1 });
+  const water = mat('#2fb8cc', { roughness: 0.15, metalness: 0.3, emissive: '#0a5a70', emissiveIntensity: 0.6 });
   const gold = mat('#ffcc33', { metalness: 0.8, roughness: 0.3 });
   const cactusM = mat('#5d9e4c'), cactusDark = mat('#4b8a3e');
-  const palmTrunk = mat('#9a6b3e'), palmLeaf = mat('#4fa041', { side: THREE.DoubleSide });
+  const palmTrunk = mat('#9a6b3e', { flatShading: true }), palmLeaf = mat('#4fa041'), palmLeaf2 = mat('#3f8a36');
   const stoneM = mat('#cfae78', { flatShading: true }), stoneDark = mat('#b08d5a', { flatShading: true });
-  const clothR = mat('#d6483a', { side: THREE.DoubleSide }), clothB = mat('#2f7fd1', { side: THREE.DoubleSide });
+  const clothR = mat('#d6483a'), clothB = mat('#2f7fd1');
   const wood = mat('#8a5a32'), clay = mat('#c8703f');
 
   // ---------- ground ----------
@@ -374,7 +529,7 @@ export function buildDesert(api) {
     if (pd < 2.5) h = lerp(h, -1.1, smooth(2.5, -1.5, pd));
     return h;
   };
-  K.terrain([sand, rockM], (cy, ny) => (ny < 0.62 && cy > 12 ? 1 : 0));
+  K.terrain(ground, 14);
 
   // ---------- spawn plaza + oasis ----------
   K.disc(PL.x, PL.z, PL.r + 0.3, pave);
@@ -389,8 +544,7 @@ export function buildDesert(api) {
     const a = rand() * Math.PI * 2, r = POND[2] + 0.8 + rand() * 1.4, x = POND[0] + Math.cos(a) * r, z = POND[1] + Math.sin(a) * r;
     const rk = K.mesh(g.dod, stoneDark, 0, 0, 0, 0.5 + rand() * 0.4, 0.3, 0.5 + rand() * 0.3); rk.rotation.y = rand() * 6; K.place(rk, x, z, 0.05);
   }
-  const stripeTex = (c1, c2) => { const t = K.tex(c1, [c1], { blobs: 1, grain: 0.02 }); const cg = t.image.getContext('2d'); cg.fillStyle = c2; for (let i = 0; i < 8; i++) if (i % 2) cg.fillRect(i * 32, 0, 32, 256); t.needsUpdate = true; return t; };
-  tent(10, 33.5, 2.5, K.tmat(stripeTex('#d6483a', '#f4ead2'), { side: THREE.DoubleSide })); tent(-11, 35.5, -2.2, K.tmat(stripeTex('#2f7fd1', '#f4ead2'), { side: THREE.DoubleSide }));
+  tent(10, 33.5, 2.5, clothR); tent(-11, 35.5, -2.2, clothB);
   // crates & vases near the tents
   for (const [x, z] of [[12.6, 37], [13.4, 35.4], [-13.4, 38.6], [-9.2, 39.9]]) {
     const c = K.mesh(g.box, wood, 0, 0.45, 0, 0.9, 0.9, 0.9); c.rotation.y = rand(); c.position.set(x, 0.45, z); K.add(c);
@@ -400,15 +554,22 @@ export function buildDesert(api) {
     const v = K.mesh(vaseGeo, clay, x, 0, z, s); K.add(v);
   }
   // flags on poles (live waving)
-  const flagGeo = geo('d-flag', () => { const f = new THREE.PlaneGeometry(1.6, 0.9, 6, 1); f.translate(0.8, 0, 0); return f; });
-  const flags = [];
-  for (const [x, z, c] of [[6.2, 49.5, clothR], [-5.2, 37.0, clothB], [8.6, 41.5, clothB]]) {
+  const flagPos = [[6.2, 49.5, '#d6483a'], [-5.2, 37.0, '#2f7fd1'], [8.6, 41.5, '#2f7fd1']];
+  const flagMeshes = [];
+  for (const [x, z, c] of flagPos) {
     K.colliders.push([x, z, 0.25]);
-    const pole = K.mesh(g.cyl, wood, x, 2.2, z, 0.08, 4.4, 0.08); K.add(pole);
-    K.add(K.mesh(g.sph, gold, x, 4.45, z, 0.15));
-    const f = new THREE.Mesh(flagGeo, c); f.position.set(x, 3.9, z); f.castShadow = true; K.live.add(f); flags.push(f);
+    const pole = K.mesh(g.cyl8, wood, x, 2.2, z, 0.08, 4.4, 0.08); K.add(pole);
+    K.add(K.mesh(g.ico1, gold, x, 4.45, z, 0.15));
   }
-  K.updaters.push((dt, t) => flags.forEach((f, i) => { f.rotation.y = 0.6 + Math.sin(t * 1.7 + i) * 0.35; f.rotation.x = Math.sin(t * 3.1 + i) * 0.06; }));
+  for (const c of ['#d6483a', '#2f7fd1']) {
+    const fg = new THREE.BoxGeometry(1.6, 0.9, 0.04, 4, 1, 1); fg.translate(0.8, 0, 0);
+    const list = flagPos.filter(f => f[2] === c);
+    flagMeshes.push({ im: K.inst(fg, mat(c), list.length), list });
+  }
+  K.updaters.push((dt, t) => flagMeshes.forEach(({ im, list }, j) => {
+    list.forEach(([x, z], i) => K.setInst(im, i, x, 3.9, z, Math.sin(t * 3.1 + i + j) * 0.06, 0.6 + Math.sin(t * 1.7 + i + j * 2) * 0.35, 0, 1));
+    im.instanceMatrix.needsUpdate = true;
+  }));
 
   // ---------- paths ----------
   const toMA = (px, pz, k) => { const dx = px - MA.x, dz = pz - MA.z, l = Math.hypot(dx, dz); return [MA.x + dx / l * k, MA.z + dz / l * k]; };
@@ -419,7 +580,7 @@ export function buildDesert(api) {
   K.disc(MA.x, MA.z, MA.r + 2.5, ruinFloor, 0.02, 64);
   K.ring(MA.x, MA.z, 6.5, 7.3, stoneDark, 0.03, 48);
   K.ring(MA.x, MA.z, 13.3, 13.9, stoneDark, 0.03, 64);
-  const colGeo = geo('d-col', () => new THREE.CylinderGeometry(0.62, 0.7, 1, 12));
+  const colGeo = geo('d-col', () => new THREE.CylinderGeometry(0.62, 0.7, 1, 8));
   const ruinGaps = [[Math.atan2(17 - MA.z, -20 - MA.x), 0.22], [Math.atan2(-19 - MA.z, -8 - MA.x), 0.22]];
   K.around(MA.x, MA.z, MA.r + 4.0, 18, (a, x, z, ry, i) => {
     const kind = i % 3, h = kind === 0 ? 5.5 : kind === 1 ? 2 + rand() * 1.5 : 3.6;
@@ -500,7 +661,7 @@ export function buildDesert(api) {
   pyramid(-58, -92, 15, 17, 0.2);
   pyramid(88, -28, 12, 13, 0.4);
   for (const [x, z, r, h] of [[-95, 40, 14, 20], [-70, 75, 9, 14], [95, 50, 12, 22], [20, 110, 16, 18], [-110, -40, 13, 25]]) {
-    const m = K.mesh(geo('d-mesa', () => lumpy(new THREE.CylinderGeometry(0.8, 1, 1, 11, 4), 0.09, 0.06)), rockM, x, K.H(x, z) + h / 2 - 2, z, r, h, r);
+    const m = K.mesh(K.flatGeo('d-mesa', () => lumpy(new THREE.CylinderGeometry(0.8, 1, 1, 9, 3), 0.09, 0.06)), rockM, x, K.H(x, z) + h / 2 - 2, z, r, h, r);
     m.rotation.y = rand() * 3; K.add(m);
   }
 
@@ -514,35 +675,45 @@ export function buildDesert(api) {
 
   // ---------- tumbleweeds + blowing sand (live) ----------
   const tw = [];
-  const twGeo = geo('d-tw', () => new THREE.IcosahedronGeometry(0.55, 1));
-  const twM = mat('#a5824f', { wireframe: true });
-  const twM2 = mat('#8c6a3c', { flatShading: true, transparent: true, opacity: 0.45 });
-  for (let i = 0; i < 4; i++) {
-    const o = new THREE.Group(); o.add(new THREE.Mesh(twGeo, twM)); const s2 = new THREE.Mesh(twGeo, twM2); s2.scale.setScalar(0.75); o.add(s2);
-    K.live.add(o); tw.push({ o, r: 32 + i * 10, sp: 0.06 + rand() * 0.04, ph: rand() * 6, cx: -10 + i * 8, cz: 0 + i * 4 });
-  }
+  const twParts = [];
+  for (let k = 0; k < 4; k++) twParts.push([paintGeo(geo('d-tor', () => new THREE.TorusGeometry(0.5, 0.035, 3, 14)), mat(k % 2 ? '#a5824f' : '#8c6a3c')), new THREE.Matrix4().makeRotationFromEuler(new THREE.Euler(k * 0.8, k * 1.3, k * 0.4))]);
+  const twIm = K.inst(mergeSimple(THREE, twParts), K.P.matte, 4);
+  for (let i = 0; i < 4; i++) tw.push({ r: 32 + i * 10, sp: 0.06 + rand() * 0.04, ph: rand() * 6, cx: -10 + i * 8, cz: 0 + i * 4 });
+  // vultures circling high above (one draw call)
+  const birdGeo = (() => {
+    const b = []; const body = mat('#5a4636'), wing = mat('#3e2f25');
+    b.push([paintGeo(g.sphLo, body), new THREE.Matrix4().makeScale(0.25, 0.2, 0.6)]);
+    for (const s of [-1, 1]) b.push([paintGeo(g.box, wing), new THREE.Matrix4().compose(new THREE.Vector3(s * 0.9, 0.05, 0), new THREE.Quaternion().setFromEuler(new THREE.Euler(0, 0, s * 0.18)), new THREE.Vector3(1.6, 0.05, 0.45))]);
+    return mergeSimple(THREE, b);
+  })();
+  const birds = K.inst(birdGeo, K.P.matte, 3);
   K.updaters.push((dt, t) => {
-    for (const w of tw) {
+    tw.forEach((w, i) => {
       const a = w.ph + t * w.sp, x = w.cx + Math.cos(a) * w.r, z = w.cz + Math.sin(a) * w.r * 0.8;
       const ok = K.sd(x, z) > 1.5;
-      w.o.visible = ok;
-      w.o.position.set(x, K.H(x, z) + 0.55 + Math.abs(Math.sin(t * 3 + w.ph)) * 0.6, z);
-      w.o.rotation.set(t * 3 + w.ph, 0, t * 2);
+      K.setInst(twIm, i, x, K.H(x, z) + 0.55 + Math.abs(Math.sin(t * 3 + w.ph)) * 0.6, z, t * 3 + w.ph, 0, t * 2, ok ? 1 : 0.0001);
+    });
+    twIm.instanceMatrix.needsUpdate = true;
+    for (let i = 0; i < 3; i++) {
+      const a = t * 0.18 + i * 2.1, R = 22 + i * 6, cx = -10 + i * 12, cz = 10 - i * 8;
+      K.setInst(birds, i, cx + Math.cos(a) * R, 34 + i * 4 + Math.sin(t * 0.7 + i) * 2, cz + Math.sin(a) * R, 0, -a, 0.35 + Math.sin(t * 2 + i) * 0.1, 1);
     }
+    birds.instanceMatrix.needsUpdate = true;
   });
-  K.particles(700, '#f0d9a8', 0.12, [60, 18, 60], [2.2, -0.15, 0.6], { opacity: 0.6, sway: 0.8 });
+  K.particles(450, '#f0d9a8', 0.12, [50, 16, 50], [2.2, -0.15, 0.6], { opacity: 0.6, sway: 0.8 });
+  K.sky('#f3d9a4', '#8cc4ec');
 
   // ---------- builders used above ----------
   function cactus(x, z, s = 0.75 + rand() * 0.6) {
     const o = new THREE.Group();
-    o.add(K.mesh(g.cap, cactusM, 0, 1.4, 0, 0.3, 0.55, 0.3));
+    o.add(K.mesh(g.capLo, cactusM, 0, 1.4, 0, 0.3, 0.55, 0.3));
     const arms = 1 + Math.floor(rand() * 2);
     for (let k = 0; k < arms; k++) {
       const sx = k ? -1 : 1, y = 1.0 + rand() * 0.7;
-      const ar = K.mesh(g.cap, cactusDark, sx * 0.45, y, 0, 0.18, 0.18, 0.18); ar.rotation.z = Math.PI / 2; o.add(ar);
-      o.add(K.mesh(g.cap, cactusDark, sx * 0.7, y + 0.42, 0, 0.18, 0.25, 0.18));
+      const ar = K.mesh(g.capLo, cactusDark, sx * 0.45, y, 0, 0.18, 0.18, 0.18); ar.rotation.z = Math.PI / 2; o.add(ar);
+      o.add(K.mesh(g.capLo, cactusDark, sx * 0.7, y + 0.42, 0, 0.18, 0.25, 0.18));
     }
-    if (rand() < 0.35) o.add(K.mesh(g.sph, mat('#ff6fa8'), 0, 2.38, 0, 0.13));
+    if (rand() < 0.35) o.add(K.mesh(g.ico1, mat('#ff6fa8'), 0, 2.38, 0, 0.13));
     o.scale.setScalar(s); o.rotation.y = rand() * 6; K.place(o, x, z, 0.05);
     if (K.sd(x, z) < 1.5) K.colliders.push([x, z, 0.4 * s]);
     K.avoid.push([x, z, 3]);
@@ -550,23 +721,25 @@ export function buildDesert(api) {
   function palm(x, z, a) {
     const o = new THREE.Group(), lean = 0.18 + rand() * 0.12;
     let px = 0, py = 0;
-    for (let k = 0; k < 6; k++) {
-      const seg = K.mesh(g.cyl8, palmTrunk, px, py + 0.45, 0, 0.2 - k * 0.012, 0.95, 0.2 - k * 0.012);
-      seg.rotation.z = -lean * k * 0.5; o.add(seg);
-      px += Math.sin(lean * k * 0.5) * 0.9; py += Math.cos(lean * k * 0.5) * 0.9;
+    for (let k = 0; k < 4; k++) {
+      const seg = K.mesh(g.cyl6, palmTrunk, px, py + 0.68, 0, 0.21 - k * 0.018, 1.4, 0.21 - k * 0.018);
+      seg.rotation.z = -lean * k * 0.75; o.add(seg);
+      px += Math.sin(lean * k * 0.75) * 1.35; py += Math.cos(lean * k * 0.75) * 1.35;
     }
     for (let k = 0; k < 7; k++) {
       const holder = new THREE.Group(); holder.position.set(px, py + 0.1, 0); holder.rotation.y = k / 7 * Math.PI * 2 + rand() * 0.4;
-      const leaf = K.mesh(g.sphLo, palmLeaf, 0, 0, 1.1, 0.34, 0.05, 1.25); leaf.rotation.x = 0.45; holder.add(leaf);
-      const tip = K.mesh(g.sphLo, palmLeaf, 0, -0.55, 2.05, 0.22, 0.04, 0.6); tip.rotation.x = 0.9; holder.add(tip);
+      const lm = k % 2 ? palmLeaf : palmLeaf2;
+      const leaf = K.mesh(g.leaf, lm, 0, 0, 1.1, 0.34, 0.05, 1.25); leaf.rotation.x = 0.45; holder.add(leaf);
+      const tip = K.mesh(g.leaf, lm, 0, -0.55, 2.05, 0.22, 0.04, 0.6); tip.rotation.x = 0.9; holder.add(tip);
       o.add(holder);
     }
-    for (let k = 0; k < 3; k++) o.add(K.mesh(g.sph, mat('#6b4a2a'), px + Math.cos(k * 2) * 0.22, py - 0.1, Math.sin(k * 2) * 0.22, 0.15));
+    for (let k = 0; k < 3; k++) o.add(K.mesh(g.ico, mat('#6b4a2a'), px + Math.cos(k * 2) * 0.22, py - 0.1, Math.sin(k * 2) * 0.22, 0.15));
     o.rotation.y = -a + Math.PI; K.place(o, x, z, 0.1); K.avoid.push([x, z, 3]);
   }
   function tent(x, z, ry, cloth) {
     const o = new THREE.Group();
     const c = K.mesh(g.cone4, cloth, 0, 1.6, 0, 2.6, 3.2, 2.6); c.rotation.y = Math.PI / 4; o.add(c);
+    const trim = K.mesh(g.cone4, mat('#f4ead2'), 0, 2.75, 0, 0.95, 0.95, 0.95); trim.rotation.y = Math.PI / 4; o.add(trim);
     const door = K.mesh(g.box, mat('#3a2614'), 0, 0.75, 1.35, 1.0, 1.5, 0.1); o.add(door);
     o.add(K.mesh(g.cyl, wood, 0, 3.4, 0, 0.06, 0.8, 0.06));
     o.position.set(x, 0, z); o.rotation.y = ry; K.add(o);
@@ -574,13 +747,14 @@ export function buildDesert(api) {
   }
   function pyramid(x, z, r, h, ry) {
     const y0 = Math.min(K.H(x, z), K.H(x + r * 0.7, z), K.H(x - r * 0.7, z), K.H(x, z + r * 0.7), K.H(x, z - r * 0.7)) - 0.8;
-    const p = K.mesh(g.cone4, pyrM, x, h / 2 + y0, z, r, h, r); p.rotation.y = Math.PI / 4 + ry; K.add(p, true);
+    const pg = K.flatGeo('d-pyr', () => { const c = new THREE.ConeGeometry(1, 1, 4, 1, true); const uv = c.attributes.uv; for (let i = 0; i < uv.count; i++) uv.setXY(i, uv.getX(i) * 12, uv.getY(i) * 7); return c; });
+    const p = K.mesh(pg, brick, x, h / 2 + y0, z, r, h, r); p.rotation.y = Math.PI / 4 + ry; K.add(p, true);
     const cap = K.mesh(g.cone4, gold, x, h + y0 - h * 0.065, z, r * 0.13, h * 0.13, r * 0.13); cap.rotation.y = Math.PI / 4 + ry; K.add(cap);
   }
 
   return K.def({
     id: 'desert', name: 'Desert', unlockLevel: 10,
-    sky: '#f3d9a4', fog: [110, 320],
+    sky: '#f3d9a4', fog: [100, 320],
     sunColor: '#fff0d0', sunIntensity: 2.6, hemi: ['#ffe9c4', '#8a6a44', 1.15],
     spawn: { x: SP.x, z: SP.z, yaw: 0.2 },
     monsterArea: { x: MA.x, z: MA.z, r: MA.r },
@@ -609,10 +783,10 @@ export function buildSnow(api) {
   K.avoid.push([PORTAL.x, PORTAL.z, 5], [SP.x, SP.z, 4]);
 
   // ---------- materials ----------
-  const snowTex = K.tex('#eef4fa', ['#dfe9f3', '#ffffff', '#d3e1ee', '#e8f0f8'], { blobs: 240, rMin: 8, rMax: 40, alpha: [0.25, 0.55], grain: 0.025 });
-  const snow = K.tmat(snowTex, { roughness: 0.85 });
-  const rockTex = K.tex('#6f7886', ['#5d6573', '#808a98', '#535b68', '#8a95a3'], { blobs: 200, rMin: 5, rMax: 24, grain: 0.05 });
-  const rock = K.tmat(rockTex, { flatShading: true });
+  const snowTex = K.tex('#eef4fa', ['#dfe9f3', '#ffffff', '#d3e1ee', '#e8f0f8', '#cfdcec'], { size: 512, blobs: 380, rMin: 10, rMax: 70, alpha: [0.25, 0.55], grain: 0.025 });
+  const rockTex = K.tex('#7d8796', ['#6b7482', '#8e99a8', '#626b78', '#9aa5b3'], { blobs: 200, rMin: 5, rMax: 24, grain: 0.05 });
+  drawCracks(rockTex.image, seededLocal(41), 10, 'rgba(50,56,66,0.6)', 2, 0.8); rockTex.needsUpdate = true;
+  const ground = terrainMaterial(THREE, snowTex, rockTex, { mode: 'snow', scale: 13, rockScale: 9, slope: [0.26, 0.45], h: [2.5, 6], tintA: '#ffffff', tintB: '#dfe8f6', rough: 0.85 });
   const pathM = K.tmat(K.tex('#b4c4d6', ['#a3b5ca', '#c4d2e0', '#98abc0', '#cfdae6'], { blobs: 260, rMin: 3, rMax: 14, grain: 0.04 }));
   const iceTex = K.tex('#a9dcf2', ['#c9ecfa', '#8fcbe6', '#dff5ff', '#9ad3ec'], { blobs: 160, rMin: 14, rMax: 50, alpha: [0.25, 0.5], grain: 0.02 });
   drawCracks(iceTex.image, rand, 14, 'rgba(255,255,255,0.75)', 2, 0.6); iceTex.needsUpdate = true;
@@ -642,7 +816,7 @@ export function buildSnow(api) {
     h += smooth(80, 150, r) * (20 + 55 * ridge * ridge);
     return h * K.flatF(x, z);
   };
-  K.terrain([snow, rock], (cy, ny) => (ny < 0.74 && cy > 3 ? 1 : 0));
+  K.terrain(ground, 13);
 
   // ---------- camp ----------
   K.disc(PL.x, PL.z, PL.r + 0.3, tiles);
@@ -733,13 +907,30 @@ export function buildSnow(api) {
   K.avoid.push([BA.x, BA.z, A.wallR + 4], [A.gate[0] + A.dir[0] * 6, A.gate[1] + A.dir[1] * 6, 8]);
 
   // ---------- forest, rocks, crystals ----------
-  K.scatter(120, (x, z, d) => d > 2.2 && K.H(x, z) < 14, (x, z) => pine(x, z), 3.6, 118);
+  K.scatter(100, (x, z, d) => d > 2.2 && K.H(x, z) < 14, (x, z) => pine(x, z), 3.6, 118);
   K.scatter(16, (x, z, d) => d > 0.3 && d < 1.3, (x, z) => { pine(x, z, 0.75); K.colliders.push([x, z, 0.45]); }, 6, 80);
   K.scatter(28, (x, z, d) => d > 1.8 && d < 40, (x, z) => snowRock(x, z, 0.6 + rand() * 1.4), 3, 100);
   K.scatter(14, (x, z, d) => d > 2.5 && d < 30, (x, z) => iceCluster(x, z, 0.7 + rand() * 0.8), 5, 95);
 
   // ---------- snowfall (live) ----------
-  K.particles(1800, '#ffffff', 0.16, [50, 26, 50], [0.3, -1.4, 0.2], { opacity: 0.95, sway: 0.7 });
+  K.particles(1100, '#ffffff', 0.16, [44, 24, 44], [0.3, -1.4, 0.2], { opacity: 0.95, sway: 0.7 });
+  // a few snow birds gliding over the camp and the lake (one draw call)
+  const birdGeo = (() => {
+    const b = [], body = mat('#f2f5fa'), wing = mat('#c9d4e2'), beak = mat('#ff9a2a');
+    b.push([paintGeo(g.sphLo, body), new THREE.Matrix4().makeScale(0.16, 0.14, 0.34)]);
+    b.push([paintGeo(g.cone4, beak), new THREE.Matrix4().compose(new THREE.Vector3(0, 0, 0.38), new THREE.Quaternion().setFromEuler(new THREE.Euler(Math.PI / 2, 0, 0)), new THREE.Vector3(0.05, 0.12, 0.05))]);
+    for (const s2 of [-1, 1]) b.push([paintGeo(g.box, wing), new THREE.Matrix4().compose(new THREE.Vector3(s2 * 0.45, 0.03, 0), new THREE.Quaternion().setFromEuler(new THREE.Euler(0, 0, s2 * 0.25)), new THREE.Vector3(0.8, 0.03, 0.25))]);
+    return mergeSimple(THREE, b);
+  })();
+  const birds = K.inst(birdGeo, K.P.matte, 5);
+  K.updaters.push((dt, t) => {
+    for (let i = 0; i < 5; i++) {
+      const a = t * (0.25 + i * 0.03) + i * 1.3, R = 14 + i * 5, cx = i < 2 ? 28 : -26, cz = i < 2 ? 40 : 8;
+      K.setInst(birds, i, cx + Math.cos(a) * R, 12 + i * 2 + Math.sin(t * 1.3 + i) * 0.8, cz + Math.sin(a) * R, 0, -a, 0.3 + Math.sin(t * 6 + i) * 0.15, 1);
+    }
+    birds.instanceMatrix.needsUpdate = true;
+  });
+  K.sky('#d6e6f4', '#7fb2e0');
 
   function pine(x, z, s = 0.85 + rand() * 0.6) {
     const o = new THREE.Group();
@@ -747,15 +938,15 @@ export function buildSnow(api) {
     const gm = rand() < 0.5 ? pineDark : pineMid;
     for (let k = 0; k < 3; k++) {
       const r = 2.0 - k * 0.5, y = 1.9 + k * 1.35;
-      const c = K.mesh(g.cone7, gm, 0, y, 0, r, 2.3, r); c.rotation.y = rand() * 3; o.add(c);
-      const sc = K.mesh(g.cone7, snowCap, 0, y + 0.42, 0, r * 0.78, 1.5, r * 0.78); sc.rotation.y = c.rotation.y; o.add(sc);
+      const c = K.mesh(g.cone6, gm, 0, y, 0, r, 2.3, r); c.rotation.y = rand() * 3; o.add(c);
+      const sc = K.mesh(g.cone6, snowCap, 0, y + 0.42, 0, r * 0.78, 1.5, r * 0.78); sc.rotation.y = c.rotation.y; o.add(sc);
     }
     o.scale.setScalar(s); o.rotation.y = rand() * 6; K.place(o, x, z, 0.1); K.avoid.push([x, z, 2.6]);
   }
   function snowRock(x, z, s) {
     const o = new THREE.Group();
     const r = K.mesh(g.dod, stoneM, 0, 0.3, 0, 1.2, 0.8, 1.0); r.rotation.y = rand() * 6; o.add(r);
-    o.add(K.mesh(g.sph, snowCap, 0, 0.75, 0, 1.05, 0.35, 0.85));
+    o.add(K.mesh(g.sphLo, snowCap, 0, 0.75, 0, 1.05, 0.35, 0.85));
     o.scale.setScalar(s); K.place(o, x, z, 0.2 * s); K.avoid.push([x, z, 2 * s]);
     if (K.sd(x, z) < 1.2 * s) K.colliders.push([x, z, 1.1 * s]);
   }
@@ -788,8 +979,8 @@ export function buildSnow(api) {
       const sn = K.mesh(g.box, snowCap, 0, Hh + 1.18, s * 1.56, W + 1.4, 0.3, 3.7); sn.rotation.x = s * 0.62; o.add(sn);
     }
     // gables
-    const gab = geo('s-gable', () => { const sh = new THREE.Shape(); sh.moveTo(-2.5, 0); sh.lineTo(2.5, 0); sh.lineTo(0, 2.0); sh.closePath(); return new THREE.ShapeGeometry(sh); });
-    for (const s of [-1, 1]) { const gg = K.mesh(gab, mat('#7a4e2e', { side: THREE.DoubleSide }), s * W / 2, Hh, 0); gg.rotation.y = Math.PI / 2; o.add(gg); }
+    const gab = geo('s-gable', () => { const sh = new THREE.Shape(); sh.moveTo(-2.5, 0); sh.lineTo(2.5, 0); sh.lineTo(0, 2.0); sh.closePath(); const e = new THREE.ExtrudeGeometry(sh, { depth: 0.12, bevelEnabled: false }); e.translate(0, 0, -0.06); return e; });
+    for (const s of [-1, 1]) { const gg = K.mesh(gab, mat('#7a4e2e'), s * W / 2, Hh, 0); gg.rotation.y = Math.PI / 2; o.add(gg); }
     o.add(K.mesh(g.box, mat('#4a2e1c'), 0, 1.0, D / 2 + 0.15, 1.1, 2.0, 0.12));
     for (const sx of [-1.9, 1.9]) o.add(K.mesh(g.box, lampM, sx, 1.7, D / 2 + 0.14, 0.9, 0.8, 0.08));
     o.add(K.mesh(g.box, stoneM, 1.8, Hh + 1.9, -0.8, 0.8, 2.0, 0.8));
@@ -850,28 +1041,25 @@ export function buildVolcano(api) {
   const POOLS = [[-62, -6, 7], [70, -62, 8], [-20, -55, 5], [12, 62, 6]];
 
   // ---------- materials ----------
-  const ashTex = K.tex('#4a4140', ['#3b3332', '#5a504e', '#2f2828', '#61534d'], { blobs: 240, rMin: 8, rMax: 36, alpha: [0.25, 0.5], grain: 0.05 });
-  const ash = K.tmat(ashTex);
+  const ashTex = K.tex('#4a4140', ['#3b3332', '#5a504e', '#2f2828', '#61534d', '#54413a'], { size: 512, blobs: 380, rMin: 10, rMax: 60, alpha: [0.25, 0.5], grain: 0.05 });
   const basaltTex = K.tex('#3a3434', ['#2a2525', '#4a4242', '#221e1e', '#57493f'], { blobs: 200, rMin: 5, rMax: 22, grain: 0.06 });
-  const basalt = K.tmat(basaltTex, { flatShading: true });
-  const crustTex = K.tex('#3a1d14', ['#5a2414', '#24120c', '#7a2e12'], { blobs: 200, rMin: 5, rMax: 24 });
-  const crust = K.tmat(crustTex, { flatShading: true, emissive: '#7a1e00', emissiveIntensity: 0.6 });
+  drawCracks(basaltTex.image, seededLocal(51), 8, 'rgba(20,16,16,0.7)', 2, 0.8); basaltTex.needsUpdate = true;
+  const ground = terrainMaterial(THREE, ashTex, basaltTex, { mode: 'volcano', scale: 12, rockScale: 8, slope: [0.2, 0.42], h: [1.0, 3], tintA: '#ffffff', tintB: '#c9b2a6', glow: '#ff5a10' });
+  const basalt = K.tmat(basaltTex);
   const pathM = K.tmat(K.tex('#6a5a52', ['#5a4b44', '#7a6a60', '#4e413b', '#86766a'], { blobs: 260, rMin: 3, rMax: 14, grain: 0.06 }));
   const obsTex = drawBricks(K.tex('#3a3342', ['#2d2836', '#4a4156', '#332c3c'], { blobs: 160, rMin: 6, rMax: 24 }), 3, 3, '#c25a2a', 2);
-  const obsTiles = K.tmat(obsTex, { roughness: 0.45, metalness: 0.2 });
   const obsEm = drawBricks(K.tex('#000000', ['#000000'], { blobs: 1, grain: 0 }), 3, 3, '#ff6a1a', 2);
-  obsTiles.emissiveMap = obsEm; obsTiles.emissive = new THREE.Color('#ffffff'); obsTiles.emissiveIntensity = 0.45;
+  const obsTiles = K.tmat(obsTex, { roughness: 0.45, metalness: 0.2, emissiveMap: obsEm, emissive: '#ffffff', emissiveIntensity: 0.6 });
   // ash field floor with glowing cracks (emissive map = only the cracks)
   const fieldTex = K.tex('#3f3634', ['#332b2a', '#4c4240', '#2a2322', '#564a45'], { blobs: 220, rMin: 8, rMax: 34, grain: 0.05 });
   drawCracks(fieldTex.image, seededLocal(77), 9, '#ff7a1a', 3, 1); fieldTex.needsUpdate = true;
   const fieldEm = K.tex('#000000', ['#000000'], { blobs: 1, grain: 0 });
   drawCracks(fieldEm.image, seededLocal(77), 9, '#ff7a1a', 3, 1); fieldEm.needsUpdate = true;
-  const field = K.tmat(fieldTex, { emissiveMap: fieldEm, emissive: new THREE.Color('#ffffff'), emissiveIntensity: 1.0 });
+  const field = K.tmat(fieldTex, { emissiveMap: fieldEm, emissive: '#ffffff', emissiveIntensity: 1.1 });
   const wallTex = drawBricks(K.tex('#5a5060', ['#4a4150', '#6a6070', '#40384a'], { blobs: 140, rMin: 6, rMax: 26 }), 4, 2, '#2a2430', 4);
   const wall = K.tmat(wallTex, { roughness: 0.6, metalness: 0.15 });
   const lavaTex = K.tex('#ff6a10', ['#ffb020', '#ff3d00', '#ffd04a', '#e02a00'], { blobs: 200, rMin: 10, rMax: 40, alpha: [0.3, 0.7], grain: 0.02 });
-  lavaTex.repeat.set(1, 1);
-  const lava = new THREE.MeshStandardMaterial({ map: lavaTex, emissiveMap: lavaTex, emissive: new THREE.Color('#ffffff'), emissiveIntensity: 1.25, roughness: 0.6 });
+  const lava = K.tmat(lavaTex, { emissiveMap: lavaTex, emissive: '#ffffff', emissiveIntensity: 1.0, roughness: 0.6 });
   const obsidian = mat('#1f1a26', { flatShading: true, roughness: 0.25, metalness: 0.35 });
   const glowO = mat('#ffb347', { flatShading: true, emissive: '#ff6a00', emissiveIntensity: 1.4 });
   const glowR = mat('#ff5a2a', { emissive: '#ff3000', emissiveIntensity: 1.2 });
@@ -891,10 +1079,25 @@ export function buildVolcano(api) {
     c *= smooth(0.5, 1.6, d);
     return lerp(h, -1.6, c);
   };
-  K.terrain([ash, basalt, crust], (cy, ny) => (cy < -0.35 ? 2 : ny < 0.8 && cy > 1.5 ? 1 : 0));
-  const lavaPlane = new THREE.Mesh(K.worldUV(new THREE.PlaneGeometry(300, 300).rotateX(-Math.PI / 2).translate(0, -0.55, 0), 14), lava);
-  K.live.add(lavaPlane);
-  K.updaters.push((dt, t) => { lavaTex.offset.set(t * 0.012, t * 0.007); lava.emissiveIntensity = 1.2 + 0.25 * Math.sin(t * 1.3); });
+  K.terrain(ground, 12);
+  // lava only where it can be seen: ribbons along the rivers + discs in the pools (instead of one huge plane)
+  const lavaGeos = [];
+  for (const r of RIVERS) {
+    const pts = r.curve.getSpacedPoints(140), hw = r.w * 1.25 + 3.2, pos = [], idx = [];
+    let n = 0;
+    for (let i = 0; i < pts.length; i++) {
+      const p = pts[i], q = pts[Math.min(i + 1, pts.length - 1)], o = pts[Math.max(i - 1, 0)];
+      const tx = q.x - o.x, tz = q.z - o.z, l = Math.hypot(tx, tz) || 1, nx = -tz / l, nz = tx / l;
+      pos.push(p.x + nx * hw, -0.55, p.z + nz * hw, p.x - nx * hw, -0.55, p.z - nz * hw);
+      if (i) idx.push(n - 2, n, n - 1, n - 1, n, n + 1);
+      n += 2;
+    }
+    const gm = new THREE.BufferGeometry(); gm.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); gm.setIndex(idx);
+    lavaGeos.push(gm);
+  }
+  for (const [px, pz, pr] of POOLS) { const c = new THREE.CircleGeometry(pr + 3, 20); c.rotateX(-Math.PI / 2); c.translate(px, -0.55, pz); lavaGeos.push(c); }
+  const lavaParts = lavaGeos.map(gm => { gm.computeVertexNormals(); K.worldUV(gm, 14); return [gm, new THREE.Matrix4()]; });
+  K.updaters.push((dt, t) => { lavaTex.offset.set(t * 0.012, t * 0.007); lava.emissiveIntensity = 0.95 + 0.2 * Math.sin(t * 1.3); });
 
   // ---------- landing (spawn) ----------
   K.disc(PL.x, PL.z, PL.r + 0.3, obsTiles);
@@ -919,7 +1122,7 @@ export function buildVolcano(api) {
       for (const s of [-1, 1]) {
         const px = x + nx * s * 3.1, pz = z + nz * s * 3.1;
         K.add(K.mesh(g.box, stoneM, px, 0.35, pz, 0.6, 0.9, 0.6));
-        K.add(K.mesh(g.sph, glowO, px, 0.95, pz, 0.16));
+        K.add(K.mesh(g.ico1, glowO, px, 0.95, pz, 0.16));
       }
     }
   }
@@ -967,24 +1170,27 @@ export function buildVolcano(api) {
   // ---------- the big volcano + smoke ----------
   {
     const vx = -30, vz = -190, vh = 95;
-    const cone = K.mesh(geo('v-cone', () => new THREE.CylinderGeometry(16, 90, 1, 14, 3, true)), basalt, vx, vh / 2 - 6, vz, 1, vh, 1); K.add(cone, false);
-    const top = K.mesh(g.cyl, lava, vx, vh - 7, vz, 15, 1, 15); K.live.add(top);
+    const cone = K.mesh(K.flatGeo('v-cone', () => { const c = lumpy(new THREE.CylinderGeometry(16, 90, 1, 14, 3, true), 0.05, 0); const uv = c.attributes.uv; for (let i = 0; i < uv.count; i++) uv.setXY(i, uv.getX(i) * 14, uv.getY(i) * 8); return c; }), basalt, vx, vh / 2 - 6, vz, 1, vh, 1); K.add(cone, false);
+    const top = new THREE.Object3D(); top.position.set(vx, vh - 7, vz); top.scale.set(15, 1, 15); top.updateMatrix();
+    lavaParts.push([K.worldUV(new THREE.CylinderGeometry(1, 1, 1, 14), 14), top.matrix.clone()]);
     for (let k = 0; k < 5; k++) {   // lava streams down the side facing the map
       const a = Math.PI / 2 + (k - 2) * 0.22, len = 55 + k * 6;
-      const st = new THREE.Mesh(g.box, lava); st.scale.set(2.2, 0.6, len);
+      const st = new THREE.Object3D(); st.scale.set(2.2, 0.6, len);
       const mx = vx + Math.cos(a) * 45, mz = vz + Math.sin(a) * 45;
-      st.position.set(mx, vh * 0.48 - 6, mz); st.lookAt(vx, vh - 6, vz); st.rotateX(0); st.position.y += 1.2;
-      st.rotation.x += 0; K.live.add(st);
+      st.position.set(mx, vh * 0.48 - 6, mz); st.lookAt(vx, vh - 6, vz); st.position.y += 1.2; st.updateMatrix();
+      const bg = new THREE.BoxGeometry(1, 1, 1); const uv = bg.attributes.uv; for (let i = 0; i < uv.count; i++) uv.setXY(i, uv.getX(i), uv.getY(i) * 6);
+      lavaParts.push([bg, st.matrix.clone()]);
     }
-    const puffs = [], pm = new THREE.MeshStandardMaterial({ color: '#8a8080', roughness: 1, transparent: true, opacity: 0.55, depthWrite: false });
-    for (let k = 0; k < 9; k++) { const p = new THREE.Mesh(g.sph, pm); K.live.add(p); puffs.push({ p, ph: k / 9 }); }
+    // smoke: opaque low-poly puffs in one instanced draw call (no transparent overdraw)
+    const puffs = K.inst(new THREE.IcosahedronGeometry(1, 1), mat('#6f6461'), 9);
     K.updaters.push((dt, t) => {
-      for (const s of puffs) {
-        const u = (t * 0.05 + s.ph) % 1;
-        s.p.position.set(vx + Math.sin(s.ph * 20) * 6 + u * 30, vh - 4 + u * 70, vz + Math.cos(s.ph * 13) * 6);
-        s.p.scale.setScalar(6 + u * 22); s.p.rotation.set(s.ph * 5, t * 0.1, 0);
+      for (let k = 0; k < 9; k++) {
+        const ph = k / 9, u = (t * 0.05 + ph) % 1, sc = (6 + u * 22) * Math.min(1, u * 6) * (1 - Math.max(0, u - 0.85) * 6);
+        K.setInst(puffs, k, vx + Math.sin(ph * 20) * 6 + u * 30, vh - 4 + u * 70, vz + Math.cos(ph * 13) * 6, ph * 5, t * 0.1, 0, Math.max(0.01, sc));
       }
+      puffs.instanceMatrix.needsUpdate = true;
     });
+    const lm = new THREE.Mesh(mergeSimple(THREE, lavaParts), lava); lm.receiveShadow = true; K.live.add(lm);
   }
 
   // ---------- spikes, basalt, dead trees, crystals ----------
@@ -999,7 +1205,8 @@ export function buildVolcano(api) {
   }, 4, 90);
 
   // ---------- embers (live) ----------
-  K.particles(700, '#ffb347', 0.14, [50, 22, 50], [0.25, 0.9, 0.1], { additive: true, opacity: 0.95, sway: 0.9 });
+  K.particles(500, '#ffb347', 0.14, [44, 20, 44], [0.25, 0.9, 0.1], { additive: true, opacity: 0.95, sway: 0.9 });
+  K.sky('#5b3a33', '#2a1a22');
 
   function spike(x, z, s) {
     const o = new THREE.Group();
@@ -1016,7 +1223,7 @@ export function buildVolcano(api) {
     const o = new THREE.Group();
     for (let k = 0; k < 7; k++) {
       const a = k / 7 * Math.PI * 2, r = k ? 0.9 : 0, h = (k ? 1.2 + rand() * 2.2 : 3.6);
-      o.add(K.mesh(g.cyl6, k % 3 ? basalt : stoneM, Math.cos(a) * r, h / 2, Math.sin(a) * r, 0.5, h, 0.5));
+      o.add(K.mesh(k % 3 ? K.flatGeo('v-bas', () => new THREE.CylinderGeometry(1, 1, 1, 6)) : g.cyl6, k % 3 ? basalt : stoneM, Math.cos(a) * r, h / 2, Math.sin(a) * r, 0.5, h, 0.5));
     }
     o.scale.setScalar(s); o.rotation.y = rand() * 3; K.place(o, x, z, 0.2); K.avoid.push([x, z, 2.5 * s]);
     if (K.sd(x, z) < 1.5 * s) K.colliders.push([x, z, 1.4 * s]);
@@ -1048,16 +1255,43 @@ function seededLocal(seed) { let s = seed; return () => { s = (s * 16807) % 2147
 // ---------------------------------------------------------------------------------------
 //  MONSTERS  (models face +z, feet at y = 0)
 // ---------------------------------------------------------------------------------------
+// Monsters use the palette too: at most 3 materials per monster (matte, shiny, glow), all unique to the
+// instance (the core flashes them). After building, the meshes inside each moving part are merged,
+// so a monster is only ~6-11 meshes.
 function kitM(THREE) {
-  const mats = [];
-  const M = (color, extra = {}) => { const m = new THREE.MeshStandardMaterial({ color, roughness: 0.65, ...extra }); mats.push(m); return m; };
-  const add = (parent, gm, m, x = 0, y = 0, z = 0, sx = 1, sy = sx, sz = sx) => { const o = new THREE.Mesh(gm, m); o.position.set(x, y, z); o.scale.set(sx, sy, sz); parent.add(o); return o; };
+  const P = palette(THREE), mats = [], byKind = {};
+  const matOf = kind => {
+    if (!byKind[kind]) {
+      const m = new THREE.MeshStandardMaterial({ map: P.tex, emissiveMap: kind === 'glow' ? P.em : P.white,
+        emissive: kind === 'glow' ? '#ffffff' : '#000000', emissiveIntensity: kind === 'glow' ? P.EMAX : 1,
+        roughness: kind === 'shiny' ? 0.32 : 0.62, metalness: kind === 'shiny' ? 0.4 : 0 });
+      byKind[kind] = m; mats.push(m);
+    }
+    return byKind[kind];
+  };
+  const M = (color, extra = {}) => paint(THREE, color, extra);
+  const add = (parent, gm, m, x = 0, y = 0, z = 0, sx = 1, sy = sx, sz = sx) => {
+    const o = new THREE.Mesh(paintGeo(gm, m), matOf(m.kind)); o.position.set(x, y, z); o.scale.set(sx, sy, sz); parent.add(o); return o;
+  };
   const pivot = (parent, x, y, z) => { const p = new THREE.Group(); p.position.set(x, y, z); parent.add(p); return p; };
   const g = new THREE.Group(), inner = new THREE.Group(); g.add(inner);
-  return { mats, M, add, pivot, g, inner, G: G(THREE) };
+  return { mats, M, add, pivot, g, inner, G: G(THREE), THREE };
 }
-function cuteEyes(k, mat, parent, sx, y, z, r) {
-  const white = mat('#ffffff', { roughness: 0.3 }), black = mat('#16161c', { roughness: 0.25 });
+// merge the meshes of each part (same parent + same material) into one mesh
+function finishM(k, parts) {
+  const { THREE } = k, groups = new Map();
+  k.g.traverse(o => { if (o.isMesh) { const key = o.parent.uuid + o.material.uuid; if (!groups.has(key)) groups.set(key, []); groups.get(key).push(o); } });
+  for (const list of groups.values()) {
+    if (list.length < 2) continue;
+    const parent = list[0].parent;
+    const merged = mergeSimple(THREE, list.map(o => { o.updateMatrix(); return [o.geometry, o.matrix]; }));
+    for (const o of list) parent.remove(o);
+    parent.add(new THREE.Mesh(merged, list[0].material));
+  }
+  return { g: k.g, inner: k.inner, mats: k.mats, parts };
+}
+function cuteEyes(k, parent, sx, y, z, r) {
+  const white = k.M('#ffffff'), black = k.M('#16161c');
   for (const s of [-1, 1]) {
     k.add(parent, k.G.sph, white, s * sx, y, z, r);
     k.add(parent, k.G.sph, black, s * sx, y + r * 0.08, z + r * 0.62, r * 0.52);
@@ -1072,6 +1306,7 @@ function buildGolem(THREE, mat, o) {
   const shape = o.shape === 'ico' ? G0.ico : G0.dod;
   const rock = M(o.rock, { flatShading: true, roughness: o.rough ?? 0.85, metalness: o.metal ?? 0 });
   const rock2 = M(o.rock2, { flatShading: true, roughness: o.rough ?? 0.85, metalness: o.metal ?? 0 });
+  // (shiny golems like the ice one use the instance's shiny material)
   const glow = M(o.glow, { emissive: o.glow, emissiveIntensity: 1, roughness: 0.4 });
   const body = pivot(inner, 0, 0, 0); body.scale.setScalar(o.s);
   const legs = [], arms = [];
@@ -1097,8 +1332,9 @@ function buildGolem(THREE, mat, o) {
     add(p, shape, rock, 0, -1.45, 0.05, 0.44, 0.4, 0.44);
     arms.push(p);
   }
-  if (o.extra) o.extra({ ...k, torso, head, body, rock, rock2, glow, mat });
-  return { g: k.g, inner, mats: k.mats, parts: { legs, arms, torso, head, body } };
+  const parts = { legs, arms, torso, head, body };
+  if (o.extra) o.extra({ ...k, torso, head, body, rock, rock2, glow, mat: k.M, parts });
+  return finishM(k, parts);
 }
 function animGolem(m, dt) {
   const p = m.parts, ph = Math.sin(m.t * 4.2), sw = ph * 0.45 * m.move;
@@ -1139,51 +1375,50 @@ MON.scorpion = {
   drops: { rolls: 1, table: [['none', 30], ['scarab', 30], ['bandage', 18], ['pot', 14], ['sunstone', 6], ['gem', 2]] },
   build(THREE, mat) {
     const k = kitM(THREE), { M, add, pivot, inner, G: G0 } = k;
-    const shell = M('#e0a24a', { roughness: 0.45 }), dark = M('#a5652a', { roughness: 0.5 });
+    const shell = M('#e0a24a'), dark = M('#a5652a');
     const body = pivot(inner, 0, 0, 0);
     add(body, G0.sph, shell, 0, 0.4, -0.12, 0.42, 0.25, 0.55);
     for (let i = 0; i < 3; i++) add(body, G0.sph, dark, 0, 0.52, -0.42 + i * 0.25, 0.32 - i * 0.02, 0.1, 0.12);
     add(body, G0.sph, shell, 0, 0.4, 0.36, 0.33, 0.22, 0.28);
-    cuteEyes(k, mat, body, 0.12, 0.58, 0.46, 0.1);
-    const legs = [];
-    const legGeo = geo('m-sleg', () => { const c = new THREE.CylinderGeometry(0.045, 0.03, 0.56, 6); c.translate(0, -0.28, 0); return c; });
+    cuteEyes(k, body, 0.12, 0.58, 0.46, 0.1);
+    // legs: two alternating tripods (like real bugs walk), each one moving part
+    const legGeo = geo('m-sleg', () => { const c = new THREE.CylinderGeometry(0.045, 0.03, 0.56, 5); c.translate(0, -0.28, 0); return c; });
+    const legs = [pivot(body, 0, 0.36, 0), pivot(body, 0, 0.36, 0)];
     for (const s of [-1, 1]) for (let i = 0; i < 3; i++) {
-      const p = pivot(body, s * 0.3, 0.36, 0.12 - i * 0.24);
-      const l = add(p, legGeo, dark, 0, 0, 0); l.rotation.z = s * 0.95;
-      legs.push(p);
+      const tri = legs[(i + (s > 0 ? 1 : 0)) % 2];
+      const l = add(tri, legGeo, dark, s * 0.3, 0, 0.12 - i * 0.24); l.rotation.set(0, s * (i - 1) * 0.35, s * 0.95);
     }
     const claws = [];
     for (const s of [-1, 1]) {
       const p = pivot(body, s * 0.26, 0.38, 0.5); p.rotation.y = s * 0.35;
       const arm = add(p, G0.cap, dark, 0, 0, 0.18, 0.06, 0.1, 0.06); arm.rotation.x = Math.PI / 2;
       add(p, G0.sph, shell, 0, 0, 0.45, 0.15, 0.12, 0.2);
-      const j1 = pivot(p, 0.05 * s, 0, 0.58), j2 = pivot(p, -0.05 * s, 0, 0.58);
+      add(p, G0.cone, dark, -0.05 * s, 0, 0.68, 0.05, 0.2, 0.05).rotation.set(Math.PI / 2, 0, 0);
+      const j1 = pivot(p, 0.05 * s, 0, 0.58);
       add(j1, G0.cone, dark, 0, 0, 0.1, 0.06, 0.24, 0.06).rotation.x = Math.PI / 2;
-      add(j2, G0.cone, dark, 0, 0, 0.1, 0.05, 0.2, 0.05).rotation.x = Math.PI / 2;
-      claws.push({ p, j1, j2, s });
+      claws.push({ p, j1, s });
     }
     const tail = []; let parent = body;
-    for (let i = 0; i < 5; i++) {
-      const seg = pivot(parent, 0, i ? 0 : 0.44, i ? -0.2 : -0.6);
-      seg.rotation.x = 0.55;
-      add(seg, G0.sph, i % 2 ? dark : shell, 0, 0, -0.1, 0.15 - i * 0.015);
+    for (let i = 0; i < 3; i++) {
+      const seg = pivot(parent, 0, i ? 0 : 0.44, i ? -0.3 : -0.6);
+      seg.rotation.x = 0.8;
+      add(seg, G0.sph, i % 2 ? dark : shell, 0, 0, -0.12, 0.16 - i * 0.02, 0.16 - i * 0.02, 0.2 - i * 0.02);
       tail.push(seg); parent = seg;
     }
-    const st = pivot(parent, 0, 0, -0.2);
-    add(st, G0.sph, M('#7a3fb0', { roughness: 0.4 }), 0, 0, 0, 0.11);
-    add(st, G0.cone, dark, 0, -0.02, -0.15, 0.05, 0.22, 0.05).rotation.x = -Math.PI / 2;
-    return { g: k.g, inner, mats: k.mats, parts: { legs, claws, tail, body } };
+    add(parent, G0.sph, M('#7a3fb0'), 0, 0, -0.32, 0.11);
+    add(parent, G0.cone, dark, 0, -0.02, -0.47, 0.05, 0.22, 0.05).rotation.x = -Math.PI / 2;
+    return finishM(k, { legs, claws, tail, body });
   },
   anim(m, dt) {
     const p = m.parts, f = m.t * 16;
-    p.legs.forEach((l, i) => { l.rotation.y = Math.sin(f + i * 1.7) * 0.35 * m.move; l.rotation.x = Math.max(0, Math.sin(f + i * 1.7)) * 0.25 * m.move; });
+    p.legs.forEach((l, i) => { const w = Math.sin(f + i * Math.PI); l.rotation.y = w * 0.16 * m.move; l.position.y = 0.36 + Math.max(0, w) * 0.04 * m.move; });
     // tail: curled over the back; pulls back on wind-up, stabs forward over the head on strike
-    let t0 = 0.55, tn = 0.55 + Math.sin(m.t * 3) * 0.05;
-    if (m.wind > 0) { t0 = 0.55 - 0.35 * m.windP; tn = 0.55 + 0.12 * m.windP; }
-    else if (m.strike > 0) { t0 = 1.25; tn = 0.32; }
+    let t0 = 0.8, tn = 0.8 + Math.sin(m.t * 3) * 0.06;
+    if (m.wind > 0) { t0 = 0.8 - 0.4 * m.windP; tn = 0.8 + 0.15 * m.windP; }
+    else if (m.strike > 0) { t0 = 1.6; tn = 0.5; }
     p.tail.forEach((s, i) => { s.rotation.x = ease(s.rotation.x, i ? tn : t0, dt, 18); });
     const snap = m.wind > 0 ? 0.6 : 0.15 + Math.max(0, Math.sin(m.t * 5)) * 0.25;
-    p.claws.forEach(c => { c.j1.rotation.y = c.s * snap; c.j2.rotation.y = -c.s * snap; c.p.rotation.x = m.strike > 0 ? -0.3 : 0; });
+    p.claws.forEach(c => { c.j1.rotation.y = c.s * snap; c.p.rotation.x = m.strike > 0 ? -0.3 : 0; });
     m.inner.position.y = Math.abs(Math.sin(f)) * 0.02 * m.move;
   },
 };
@@ -1195,7 +1430,7 @@ MON.mummy = {
   drops: { rolls: 2, table: [['none', 30], ['bandage', 38], ['scarab', 14], ['pot', 10], ['sunstone', 6], ['goldmask', 2]] },
   build(THREE, mat) {
     const k = kitM(THREE), { M, add, pivot, inner, G: G0 } = k;
-    const wrap = M('#ece2c8'), wrap2 = M('#cdbf9d'), eye = M('#ffd23a', { emissive: '#ffb000', emissiveIntensity: 1 });
+    const wrap = M('#ece2c8'), wrap2 = M('#cdbf9d'), eye = M('#ffd23a', { emissive: '#ffb000', emissiveIntensity: 1.6 });
     const body = pivot(inner, 0, 0.82, 0);
     const legL = pivot(inner, -0.13, 0.82, 0), legR = pivot(inner, 0.13, 0.82, 0);
     for (const l of [legL, legR]) { add(l, G0.cap, wrap, 0, -0.42, 0, 0.1, 0.2, 0.1); add(l, G0.cyl, wrap2, 0, -0.3, 0, 0.115, 0.05, 0.115); }
@@ -1209,7 +1444,7 @@ MON.mummy = {
     for (const a of [armL, armR]) { add(a, G0.cap, wrap, 0, -0.3, 0, 0.075, 0.14, 0.075); add(a, G0.cyl, wrap2, 0, -0.18, 0, 0.085, 0.04, 0.085); add(a, G0.sph, wrap, 0, -0.56, 0, 0.09); }
     const strip = add(armR, G0.box, wrap2, 0.05, -0.4, -0.05, 0.06, 0.4, 0.015); strip.rotation.z = 0.2;
     armL.rotation.x = armR.rotation.x = -1.45;
-    return { g: k.g, inner, mats: k.mats, parts: { legL, legR, armL, armR, body, head } };
+    return finishM(k, { legL, legR, armL, armR, body, head });
   },
   anim(m, dt) {
     animHumanoid(m, dt, { f: 5.5, leg: 0.45, armBase: -1.45, both: true, sway: 0.08 });
@@ -1227,7 +1462,7 @@ MON.sandGolem = {
       const cm = c.M('#5d9e4c');                     // a little cactus growing on its shoulder
       c.add(c.torso, c.G.cap, cm, 0.95, 1.55, -0.05, 0.1, 0.16, 0.1);
       c.add(c.torso, c.G.cap, cm, 1.07, 1.5, -0.05, 0.06, 0.06, 0.06).rotation.z = Math.PI / 2;
-      c.add(c.head, c.G.cone4, c.mat('#ffcc33', { metalness: 0.8, roughness: 0.3 }), 0, 0.38, 0, 0.22, 0.25, 0.22);
+      c.add(c.head, c.G.cone4, c.M('#ffcc33'), 0, 0.38, 0, 0.22, 0.25, 0.22);
     } });
   },
   anim: animGolem,
@@ -1249,7 +1484,7 @@ MON.snowWolf = {
     const head = pivot(body, 0, 0.26, 0.55);
     add(head, G0.sph, fur, 0, 0, 0, 0.22, 0.2, 0.22);
     const snout = add(head, G0.cone, fur2, 0, -0.05, 0.25, 0.1, 0.24, 0.1); snout.rotation.x = Math.PI / 2;
-    add(head, G0.sph, mat('#222831'), 0, -0.04, 0.37, 0.045);
+    add(head, G0.sph, M('#222831'), 0, -0.04, 0.37, 0.045);
     for (const s of [-1, 1]) { add(head, G0.cone4, fur2, s * 0.12, 0.22, -0.02, 0.07, 0.18, 0.05).rotation.z = -s * 0.25; add(head, G0.sph, eye, s * 0.09, 0.05, 0.18, 0.045, 0.04, 0.03); }
     const legs = [];
     for (const [x, z] of [[-0.15, 0.3], [0.15, 0.3], [-0.15, -0.32], [0.15, -0.32]]) {
@@ -1261,7 +1496,7 @@ MON.snowWolf = {
     const tail = pivot(body, 0, 0.1, -0.52);
     const tl = add(tail, G0.cap, fur2, 0, 0.0, -0.2, 0.09, 0.15, 0.09); tl.rotation.x = -1.0;
     add(tail, G0.sph, fur, 0, 0.16, -0.38, 0.09);
-    return { g: k.g, inner, mats: k.mats, parts: { legs, head, tail, body } };
+    return finishM(k, { legs, head, tail, body });
   },
   anim(m, dt) {
     const p = m.parts, f = m.t * 12, a = Math.sin(f) * 0.7 * m.move;
@@ -1284,7 +1519,7 @@ MON.snowman = {
   build(THREE, mat) {
     const k = kitM(THREE), { M, add, pivot, inner, G: G0 } = k;
     const snow = M('#f7fbff', { roughness: 0.55 }), scarf = M('#e8453c'), hat = M('#26303d', { roughness: 0.5 }), stick = M('#6b4226');
-    const coal = mat('#1b1b20', { roughness: 0.4 }), carrot = mat('#ff8a1e');
+    const coal = M('#1b1b20'), carrot = M('#ff8a1e');
     const body = pivot(inner, 0, 0, 0);
     add(body, G0.sph, snow, 0, 0.5, 0, 0.56, 0.52, 0.56);
     const mid = pivot(body, 0, 1.18, 0);
@@ -1312,7 +1547,7 @@ MON.snowman = {
       add(p, G0.cyl, stick, s * 0.58, -0.06, 0.02, 0.02, 0.16, 0.02).rotation.z = s * 0.7;
       arms.push(p);
     }
-    return { g: k.g, inner, mats: k.mats, parts: { body, mid, head, hat: hatG, arms } };
+    return finishM(k, { body, mid, head, hat: hatG, arms });
   },
   anim(m, dt) {
     const p = m.parts, hop = Math.abs(Math.sin(m.t * 6)) * 0.14 * m.move;
@@ -1359,16 +1594,16 @@ MON.emberImp = {
   drops: { rolls: 1, table: [['none', 30], ['ember', 38], ['obsidian', 12], ['pot', 14], ['dragonscale', 4], ['bigpot', 2]] },
   build(THREE, mat) {
     const k = kitM(THREE), { M, add, pivot, inner, G: G0 } = k;
-    const skin = M('#ff6a2b', { roughness: 0.55 }), belly = M('#ffb85a'), wingM = M('#9a2a24', { side: THREE.DoubleSide });
+    const skin = M('#ff6a2b'), belly = M('#ffb85a'), wingM = M('#9a2a24');
     const fire = M('#ffd24a', { emissive: '#ff8a00', emissiveIntensity: 1 });
     const body = pivot(inner, 0, 0.18, 0);
     add(body, G0.sph, skin, 0, 0.6, 0, 0.3, 0.33, 0.27);
     add(body, G0.sph, belly, 0, 0.55, 0.12, 0.2, 0.22, 0.16);
     const head = pivot(body, 0, 1.0, 0.02);
     add(head, G0.sph, skin, 0, 0, 0, 0.26, 0.24, 0.24);
-    cuteEyes(k, mat, head, 0.1, 0.03, 0.17, 0.085);
-    add(head, G0.box, mat('#5a1410'), 0, -0.11, 0.22, 0.12, 0.025, 0.02);
-    for (const s of [-1, 1]) add(head, G0.cone, mat('#3a2020'), s * 0.15, 0.22, 0, 0.05, 0.2, 0.05).rotation.z = -s * 0.4;
+    cuteEyes(k, head, 0.1, 0.03, 0.17, 0.085);
+    add(head, G0.box, M('#5a1410'), 0, -0.11, 0.22, 0.12, 0.025, 0.02);
+    for (const s of [-1, 1]) add(head, G0.cone, M('#3a2020'), s * 0.15, 0.22, 0, 0.05, 0.2, 0.05).rotation.z = -s * 0.4;
     const flame = pivot(head, 0, 0.22, -0.04);
     add(flame, G0.cone, fire, 0, 0.12, 0, 0.12, 0.3, 0.12);
     add(flame, G0.cone, fire, 0.07, 0.07, -0.04, 0.07, 0.18, 0.07).rotation.z = -0.4;
@@ -1378,14 +1613,14 @@ MON.emberImp = {
     for (const a of [armL, armR]) { add(a, G0.cap, skin, 0, -0.17, 0, 0.055, 0.1, 0.055); add(a, G0.sph, skin, 0, -0.33, 0, 0.07); }
     const wingGeo = geo('m-wing', () => {
       const sh = new THREE.Shape(); sh.moveTo(0, 0); sh.lineTo(0.55, 0.35); sh.lineTo(0.5, 0.05); sh.lineTo(0.38, 0.12); sh.lineTo(0.3, -0.12); sh.lineTo(0.15, -0.02); sh.closePath();
-      return new THREE.ShapeGeometry(sh);
+      return new THREE.ExtrudeGeometry(sh, { depth: 0.02, bevelEnabled: false });   // closed, so both sides show
     });
     const wings = [];
     for (const s of [-1, 1]) { const p = pivot(body, s * 0.1, 0.78, -0.2); const w = add(p, wingGeo, wingM, 0, 0, 0, s, 1, 1); w.rotation.y = 0; wings.push(p); }
     const tail = pivot(body, 0, 0.42, -0.22);
     add(tail, G0.cyl, skin, 0, -0.05, -0.2, 0.03, 0.42, 0.03).rotation.x = -1.2;
-    add(tail, G0.cone4, mat('#3a2020'), 0, 0.05, -0.4, 0.07, 0.14, 0.03).rotation.x = -1.2;
-    return { g: k.g, inner, mats: k.mats, parts: { body, head, legs, legL: legs[0], legR: legs[1], armL, armR, wings, flame, tail } };
+    add(tail, G0.cone4, M('#3a2020'), 0, 0.05, -0.4, 0.07, 0.14, 0.03).rotation.x = -1.2;
+    return finishM(k, { body, head, legs, legL: legs[0], legR: legs[1], armL, armR, wings, flame, tail });
   },
   anim(m, dt) {
     const p = m.parts;
@@ -1412,7 +1647,7 @@ MON.obsidianKnight = {
   build(THREE, mat) {
     const k = kitM(THREE), { M, add, pivot, inner, G: G0 } = k;
     const armor = M('#2e2a3c', { roughness: 0.3, metalness: 0.5 }), armor2 = M('#45405a', { roughness: 0.35, metalness: 0.5 });
-    const glow = M('#ff9a3a', { emissive: '#ff6000', emissiveIntensity: 1 }), cape = M('#8a2323', { side: THREE.DoubleSide });
+    const glow = M('#ff9a3a', { emissive: '#ff6000', emissiveIntensity: 1.6 }), cape = M('#8a2323');
     const body = pivot(inner, 0, 0.95, 0);
     const legL = pivot(inner, -0.15, 0.95, 0), legR = pivot(inner, 0.15, 0.95, 0);
     for (const l of [legL, legR]) { add(l, G0.box, armor, 0, -0.45, 0, 0.2, 0.8, 0.22); add(l, G0.box, armor2, 0, -0.9, 0.05, 0.23, 0.12, 0.32); add(l, G0.sph, armor2, 0, -0.45, 0.1, 0.1); }
@@ -1434,7 +1669,7 @@ MON.obsidianKnight = {
     add(sword, G0.cone4, glow, 0, 1.02, 0, 0.065, 0.16, 0.025);
     const shield = add(armL, G0.cyl8, armor2, -0.1, -0.35, 0.1, 0.32, 0.06, 0.32); shield.rotation.z = Math.PI / 2;
     add(armL, G0.oct, glow, -0.14, -0.35, 0.1, 0.03, 0.12, 0.12);
-    return { g: k.g, inner, mats: k.mats, parts: { legL, legR, armL, armR, body, head } };
+    return finishM(k, { legL, legR, armL, armR, body, head });
   },
   anim(m, dt) {
     animHumanoid(m, dt, { f: 6.5, leg: 0.55, armBase: -0.15, armBaseL: -0.6, sway: 0.03 });
@@ -1452,9 +1687,10 @@ MON.magmaTitan = {
       const lava = c.M('#ffb347', { emissive: '#ff5a00', emissiveIntensity: 1 });
       // glowing seams peeking out between the rocks
       for (const [x, y, z, s] of [[0, 0.5, 0.55, 0.42], [0.55, 0.3, 0.3, 0.22], [-0.5, 0.75, 0.35, 0.2], [0, 0.95, -0.5, 0.3]]) c.add(c.torso, c.G.sph, lava, x, y, z, s, s * 0.35, s * 0.5);
+      const crown = c.pivot(c.head, 0, 0.2, 0); c.parts.crown = crown;
       for (let i = 0; i < 5; i++) {   // a crown of fire
         const a = (i / 5) * Math.PI * 2;
-        c.add(c.head, c.G.cone, lava, Math.cos(a) * 0.22, 0.36, Math.sin(a) * 0.2, 0.08, 0.32 + (i % 2) * 0.12, 0.08);
+        c.add(crown, c.G.cone, lava, Math.cos(a) * 0.22, 0.16, Math.sin(a) * 0.2, 0.08, 0.32 + (i % 2) * 0.12, 0.08);
       }
       for (const s of [-1, 1]) c.add(c.torso, c.G.cone5, c.rock2, s * 1.0, 1.4, 0, 0.16, 0.5, 0.16).rotation.z = -s * 0.3;
     } });
@@ -1462,7 +1698,7 @@ MON.magmaTitan = {
   anim(m, dt) {
     animGolem(m, dt);
     const k = 1 + 0.25 * Math.sin(m.t * 5);
-    m.parts.head.children.forEach((c, i) => { if (i >= 5) c.scale.y = (0.32 + ((i - 5) % 2) * 0.12) * k; });
+    m.parts.crown.scale.y = k;
   },
 };
 
@@ -1472,33 +1708,33 @@ export const MAP_MONSTERS = MON;
 //  LOOT  (custom ~0.3 m models; core may also use its own gem model)
 // ---------------------------------------------------------------------------------------
 const L = (THREE, parts) => { const o = new THREE.Group(); for (const p of parts) o.add(p); return o; };
-const P = (THREE, gm, m, x = 0, y = 0, z = 0, sx = 1, sy = sx, sz = sx, rx = 0, ry = 0, rz = 0) => { const o = new THREE.Mesh(gm, m); o.position.set(x, y, z); o.scale.set(sx, sy, sz); o.rotation.set(rx, ry, rz); return o; };
+const P = (THREE, gm, m, x = 0, y = 0, z = 0, sx = 1, sy = sx, sz = sx, rx = 0, ry = 0, rz = 0) => { const o = m.isPaint ? new THREE.Mesh(paintGeo(gm, m), m.mat) : new THREE.Mesh(gm, m); o.position.set(x, y, z); o.scale.set(sx, sy, sz); o.rotation.set(rx, ry, rz); return o; };
 export const MAP_LOOT = [
   { id: 'bandage', name: 'Old Bandage', value: 25, color: '#efe4c6', rare: 0, map: 'desert',
-    build: (T, mat) => { const g = G(T); return L(T, [P(T, g.cyl, mat('#efe4c6'), 0, 0, 0, 0.11, 0.16, 0.11, 0, 0, Math.PI / 2), P(T, g.box, mat('#d8cba6'), 0.08, -0.08, 0.06, 0.1, 0.02, 0.16)]); } },
+    build: (T, _core, mat = (c, e) => paint(T, c, e)) => { const g = G(T); return L(T, [P(T, g.cyl, mat('#efe4c6'), 0, 0, 0, 0.11, 0.16, 0.11, 0, 0, Math.PI / 2), P(T, g.box, mat('#d8cba6'), 0.08, -0.08, 0.06, 0.1, 0.02, 0.16)]); } },
   { id: 'scarab', name: 'Gold Scarab', value: 60, color: '#ffcc33', rare: 1, map: 'desert',
-    build: (T, mat) => { const g = G(T), gd = mat('#ffcc33', { metalness: 0.5, roughness: 0.35 }); return L(T, [P(T, g.sph, gd, 0, 0, 0, 0.11, 0.07, 0.14), P(T, g.sph, gd, 0, 0, 0.13, 0.06, 0.045, 0.05), P(T, g.box, mat('#3a7fd1', { metalness: 0.4, roughness: 0.3 }), 0, 0.06, -0.01, 0.01, 0.02, 0.2)]); } },
+    build: (T, _core, mat = (c, e) => paint(T, c, e)) => { const g = G(T), gd = mat('#ffcc33', { metalness: 0.5, roughness: 0.35 }); return L(T, [P(T, g.sph, gd, 0, 0, 0, 0.11, 0.07, 0.14), P(T, g.sph, gd, 0, 0, 0.13, 0.06, 0.045, 0.05), P(T, g.box, mat('#3a7fd1', { metalness: 0.4, roughness: 0.3 }), 0, 0.06, -0.01, 0.01, 0.02, 0.2)]); } },
   { id: 'sunstone', name: 'Sun Stone', value: 150, color: '#ff9f2e', rare: 2, map: 'desert',
-    build: (T, mat) => L(T, [P(T, G(T).ico, mat('#ffb347', { flatShading: true, emissive: '#ff7a00', emissiveIntensity: 0.9, roughness: 0.3 }), 0, 0, 0, 0.13)]) },
+    build: (T, _core, mat = (c, e) => paint(T, c, e)) => L(T, [P(T, G(T).ico, mat('#ffb347', { flatShading: true, emissive: '#ff7a00', emissiveIntensity: 0.9, roughness: 0.3 }), 0, 0, 0, 0.13)]) },
   { id: 'goldmask', name: 'Pharaoh Mask', value: 400, color: '#ffd84a', rare: 3, map: 'desert',
-    build: (T, mat) => { const g = G(T), gd = mat('#ffcc33', { metalness: 0.5, roughness: 0.35 }), bl = mat('#2f6fd1', { metalness: 0.4, roughness: 0.3 });
+    build: (T, _core, mat = (c, e) => paint(T, c, e)) => { const g = G(T), gd = mat('#ffcc33', { metalness: 0.5, roughness: 0.35 }), bl = mat('#2f6fd1', { metalness: 0.4, roughness: 0.3 });
       return L(T, [P(T, g.sph, gd, 0, 0, 0, 0.13, 0.16, 0.08), P(T, g.box, bl, 0, 0.06, 0.05, 0.2, 0.03, 0.06), P(T, g.box, bl, 0, -0.03, 0.05, 0.22, 0.03, 0.06), P(T, g.sph, mat('#16161c'), -0.045, 0.02, 0.075, 0.02), P(T, g.sph, mat('#16161c'), 0.045, 0.02, 0.075, 0.02), P(T, g.box, gd, 0, -0.2, 0, 0.04, 0.1, 0.04)]); } },
   { id: 'icicle', name: 'Magic Icicle', value: 60, color: '#bff0ff', rare: 0, map: 'snow',
-    build: (T, mat) => L(T, [P(T, G(T).cone6, mat('#bff0ff', { flatShading: true, roughness: 0.15, emissive: '#5fd0ff', emissiveIntensity: 0.4 }), 0, 0, 0, 0.06, 0.32, 0.06, Math.PI, 0, 0)]) },
+    build: (T, _core, mat = (c, e) => paint(T, c, e)) => L(T, [P(T, G(T).cone6, mat('#bff0ff', { flatShading: true, roughness: 0.15, emissive: '#5fd0ff', emissiveIntensity: 0.4 }), 0, 0, 0, 0.06, 0.32, 0.06, Math.PI, 0, 0)]) },
   { id: 'snowfur', name: 'Snow Wolf Fur', value: 120, color: '#f2f6fb', rare: 1, map: 'snow',
-    build: (T, mat) => { const g = G(T), w = mat('#f2f6fb'), b = mat('#b6c6da'); return L(T, [P(T, g.sph, w, 0, 0, 0, 0.14, 0.06, 0.12), P(T, g.sph, b, 0.06, 0.03, 0.03, 0.07, 0.04, 0.06), P(T, g.sph, w, -0.07, 0.03, -0.02, 0.07, 0.04, 0.06)]); } },
+    build: (T, _core, mat = (c, e) => paint(T, c, e)) => { const g = G(T), w = mat('#f2f6fb'), b = mat('#b6c6da'); return L(T, [P(T, g.sph, w, 0, 0, 0, 0.14, 0.06, 0.12), P(T, g.sph, b, 0.06, 0.03, 0.03, 0.07, 0.04, 0.06), P(T, g.sph, w, -0.07, 0.03, -0.02, 0.07, 0.04, 0.06)]); } },
   { id: 'frostgem', name: 'Frost Crystal', value: 320, color: '#4fe3ff', rare: 2, map: 'snow',
-    build: (T, mat) => L(T, [P(T, G(T).oct, mat('#7fe9ff', { flatShading: true, roughness: 0.15, emissive: '#22c8ff', emissiveIntensity: 0.9 }), 0, 0, 0, 0.1, 0.18, 0.1)]) },
+    build: (T, _core, mat = (c, e) => paint(T, c, e)) => L(T, [P(T, G(T).oct, mat('#7fe9ff', { flatShading: true, roughness: 0.15, emissive: '#22c8ff', emissiveIntensity: 0.9 }), 0, 0, 0, 0.1, 0.18, 0.1)]) },
   { id: 'frostcrown', name: 'Frost Crown', value: 900, color: '#9feaff', rare: 3, map: 'snow',
-    build: (T, mat) => { const g = G(T), c = mat('#cff6ff', { metalness: 0.6, roughness: 0.2, emissive: '#3fc8ff', emissiveIntensity: 0.4 }); const parts = [P(T, g.cyl, c, 0, 0, 0, 0.14, 0.06, 0.14)];
+    build: (T, _core, mat = (c, e) => paint(T, c, e)) => { const g = G(T), c = mat('#cff6ff', { metalness: 0.6, roughness: 0.2, emissive: '#3fc8ff', emissiveIntensity: 0.4 }); const parts = [P(T, g.cyl, c, 0, 0, 0, 0.14, 0.06, 0.14)];
       for (let i = 0; i < 6; i++) { const a = i / 6 * Math.PI * 2; parts.push(P(T, g.cone6, c, Math.cos(a) * 0.12, 0.09, Math.sin(a) * 0.12, 0.03, 0.13, 0.03)); } return L(T, parts); } },
   { id: 'ember', name: 'Ember Stone', value: 120, color: '#ff7a1a', rare: 0, map: 'volcano',
-    build: (T, mat) => L(T, [P(T, G(T).dod, mat('#ff8a2a', { flatShading: true, emissive: '#ff4a00', emissiveIntensity: 0.8 }), 0, 0, 0, 0.11)]) },
+    build: (T, _core, mat = (c, e) => paint(T, c, e)) => L(T, [P(T, G(T).dod, mat('#ff8a2a', { flatShading: true, emissive: '#ff4a00', emissiveIntensity: 0.8 }), 0, 0, 0, 0.11)]) },
   { id: 'obsidian', name: 'Obsidian Shard', value: 260, color: '#8a6aff', rare: 1, map: 'volcano',
-    build: (T, mat) => L(T, [P(T, G(T).cone5, mat('#2a2238', { flatShading: true, metalness: 0.4, roughness: 0.15, emissive: '#5a3aff', emissiveIntensity: 0.35 }), 0, 0, 0, 0.08, 0.3, 0.06, 0.3, 0, 0.2)]) },
+    build: (T, _core, mat = (c, e) => paint(T, c, e)) => L(T, [P(T, G(T).cone5, mat('#2a2238', { flatShading: true, metalness: 0.4, roughness: 0.15, emissive: '#5a3aff', emissiveIntensity: 0.35 }), 0, 0, 0, 0.08, 0.3, 0.06, 0.3, 0, 0.2)]) },
   { id: 'dragonscale', name: 'Dragon Scale', value: 700, color: '#ff3b3b', rare: 2, map: 'volcano',
-    build: (T, mat) => { const g = G(T), r = mat('#e8342c', { metalness: 0.5, roughness: 0.3 }); return L(T, [P(T, g.sph, r, 0, 0, 0, 0.14, 0.03, 0.17), P(T, g.box, mat('#ffcc33', { metalness: 0.8, roughness: 0.3 }), 0, 0.025, 0, 0.02, 0.02, 0.26)]); } },
+    build: (T, _core, mat = (c, e) => paint(T, c, e)) => { const g = G(T), r = mat('#e8342c', { metalness: 0.5, roughness: 0.3 }); return L(T, [P(T, g.sph, r, 0, 0, 0, 0.14, 0.03, 0.17), P(T, g.box, mat('#ffcc33', { metalness: 0.8, roughness: 0.3 }), 0, 0.025, 0, 0.02, 0.02, 0.26)]); } },
   { id: 'fireheart', name: 'Fire Heart', value: 2000, color: '#ff2a55', rare: 3, map: 'volcano',
-    build: (T, mat) => { const g = G(T), m = mat('#ff3a5a', { emissive: '#ff1030', emissiveIntensity: 0.9, roughness: 0.3 });
+    build: (T, _core, mat = (c, e) => paint(T, c, e)) => { const g = G(T), m = mat('#ff3a5a', { emissive: '#ff1030', emissiveIntensity: 0.9, roughness: 0.3 });
       return L(T, [P(T, g.sph, m, -0.065, 0.04, 0, 0.09), P(T, g.sph, m, 0.065, 0.04, 0, 0.09), P(T, g.cone, m, 0, -0.07, 0, 0.13, 0.17, 0.08, Math.PI, 0, 0)]); } },
 ];
