@@ -168,13 +168,69 @@ const swordHolder = new THREE.Group(); scene.add(swordHolder);
 const mySword = models.buildSword(THREE, { envMap, quality: S.gfx === 'fast' ? 'fast' : 'high' });
 swordHolder.add(mySword.group);
 swordHolder.visible = false;
-const gauntlet = new THREE.Group();
-{
-  const metal = new THREE.MeshStandardMaterial({ color: 0xc8cdd4, metalness: 0.85, roughness: 0.3, envMap });
-  const hand = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.05, 0.11), metal); hand.position.z = -0.02; gauntlet.add(hand);
-  const cuff = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.052, 0.09, 12), metal); cuff.rotation.x = Math.PI / 2; cuff.position.z = 0.08; gauntlet.add(cuff);
+// ---- knight gauntlets (like the armour pictures): an open left hand, and a right fist wrapped around the sword grip
+const steel = new THREE.MeshStandardMaterial({ color: 0xd3d8de, metalness: 0.9, roughness: 0.28, envMap });
+const steelDark = new THREE.MeshStandardMaterial({ color: 0x8e959e, metalness: 0.85, roughness: 0.4, envMap });
+const leather = new THREE.MeshStandardMaterial({ color: 0x6b4a30, roughness: 0.85 });
+function part(geo, m, x, y, z, rx = 0, ry = 0, rz = 0) { const o = new THREE.Mesh(geo, m); o.position.set(x, y, z); o.rotation.set(rx, ry, rz); return o; }
+function cap(r, len) { return new THREE.CapsuleGeometry(r, len, 4, 10); }
+// LEFT: an armoured open hand in controller-grip space (-Z = forward out of the fist, palm down-ish)
+function buildLeftHand() {
+  const g = new THREE.Group();
+  g.add(part(new THREE.BoxGeometry(0.085, 0.028, 0.095), leather, 0, -0.012, -0.03));                 // palm (leather glove)
+  g.add(part(new THREE.BoxGeometry(0.09, 0.022, 0.1), steel, 0, 0.012, -0.03, -0.05));                 // back-of-hand plate
+  g.add(part(new THREE.BoxGeometry(0.092, 0.012, 0.02), steelDark, 0, 0.026, -0.072));                  // knuckle ridge
+  // four fingers, each 3 overlapping lames, gently curled
+  [-0.032, -0.011, 0.011, 0.032].forEach((x, i) => {
+    const f = new THREE.Group(); f.position.set(x, 0.006, -0.082); g.add(f);
+    const L = [0.032, 0.026, 0.022].map((l) => l * (i === 0 ? 0.85 : i === 3 ? 0.9 : 1));
+    let y = 0, z = 0, a = 0;
+    for (let k = 0; k < 3; k++) {
+      a += 0.22 + k * 0.12;
+      const seg = part(cap(0.0118 - k * 0.0012, L[k]), k === 2 ? steelDark : steel, x * 0, y - Math.sin(a) * L[k] / 2, z - Math.cos(a) * L[k] / 2, Math.PI / 2 - a);
+      f.add(seg);
+      y -= Math.sin(a) * L[k]; z -= Math.cos(a) * L[k];
+    }
+  });
+  // thumb on the right side of a left hand
+  const th = new THREE.Group(); th.position.set(0.045, -0.005, -0.02); th.rotation.set(0, -0.7, -0.35); g.add(th);
+  th.add(part(cap(0.012, 0.03), steel, 0, 0, -0.022, Math.PI / 2)); th.add(part(cap(0.0105, 0.022), steelDark, 0, -0.006, -0.05, Math.PI / 2 - 0.4));
+  // flared cuff
+  g.add(part(new THREE.CylinderGeometry(0.04, 0.05, 0.09, 16, 1, true), steel, 0, 0.002, 0.07, Math.PI / 2));
+  g.add(part(new THREE.TorusGeometry(0.05, 0.004, 6, 20), steelDark, 0, 0.002, 0.115));
+  g.traverse((o) => { if (o.isMesh) o.material.side = THREE.DoubleSide; });
+  return g;
 }
-function attachHands() { const off = handOf(otherHandName()); if (gauntlet.parent) gauntlet.parent.remove(gauntlet); if (off) off.grip.add(gauntlet); }
+// RIGHT: a fist wrapped around the sword's grip. Built in the SWORD's frame (grip at origin, blade along +Y),
+// so it stays on the handle — even when the blade is stuck in someone.
+function buildRightFist() {
+  const g = new THREE.Group();
+  // four fingers curling around the handle (arcs around the Y axis), from the back of the hand (+X) round the front
+  [0.035, 0.012, -0.011, -0.033].forEach((y, i) => {
+    const ring = new THREE.TorusGeometry(0.03, 0.0125 - i * 0.0008, 8, 16, Math.PI * 1.25); ring.rotateX(-Math.PI / 2);
+    g.add(part(ring, i % 2 ? steelDark : steel, 0, y, 0, 0, Math.PI * 0.08));
+  });
+  g.add(part(new THREE.BoxGeometry(0.03, 0.1, 0.075), steel, 0.04, 0.002, 0.004));                    // back of the hand
+  g.add(part(new THREE.BoxGeometry(0.012, 0.096, 0.06), steelDark, 0.057, 0.002, 0.004));               // knuckle plate
+  // thumb wrapping over the fingers on top
+  g.add(part(cap(0.0125, 0.035), steel, -0.012, 0.05, 0.028, 0, 0, Math.PI / 2 - 0.25));
+  // wrist + flared cuff going back down the forearm
+  const fore = new THREE.Group(); fore.position.set(0.03, -0.06, 0.015); fore.rotation.x = -0.35; g.add(fore);
+  fore.add(part(new THREE.CylinderGeometry(0.04, 0.036, 0.05, 14), leather, 0, -0.01, 0));
+  fore.add(part(new THREE.CylinderGeometry(0.058, 0.046, 0.1, 16, 1, true), steel, 0, -0.08, 0));
+  fore.add(part(new THREE.TorusGeometry(0.058, 0.005, 6, 20), steelDark, 0, -0.13, 0, Math.PI / 2));
+  g.traverse((o) => { if (o.isMesh) o.material.side = THREE.DoubleSide; });
+  return g;
+}
+const gauntlet = new THREE.Group();
+gauntlet.add(buildLeftHand());
+const rightFist = buildRightFist();
+swordHolder.add(rightFist);
+function attachHands() {
+  const off = handOf(otherHandName()); if (gauntlet.parent) gauntlet.parent.remove(gauntlet); if (off) off.grip.add(gauntlet);
+  // mirror the hands when the sword is in the left hand
+  const m = S.hand === 'left' ? -1 : 1; rightFist.scale.x = m; gauntlet.children[0].scale.x = m;
+}
 
 const SWORD_TILT = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), -1.22);
 const SWORD_TILT_INV = SWORD_TILT.clone().invert();
@@ -415,53 +471,205 @@ $('vrBtn').onclick = async () => {
   } catch (e) { $('vrNote').textContent = 'Could not start VR: ' + (e && e.message ? e.message : 'unknown error'); }
 };
 
-/* ---------- my sword each frame: follow the hand, get blocked by other blades, hit things ---------- */
+/* ---------- my sword each frame ----------
+   - weight: the sword turns after your hand with a spring, so it feels heavy
+   - resistance: when it cuts into a body it drags (the spring gets much weaker for a moment)
+   - stabbing: a thrust into a chest makes the blade slide in SLOWLY, and pulling it out is slow too
+   - blocking against other swords (combat.resolveBlade), and the blade can't go into the ground */
 const others = [];
 const mySwordFX = combat.swordFX('me');
+const wQuat = new THREE.Quaternion();          // the "heavy" hand rotation the sword actually follows
+let wInit = false, dragT = 0;
+const UP = new THREE.Vector3(0, 1, 0), bladeDir = new THREE.Vector3(), segA = new THREE.Vector3(), segB = new THREE.Vector3();
+// stab state
+let stab = null;   // { kind:'bot'|'remote', id, cap, off:Vector3 (entry minus torso centre), dir:Vector3, d, dealt, maxD }
+const STAB_IN = 0.28, STAB_OUT = 0.42, STAB_MAX = 0.55;
+const capMid = new THREE.Vector3(), entry = new THREE.Vector3(), tmpA = new THREE.Vector3(), tmpB = new THREE.Vector3();
+// closest distance between two segments (squared), closest points in c1/c2
+function segSeg(p1, q1, p2, q2, c1, c2) {
+  const d1x = q1.x - p1.x, d1y = q1.y - p1.y, d1z = q1.z - p1.z, d2x = q2.x - p2.x, d2y = q2.y - p2.y, d2z = q2.z - p2.z;
+  const rx = p1.x - p2.x, ry = p1.y - p2.y, rz = p1.z - p2.z;
+  const a = d1x * d1x + d1y * d1y + d1z * d1z, e = d2x * d2x + d2y * d2y + d2z * d2z, f = d2x * rx + d2y * ry + d2z * rz;
+  let s2 = 0, t = 0;
+  if (a < 1e-9 && e < 1e-9) { s2 = t = 0; }
+  else if (a < 1e-9) { t = Math.min(1, Math.max(0, f / e)); }
+  else { const c = d1x * rx + d1y * ry + d1z * rz;
+    if (e < 1e-9) { s2 = Math.min(1, Math.max(0, -c / a)); }
+    else { const b = d1x * d2x + d1y * d2y + d1z * d2z, den = a * e - b * b;
+      s2 = den > 1e-9 ? Math.min(1, Math.max(0, (b * f - c * e) / den)) : 0;
+      t = (b * s2 + f) / e;
+      if (t < 0) { t = 0; s2 = Math.min(1, Math.max(0, -c / a)); } else if (t > 1) { t = 1; s2 = Math.min(1, Math.max(0, (b - c) / a)); } } }
+  c1.set(p1.x + d1x * s2, p1.y + d1y * s2, p1.z + d1z * s2); c2.set(p2.x + d2x * t, p2.y + d2y * t, p2.z + d2z * t);
+  return c1.distanceToSquared(c2);
+}
+// every body my blade could touch right now
+function bodies() {
+  const out = [];
+  if (training && bots) { try { for (const t of bots.targets()) out.push({ kind: 'bot', id: t.id, caps: t.capsules }); } catch (e) {} }
+  else for (const r of remotes.values()) if (r.knight && r.visible) out.push({ kind: 'remote', id: r.id, caps: r.knight.capsules(), r });
+  return out;
+}
+function torsoOf(caps) { for (const c of caps) if (c.part === 'torso') return c; return caps[0]; }
+// sword-grinding sound while the blade slides in or out
+let grind = null;
+function grindLevel(v) {
+  const c = audioCtx(); if (!c || !master) return;
+  if (!grind) {
+    const buf = c.createBuffer(1, c.sampleRate, c.sampleRate), d = buf.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+    const src = c.createBufferSource(); src.buffer = buf; src.loop = true;
+    const f = c.createBiquadFilter(); f.type = 'bandpass'; f.frequency.value = 900; f.Q.value = 2.5;
+    const g = c.createGain(); g.gain.value = 0; src.connect(f).connect(g).connect(master); src.start();
+    grind = { g, f };
+  }
+  grind.g.gain.setTargetAtTime(Math.min(0.12, v * 0.5), c.currentTime, 0.03);
+  grind.f.frequency.setTargetAtTime(600 + v * 2500, c.currentTime, 0.05);
+}
+function dealStab(dmg, point) {
+  if (!stab) return;
+  if (stab.kind === 'bot') { try { const r = bots.stabDamage(stab.id, dmg, point); if (r && r.down) { endStab(true); } } catch (e) {} }
+  else { try { net.sendTo(stab.id, 'hit', { dmg, p: [r2(point.x), r2(point.y), r2(point.z)] }); } catch (e) {} const r = remotes.get(stab.id); if (r) try { r.knight.flash('#ffffff'); } catch (e) {} }
+  combat.hit(point, '#ffffff'); beep(150, 0.12, 0.06);
+}
+function endStab(force) {
+  if (!stab) return;
+  if (stab.maxD > 0.3 && !force) dealStab(10, entry);
+  stab = null; grindLevel(0); dragT = 0.2;
+  buzz(swordHandName(), 0.7, 60); beep(320, 0.08, 0.05);
+}
+function startStab(body, cap, tip) {
+  const t = torsoOf(body.caps); capMid.addVectors(t.a, t.b).multiplyScalar(0.5);
+  stab = { kind: body.kind, id: body.id, off: new THREE.Vector3().subVectors(tip, capMid), dir: bladeDir.clone(), d: 0.03, dealt: 0, maxD: 0, last: 0 };
+  buzz(swordHandName(), 0.9, 70); beep(200, 0.1, 0.06);
+}
+function updateStab(dt) {
+  // where is the target now? (follow its chest)
+  const b = bodies().find((o) => o.kind === stab.kind && o.id === stab.id);
+  if (!b) { endStab(true); return false; }
+  if (stab.kind === 'bot') { try { bots.stabHold(stab.id); } catch (e) {} }
+  const t = torsoOf(b.caps); capMid.addVectors(t.a, t.b).multiplyScalar(0.5);
+  entry.copy(capMid).add(stab.off);
+  const dir = stab.dir, tipLen = mySword.tip;
+  // how deep does the hand WANT the blade to be?
+  tmpA.subVectors(hPos, entry);
+  const along = tmpA.dot(dir), want = along + tipLen;
+  tmpB.copy(tmpA).addScaledVector(dir, -along);           // sideways distance of the hand from the stab line
+  if (tmpB.length() > 0.45) { endStab(false); return false; }   // yanked out sideways
+  // resistance: the blade only moves slowly toward where the hand wants it
+  const prevD = stab.d;
+  const step = want - stab.d;
+  stab.d += Math.max(-STAB_OUT * dt, Math.min(STAB_IN * dt, step));
+  stab.d = Math.min(STAB_MAX, stab.d);
+  if (stab.d <= 0 && want <= 0) { endStab(false); return false; }   // pulled all the way out
+  stab.d = Math.max(0, stab.d);
+  const speed = Math.abs(stab.d - prevD) / Math.max(dt, 1e-3);
+  grindLevel(speed);
+  if (speed > 0.02) buzz(swordHandName(), Math.min(1, 0.25 + speed * 2), 30);
+  stab.maxD = Math.max(stab.maxD, stab.d);
+  // damage as it goes in: a big hit when it's in, a little more the deeper it goes
+  const lvl = stab.d >= 0.12 ? 1 + Math.floor((stab.d - 0.12) / 0.15) : 0;
+  if (lvl > stab.dealt) { dealStab(stab.dealt === 0 ? 30 : 8, entry); stab.dealt = lvl; }
+  if (!stab) return false;
+  // draw the sword stuck in: tip at entry + dir*d, grip behind it on the same line
+  swordHolder.quaternion.setFromUnitVectors(UP, dir);
+  swordHolder.position.copy(entry).addScaledVector(dir, stab.d - tipLen);
+  myBase.set(0, mySword.base, 0).applyQuaternion(swordHolder.quaternion).add(swordHolder.position);
+  myTip.set(0, mySword.tip, 0).applyQuaternion(swordHolder.quaternion).add(swordHolder.position);
+  wQuat.copy(swordHolder.quaternion).multiply(SWORD_TILT_INV);   // so the sword doesn't jump when it comes out
+  return true;
+}
 function updateMySword(dt) {
   const h = handOf(swordHandName());
-  if (!h || !h.src || dead > 0) { swordHolder.visible = false; havePrev = false; return; }
+  if (!h || !h.src || dead > 0) { swordHolder.visible = false; havePrev = false; if (stab) endStab(true); return; }
   swordHolder.visible = true;
   h.grip.updateMatrixWorld(true);
   h.grip.matrixWorld.decompose(hPos, hQuat, hScl);
-  swQ.copy(hQuat).multiply(SWORD_TILT);
+  if (!wInit) { wQuat.copy(hQuat); wInit = true; }
+  if (stab && updateStab(dt)) {
+    tipVel.subVectors(myTip, prevTip).divideScalar(Math.max(dt, 1e-3));
+    mySwordFX.update(myBase, myTip, dt); prevTip.copy(myTip);
+    return;
+  }
+  // weight: follow the hand with a spring (weaker while cutting through something = resistance)
+  dragT -= dt;
+  const k = dragT > 0 ? 6 : 26;
+  wQuat.slerp(hQuat, 1 - Math.exp(-k * dt));
+  swQ.copy(wQuat).multiply(SWORD_TILT);
   myBase.set(0, mySword.base, 0).applyQuaternion(swQ).add(hPos);
   myTip.set(0, mySword.tip, 0).applyQuaternion(swQ).add(hPos);
   if (!havePrev) { prevTip.copy(myTip); havePrev = true; }
-  // the other blades nearby: players (public server) or bots (training)
+  // blocking against other swords
   others.length = 0;
   if (training && bots) { for (const b of bots.blades()) others.push(b); }
   else for (const r of remotes.values()) if (r.has && r.visible) others.push({ id: 'p-' + r.id, base: r.base, tip: r.tip, vel: r.vel });
   tipVel.subVectors(myTip, prevTip).divideScalar(Math.max(dt, 1e-3));
   let res = null;
-  try { res = combat.resolveBlade({ id: 'me', hand: { pos: hPos, quat: hQuat }, base: myBase, tip: myTip, others, dt, selfVel: tipVel }); } catch (e) { res = null; }
+  try { res = combat.resolveBlade({ id: 'me', hand: { pos: hPos, quat: wQuat }, base: myBase, tip: myTip, others, dt, selfVel: tipVel }); } catch (e) { res = null; }
   swordHolder.position.copy(hPos);
-  if (res && res.quat) swordHolder.quaternion.copy(res.quat); else swordHolder.quaternion.copy(swQ);
+  if (res && res.quat) { swordHolder.quaternion.copy(res.quat); if (res.handQuat) wQuat.copy(res.handQuat); } else swordHolder.quaternion.copy(swQ);
   if (res && res.base && res.tip) { myBase.copy(res.base); myTip.copy(res.tip); }
+  // the blade can't go into the ground: tip it up
+  if (ground) {
+    const gy = ground(myTip.x, myTip.z) + 0.03;
+    if (myTip.y < gy) {
+      bladeDir.subVectors(myTip, hPos); const L = bladeDir.length(); bladeDir.normalize();
+      const want = Math.max(-0.999, (gy - hPos.y) / L);
+      const horiz = Math.sqrt(Math.max(0, 1 - want * want)), hl = Math.hypot(bladeDir.x, bladeDir.z) || 1;
+      tmpA.set(bladeDir.x / hl * horiz, want, bladeDir.z / hl * horiz);
+      tmpQ.setFromUnitVectors(bladeDir, tmpA); swordHolder.quaternion.premultiply(tmpQ); wQuat.premultiply(tmpQ);
+      myBase.set(0, mySword.base, 0).applyQuaternion(swordHolder.quaternion).add(hPos);
+      myTip.set(0, mySword.tip, 0).applyQuaternion(swordHolder.quaternion).add(hPos);
+      if (tipVel.length() > 2) { buzz(swordHandName(), 0.4, 30); }
+    }
+  }
   tipVel.subVectors(myTip, prevTip).divideScalar(Math.max(dt, 1e-3));
   if (res && res.contact) {
     // combat already made the sparks + clang/clink; here: rumble, tell the bot / the other player
-    const c = res.contact; blockedUntil = T + 0.35;
+    const c = res.contact; blockedUntil = T + 0.06;
     if (c.fresh) {
       buzz(swordHandName(), c.clash ? 1 : 0.6, c.clash ? 90 : 40);
+      // bounce: knock the heavy sword back the way it came; the weight spring brings it back to your hand
+      const sp = tipVel.length();
+      if (sp > 0.6) {
+        bladeDir.subVectors(myTip, hPos).normalize();
+        tmpA.copy(tipVel).multiplyScalar(-1 / sp);
+        tmpB.copy(bladeDir).addScaledVector(tmpA, Math.min(0.55, 0.12 + sp * 0.06) * (c.clash ? 1.3 : 1)).normalize();
+        tmpQ.setFromUnitVectors(bladeDir, tmpB); wQuat.premultiply(tmpQ);
+        dragT = 0.12;   // softer spring for a moment so the bounce is visible
+      }
       if (c.clash && !training) { try { net.send('clash', { p: [r2(c.point.x), r2(c.point.y), r2(c.point.z)], s: r2(c.strength) }); } catch (e) {} }
       if (training && bots) { try { bots.notifyBlocked(c.id); } catch (e) {} }
     } else buzz(swordHandName(), 0.15, 15);
   }
   mySwordFX.update(myBase, myTip, dt);
+  // touching a body: a thrust into the chest starts a stab; anything else drags the blade (resistance)
+  {
+    bladeDir.subVectors(myTip, myBase).normalize();
+    const speed = tipVel.length(), thrust = tipVel.dot(bladeDir);
+    for (const b of bodies()) {
+      let touched = null;
+      for (const c of b.caps) {
+        // check the blade and, for fast blades, where it was half a frame ago too
+        segA.copy(myBase); segB.copy(myTip);
+        if (segSeg(segA, segB, c.a, c.b, tmpA, tmpB) < (c.r + 0.02) * (c.r + 0.02)) { touched = c; break; }
+      }
+      if (!touched) continue;
+      if (touched.part === 'torso' && thrust > 0.12 && thrust > speed * 0.5) { startStab(b, touched, myTip); updateStab(0); prevTip.copy(myTip); return; }
+      if (dragT <= 0) { dragT = 0.16; buzz(swordHandName(), 0.6, 50); }
+    }
+  }
   prevTip.copy(myTip);
-  // hits on bodies (not if your swing was just blocked)
+  // slashing hits on bodies (not if your swing was just blocked)
   if (T < blockedUntil || tipVel.length() < 1.8) return;
   const blade = { id: 'me', base: myBase, tip: myTip, vel: tipVel };
   if (training && bots) {
     let r = null; try { r = bots.playerSwordHit(blade); } catch (e) {}
-    if (r) { combat.hit(r.point, '#ffffff'); buzz(swordHandName(), 0.8, 60); }
+    if (r) { combat.hit(r.point, '#ffffff'); buzz(swordHandName(), 0.8, 60); dragT = 0.16; }
   } else {
     for (const r of remotes.values()) {
       if (!r.knight || !r.visible || r.hitCd > 0) continue;
-      let hit = null; try { hit = combat.bodyHit(blade, r.knight.capsules()); } catch (e) {}
+      let hit = null; try { hit = combat.bodyHit({ id: 'me-hit', base: blade.base, tip: blade.tip, vel: blade.vel }, r.knight.capsules()); } catch (e) {}
       if (!hit) continue;
-      r.hitCd = 0.5;
+      r.hitCd = 0.5; dragT = 0.16;
       const dmg = Math.round(Math.min(30, 6 + hit.speed * 2.2) * (hit.part === 'head' ? 1.3 : 1));
       try { net.sendTo(r.id, 'hit', { dmg, p: [r2(hit.point.x), r2(hit.point.y), r2(hit.point.z)] }); } catch (e) {}
       combat.hit(hit.point, '#ffffff'); try { r.knight.flash('#ffffff'); } catch (e) {}
@@ -478,24 +686,31 @@ function sendState() {
   camera.getWorldPosition(_p); camera.getWorldQuaternion(_q);
   const st = { map: 'forest', name: myName, h: [r2(_p.x), r2(_p.y), r2(_p.z)], hq: [r2(_q.x), r2(_q.y), r2(_q.z), r2(_q.w)], dead: dead > 0 ? 1 : 0 };
   const sh = handOf(swordHandName()), oh = handOf(otherHandName());
-  if (sh && sh.src) { st.r = [r2(hPos.x), r2(hPos.y), r2(hPos.z)]; _q.copy(swordHolder.quaternion).multiply(SWORD_TILT_INV); st.rq = [r2(_q.x), r2(_q.y), r2(_q.z), r2(_q.w)]; }
+  if (sh && sh.src) { st.r = [r2(swordHolder.position.x), r2(swordHolder.position.y), r2(swordHolder.position.z)]; _q.copy(swordHolder.quaternion).multiply(SWORD_TILT_INV); st.rq = [r2(_q.x), r2(_q.y), r2(_q.z), r2(_q.w)]; }
   if (oh && oh.src) { oh.grip.getWorldPosition(_p); st.l = [r2(_p.x), r2(_p.y), r2(_p.z)]; }
   try { net.setMyState(st); } catch (e) {}
 }
 
 // my body, for bot hits: a head capsule and a torso capsule under the headset
-const capHead = { a: new THREE.Vector3(), b: new THREE.Vector3(), r: 0.14, part: 'head' }, capBody = { a: new THREE.Vector3(), b: new THREE.Vector3(), r: 0.22, part: 'torso' };
-const capList = [capHead, capBody];
+// player hitboxes, built from the headset: head, chest (a bit behind the eyes), and legs down to the floor
+const capHead = { a: new THREE.Vector3(), b: new THREE.Vector3(), r: 0.13, part: 'head' },
+  capBody = { a: new THREE.Vector3(), b: new THREE.Vector3(), r: 0.2, part: 'torso' },
+  capLegs = { a: new THREE.Vector3(), b: new THREE.Vector3(), r: 0.15, part: 'legs' };
+const capList = [capHead, capBody, capLegs], _back = new THREE.Vector3();
 function playerCapsules() {
-  const h = head();
-  capHead.a.set(h.x, h.y - 0.08, h.z); capHead.b.set(h.x, h.y + 0.1, h.z);
-  capBody.a.set(h.x, h.y - 0.25, h.z); capBody.b.set(h.x, Math.max(h.y - 1.0, player.position.y + 0.5), h.z);
+  const h = head(), feet = player.position.y;
+  camera.getWorldDirection(_back); _back.y = 0; if (_back.lengthSq() < 1e-6) _back.set(0, 0, -1); _back.normalize().multiplyScalar(-0.08);   // body is a little behind your eyes
+  const eye = h.y - feet, neck = feet + eye * 0.86, hips = feet + eye * 0.52;
+  capHead.a.set(h.x + _back.x, h.y - 0.1, h.z + _back.z); capHead.b.set(h.x + _back.x, h.y + 0.08, h.z + _back.z);
+  capBody.a.set(h.x + _back.x * 1.5, neck - 0.05, h.z + _back.z * 1.5); capBody.b.set(h.x + _back.x * 1.5, hips, h.z + _back.z * 1.5);
+  capLegs.a.set(h.x + _back.x * 1.5, hips - 0.05, h.z + _back.z * 1.5); capLegs.b.set(h.x + _back.x * 1.5, feet + 0.15, h.z + _back.z * 1.5);
   return capList;
 }
 const botPlayer = { head: { pos: new THREE.Vector3(), quat: new THREE.Quaternion() }, blade: { base: myBase, tip: myTip, vel: tipVel }, capsules: capList, alive: true };
 
 /* ---------- loop ---------- */
 const clock = new THREE.Clock(), fwd = new THREE.Vector3(), right = new THREE.Vector3(), q = new THREE.Quaternion();
+let armSpeed = 0, sprint = 0;
 renderer.setAnimationLoop(() => {
   const dt = Math.min(0.05, clock.getDelta());
   T += dt;
@@ -514,9 +729,21 @@ renderer.setAnimationLoop(() => {
     }
     if (dead > 0) mx = mz = 0;
     if (Math.abs(mx) < 0.15) mx = 0; if (Math.abs(mz) < 0.15) mz = 0;
+    // sprint: swing your arms while you push the stick forward
+    let armSum = 0, armN = 0;
+    for (const o of hands) {
+      if (!o.src) { o.prevRel = null; continue; }
+      const rel = (o.rel || (o.rel = new THREE.Vector3())).copy(o.grip.position).sub(camera.position);
+      if (o.prevRel) { armSum += rel.distanceTo(o.prevRel) / Math.max(dt, 1e-3); armN++; } else o.prevRel = new THREE.Vector3();
+      o.prevRel.copy(rel);
+    }
+    armSpeed += ((armN ? armSum / armN : 0) - armSpeed) * Math.min(1, dt * 6);
+    const wantSprint = mz < -0.4 && armSpeed > 0.8 ? Math.min(1, (armSpeed - 0.8) / 1.2) : 0;
+    sprint += (wantSprint - sprint) * Math.min(1, dt * (wantSprint > sprint ? 5 : 2.5));
     const xrCam = renderer.xr.getCamera(); xrCam.getWorldQuaternion(q);
     fwd.set(0, 0, -1).applyQuaternion(q); fwd.y = 0; fwd.normalize(); right.set(-fwd.z, 0, fwd.x);
-    player.position.addScaledVector(fwd, -mz * 3.2 * dt).addScaledVector(right, mx * 3.2 * dt);
+    const walk = 3.2 * (1 + 1.3 * sprint);
+    player.position.addScaledVector(fwd, -mz * walk * dt).addScaledVector(right, mx * 3.2 * dt);
     if (S.turn === 'snap') {
       if (Math.abs(turn) > 0.7) { if (!snapLatch) { player.rotation.y -= Math.sign(turn) * S.snapDeg * Math.PI / 180; snapLatch = true; } } else if (Math.abs(turn) < 0.3) snapLatch = false;
     } else if (Math.abs(turn) > 0.2) player.rotation.y -= Math.sign(turn) * (Math.abs(turn) - 0.2) / 0.8 * 2.2 * dt;

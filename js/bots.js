@@ -618,7 +618,7 @@ export function createBots({ THREE, scene, models, combat, envMap, ground, colli
     let best = null, bestD = 1e9, bestPart = null;
     for (let i = 0; i < bots.length; i++) {
       const b = bots[i]; if (b.state === 'down') continue;
-      if (b.hitBySwing === swingSeq || b.parrySwing === swingSeq || b.hitCoolT > 0) continue;   // one hit per swing; a parried swing can't hit
+      if (b.hitBySwing === swingSeq || b.hitCoolT > 0) continue;   // one hit per swing (a clash/parry no longer locks you out)
       const dx = b.pos.x - blade.tip.x, dz = b.pos.z - blade.tip.z;
       if (dx * dx + dz * dz > 9) continue;
       const caps = b.knight.capsules();
@@ -649,5 +649,23 @@ export function createBots({ THREE, scene, models, combat, envMap, ground, colli
   function count() { return bots.length; }
   function list() { return bots.map((b) => ({ id: b.id, hp: b.hp, maxHp: BOT_HP, state: b.state, pos: b.pos.clone() })); }
 
-  return { spawn, clear, count, update, blades, playerSwordHit, notifyBlocked, list, _bots: bots, _P: P, _applyPose: applyPose };
+  // ---- stabbing support (core): bodies you can stab, slow stab damage, hold a bot still while it's stuck on your sword
+  const _targets = [];
+  function targets() {
+    _targets.length = 0;
+    for (let i = 0; i < bots.length; i++) { const b = bots[i]; if (b.state !== 'down') _targets.push({ id: b.id, capsules: b.knight.capsules(), pos: b.pos }); }
+    return _targets;
+  }
+  function stabDamage(id, dmg, point) {
+    for (let i = 0; i < bots.length; i++) { const b = bots[i]; if (b.id !== id || b.state === 'down') continue;
+      damageBot(b, dmg, point, b.pos.x - playerFeet.x, b.pos.z - playerFeet.z, false); return { down: b.state === 'down' }; }
+    return null;
+  }
+  function stabHold(id) {
+    for (let i = 0; i < bots.length; i++) { const b = bots[i]; if (b.id !== id || b.state === 'down') continue;
+      if (tokenHolder === b) releaseToken(b, 1.2);
+      b.state = 'stagger'; b.t = 0; b.stateDur = 0.6; b.push.set(0, 0, 0); return true; }
+    return false;
+  }
+  return { spawn, clear, count, update, blades, playerSwordHit, notifyBlocked, list, targets, stabDamage, stabHold, _bots: bots, _P: P, _applyPose: applyPose };
 }
