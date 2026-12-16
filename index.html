@@ -47,24 +47,16 @@
 <body>
 <div id="menu"><div class="card">
   <h1>Sword<span>Slash</span> 27</h1>
-  <div class="sub">A first-person VR sword adventure — level up, unlock new lands, beat bosses with friends</div>
+  <div class="sub">VR sword fighting in the forest</div>
   <button id="vrBtn" disabled>Checking for VR headset…</button>
   <div id="vrNote"></div>
-  <button id="pcBtn">Preview on computer (no headset)</button>
-  <div class="row2"><button id="flyBtn">Fly Mode: OFF</button><button id="gfxBtn">Graphics: HIGH ✨</button></div>
-  <div style="font-size:12px;color:#8fa0bd">Fly Mode lets you fly anywhere to look around the forest. Your progress isn't changed. Graphics FAST = smoother on older headsets.</div>
+  <button id="gfxBtn">Graphics: HIGH ✨</button>
   <div class="controls">
-    <div><b>In VR</b>Left stick: walk<br>Right stick: snap turn<br>Fly Mode: right stick up/down to rise and sink</div>
-    <div><b>Computer preview</b>WASD: walk · Shift: run<br>Mouse: look · Space: jump<br>Esc: pause</div>
+    <div><b>Moving</b>Left stick: walk<br>Right stick: turn</div>
+    <div><b>Fighting</b>Swing your sword hand to fight<br>Block their sword with yours</div>
+    <div><b>Menu</b>Left menu button or Y: open / close<br>Point + trigger: choose</div>
   </div>
-  <button id="resetBtn">Reset saved progress</button>
 </div></div>
-<div id="hud"><div id="hpbar"><div id="hpfill"></div></div><div class="row" id="hpTxt"></div>
-  <div class="row" id="lvlTxt"></div><div class="xp"><div id="xpfill"></div></div><div class="row" id="xpTxt" style="font-size:13px"></div>
-  <div class="row" id="coinTxt"></div><div class="row" id="swordTxt"></div><div class="row" id="potTxt"></div><div class="row" id="lootTxt"></div><div class="row" id="timeTxt" style="font-size:14px"></div><div class="row" id="questTxt" style="font-size:14px;color:#ffd27a"></div><div class="row" id="lobbyTxt"></div></div>
-<div id="bossbar"><div id="bossName"></div><div class="bar"><div id="bossFill"></div></div></div>
-<div id="cross"></div>
-<div id="flyHelp">✈ FLY MODE<br>WASD: fly · Mouse: look<br>Space / E: up · Ctrl / C: down<br>Shift: fly fast<br>Esc: menu (turn Fly Mode off there)</div>
 <div id="toast"></div>
 <script type="module" src="./js/main.js"></script>
 </body>
