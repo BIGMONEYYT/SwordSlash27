@@ -251,7 +251,7 @@ function remoteOf(id, state) {
     knight = models.createKnight(THREE, { envMap, quality: S.gfx === 'fast' ? 'fast' : 'high', tint: tintFor(id) });
     scene.add(knight.group);
     sword = models.buildSword(THREE, { envMap, quality: 'fast' });
-    knight.swordMount.add(sword.group);
+    scene.add(sword.group);   // drawn exactly where their hit-blade is (see updateRemotes), not on the knight's hand bone
   } catch (e) { console.error('remote knight', e); }
   r = { id, knight, sword, base: new THREE.Vector3(), tip: new THREE.Vector3(), prevTip: new THREE.Vector3(), vel: new THREE.Vector3(),
     h: new THREE.Vector3(), hq: new THREE.Quaternion(), l: new THREE.Vector3(), r: new THREE.Vector3(), rq: new THREE.Quaternion(), has: false,
@@ -271,6 +271,7 @@ function dropRemote(id) {
   const r = remotes.get(id); if (!r) return;
   try { r.knight && r.knight.dispose(); r.sword && r.sword.dispose(); } catch (e) {}
   if (r.knight) scene.remove(r.knight.group);
+  if (r.sword) scene.remove(r.sword.group);
   scene.remove(r.label); r.label.material.map.dispose(); r.label.material.dispose();
   remotes.delete(id);
 }
@@ -294,6 +295,7 @@ function updateRemotes(dt) {
     try { r.knight.setPose({ head: { pos: r.h, quat: r.hq }, left: Array.isArray(s.l) ? { pos: r.l, quat: r.hq } : null, right: { pos: r.r, quat: r.rq }, dt, moving }); } catch (e) {}
     // their blade in the world (same hand convention as mine)
     swQ.copy(r.rq).multiply(SWORD_TILT);
+    if (r.sword) { r.sword.group.position.copy(r.r); r.sword.group.quaternion.copy(swQ); r.sword.group.visible = visible; }
     r.base.set(0, mySword.base, 0).applyQuaternion(swQ).add(r.r);
     r.prevTip.copy(r.tip.lengthSq() ? r.tip : r.base);
     r.tip.set(0, mySword.tip, 0).applyQuaternion(swQ).add(r.r);
