@@ -37,7 +37,11 @@ function mergeParts(parts, { colors = false, extra = null } = {}) {
       if (p.vcol) { col.set(p.vcol, vo * 3); }
       else { c.set(p.color ?? '#ffffff'); if (p.colorLinear) c.copy(p.colorLinear); for (let k = 0; k < n; k++) { col[(vo + k) * 3] = c.r; col[(vo + k) * 3 + 1] = c.g; col[(vo + k) * 3 + 2] = c.b; } }
     }
-    if (ex) for (const k in ex) { const sz = extra[k], val = p[k] ?? 0; const arr = ex[k]; for (let q = 0; q < n; q++) for (let s = 0; s < sz; s++) arr[(vo + q) * sz + s] = Array.isArray(val) ? val[s] : val; }
+    if (ex) for (const k in ex) {
+      const sz = extra[k], val = p[k] ?? 0; const arr = ex[k];
+      if (val instanceof Float32Array && val.length === n * sz) { arr.set(val, vo * sz); continue; }   // per-vertex data
+      for (let q = 0; q < n; q++) for (let s = 0; s < sz; s++) arr[(vo + q) * sz + s] = Array.isArray(val) ? val[s] : val;
+    }
     const m = p.mat || 0, start = io;
     if (g.index) { const a = g.index.array; for (let k = 0; k < a.length; k++) idx[io++] = a[k] + vo; }
     else for (let k = 0; k < n; k++) idx[io++] = vo + k;
@@ -86,6 +90,63 @@ function lathe(profile, seg = 16) { return new THREE.LatheGeometry(profile.map(p
 // sphere squashed into an ellipsoid
 function ell(rx, ry, rz, ws = 12, hs = 9) { return sph(1, ws, hs).scale(rx, ry, rz); }
 
+// ---------- [gfx] baked ambient occlusion (build time, cached per model type) ----------
+// Each part is approximated by an ellipsoid (PCA of its vertices). A vertex is occluded by the parts that a few
+// points pushed out along its normal fall inside -> dark creases where limbs meet bodies, spike bases, under pauldrons.
+// Plus a soft "sky" term (undersides darker). Writes p.vcol (linear rgb) for mergeParts.
+const _c1 = new THREE.Color(), _gray = new THREE.Color();
+function partEllipsoid(g) {
+  const p = g.attributes.position.array, n = p.length / 3;
+  let cx = 0, cy = 0, cz = 0;
+  for (let i = 0; i < n; i++) { cx += p[i * 3]; cy += p[i * 3 + 1]; cz += p[i * 3 + 2]; }
+  cx /= n; cy /= n; cz /= n;
+  const C = [0, 0, 0, 0, 0, 0, 0, 0, 0];
+  for (let i = 0; i < n; i++) { const d = [p[i * 3] - cx, p[i * 3 + 1] - cy, p[i * 3 + 2] - cz]; for (let a = 0; a < 3; a++) for (let b = 0; b < 3; b++) C[a * 3 + b] += d[a] * d[b] / n; }
+  // Jacobi eigen decomposition (3x3 symmetric)
+  const A = C.slice(), V = [1, 0, 0, 0, 1, 0, 0, 0, 1];
+  for (let sweep = 0; sweep < 8; sweep++) for (const [pp, q] of [[0, 1], [0, 2], [1, 2]]) {
+    const apq = A[pp * 3 + q]; if (Math.abs(apq) < 1e-12) continue;
+    const th = (A[q * 3 + q] - A[pp * 3 + pp]) / (2 * apq), t = Math.sign(th || 1) / (Math.abs(th) + Math.sqrt(th * th + 1)), c = 1 / Math.sqrt(t * t + 1), s = t * c;
+    for (let k = 0; k < 3; k++) { const akp = A[k * 3 + pp], akq = A[k * 3 + q]; A[k * 3 + pp] = c * akp - s * akq; A[k * 3 + q] = s * akp + c * akq; }
+    for (let k = 0; k < 3; k++) { const apk = A[pp * 3 + k], aqk = A[q * 3 + k]; A[pp * 3 + k] = c * apk - s * aqk; A[q * 3 + k] = s * apk + c * aqk; }
+    for (let k = 0; k < 3; k++) { const vkp = V[k * 3 + pp], vkq = V[k * 3 + q]; V[k * 3 + pp] = c * vkp - s * vkq; V[k * 3 + q] = s * vkp + c * vkq; }
+  }
+  // surface points of a solid -> var = r^2/3 ; slightly shrunk so touching parts don't over-darken
+  const ax = [0, 1, 2].map(k => ({ v: [V[k], V[3 + k], V[6 + k]], r: Math.max(0.004, Math.sqrt(Math.max(0, A[k * 4]) * 3) * 0.92) }));
+  return { c: [cx, cy, cz], ax };
+}
+function bakeAO(parts, o = {}) {
+  const E = parts.map(p => (p.glow > 0.5 || p.noOcc) ? null : partEllipsoid(p.geo));
+  const reach = o.reach || 0.06, steps = [0.25, 0.6, 1.0], desat = o.desat ?? 0.12;
+  parts.forEach((p, pi) => {
+    const g = p.geo, pos = g.attributes.position.array, nor = g.attributes.normal.array, n = pos.length / 3;
+    const col = new Float32Array(n * 3);
+    _c1.set(p.color ?? '#ffffff'); if (p.colorLinear) _c1.copy(p.colorLinear);
+    if (!(p.glow > 0)) { const l = _c1.r * 0.3 + _c1.g * 0.55 + _c1.b * 0.15; _c1.lerp(_gray.setRGB(l, l, l), desat); }
+    for (let i = 0; i < n; i++) {
+      const px = pos[i * 3], py = pos[i * 3 + 1], pz = pos[i * 3 + 2], nx = nor[i * 3], ny = nor[i * 3 + 1], nz = nor[i * 3 + 2];
+      let occ = 0;
+      for (const d of steps) {
+        const qx = px + nx * reach * d, qy = py + ny * reach * d, qz = pz + nz * reach * d;
+        for (let j = 0; j < E.length; j++) {
+          const e = E[j]; if (!e || j === pi) continue;
+          const dx = qx - e.c[0], dy = qy - e.c[1], dz = qz - e.c[2];
+          let m = 0;
+          for (const a of e.ax) { const t = (dx * a.v[0] + dy * a.v[1] + dz * a.v[2]) / a.r; m += t * t; if (m > 1.6) break; }
+          if (m < 1.6) occ += (1 - Math.max(0, m - 0.6)) / steps.length;
+        }
+      }
+      let ao = 1 / (1 + occ * 1.6);
+      ao *= 0.72 + 0.28 * Math.min(1, Math.max(0, ny * 0.6 + 0.6));          // sky visibility: undersides darker
+      if (p.glow > 0) ao = 1;
+      ao = Math.max(ao, 0.25);
+      col[i * 3] = _c1.r * ao; col[i * 3 + 1] = _c1.g * ao; col[i * 3 + 2] = _c1.b * ao;
+    }
+    p.vcol = col;
+  });
+  return parts;
+}
+
 // =====================================================================================
 // materials (shared, cached; never disposed per-instance)
 // =====================================================================================
@@ -103,24 +164,44 @@ const METALS = {
   bone: { color: '#d9ceb2', rough: 0.6, metal: 0 },
   ember: { color: '#5a3328', rough: 0.4, metal: 0.8 },
 };
+// [gfx] PBR steel: brushed/scratched normal map + roughness map (smudges, scratches, pits) + polished edge bevels
+// (blade vertex colour 1.0 = edge strip -> lower roughness, "edge wear"); reflects scene.environment (sky).
+const N_STEEL = new THREE.Vector2(0.45, 0.45);
+function steelMaps(m, normalK = 1) {
+  m.normalMap = tex('ch_steel_n'); m.normalScale = N_STEEL.clone().multiplyScalar(normalK);
+  m.roughnessMap = tex('ch_steel_r');
+  return m;
+}
+function edgeWear(m) {   // polished edges / duller flats from the blade's vertex colour
+  m.onBeforeCompile = (sh) => {
+    sh.fragmentShader = sh.fragmentShader.replace('#include <roughnessmap_fragment>', `#include <roughnessmap_fragment>
+#ifdef USE_COLOR
+  float edgeK = smoothstep(0.92, 1.0, vColor.r);
+  roughnessFactor = mix(roughnessFactor, roughnessFactor * 0.45, edgeK);
+#endif`);
+  };
+  m.customProgramCacheKey = () => 'ss27blade';
+  return m;
+}
 function bladeMat(metal, rarity, polish = 0) {
   const M = METALS[metal] || METALS.steel;
   return mat(`blade|${metal}|${rarity}|${polish}`, () => {
     const r = RARITY_IDX[rarity] || 0;
     const m = new THREE.MeshStandardMaterial({
-      color: M.color, metalness: M.metal, roughness: clamp(M.rough - r * 0.03 - polish * 0.05, 0.08, 1),
-      map: tex('steel'), roughnessMap: tex('steel', { srgb: false }), vertexColors: true, envMapIntensity: 1.25,
+      color: M.color, metalness: M.metal, roughness: clamp((M.rough - r * 0.03 - polish * 0.05) * 1.55, 0.12, 1),
+      map: tex('steel'), vertexColors: true, envMapIntensity: 1.35,
     });
-    return m;
+    return edgeWear(steelMaps(m, M.metal > 0.5 ? 1 : 0.5));
   });
 }
 function fullerMat(metal, rarity, glow) {
   const M = METALS[metal] || METALS.steel;
   return mat(`fuller|${metal}|${rarity}|${glow || ''}`, () => {
     const m = new THREE.MeshStandardMaterial({
-      color: new THREE.Color(M.color).multiplyScalar(0.72), metalness: M.metal, roughness: clamp(M.rough + 0.08, 0, 1),
-      map: tex('steel'), envMapIntensity: 1.1,
+      color: new THREE.Color(M.color).multiplyScalar(0.72), metalness: M.metal, roughness: clamp((M.rough + 0.08) * 1.5, 0, 1),
+      map: tex('steel'), envMapIntensity: 1.2,
     });
+    steelMaps(m, 0.8);
     if (glow) { m.emissive = new THREE.Color(glow); m.emissiveIntensity = rarity === 'legendary' ? 2.2 : 1.8; m.emissiveMap = runeTex(rarity === 'legendary' ? 0.35 : 0.0); m.color.multiplyScalar(0.55); }
     return m;
   });
@@ -163,15 +244,18 @@ function tsukaTex() {             // diamond-wrapped grip (silk over ray-skin)
 }
 function fitMat(metal) {        // guard / pommel metal
   const M = METALS[metal] || METALS.iron;
-  return mat(`fit|${metal}`, () => new THREE.MeshStandardMaterial({ color: M.color, metalness: M.metal, roughness: M.rough + 0.05, map: tex('steel'), envMapIntensity: 1.2 }));
+  return mat(`fit|${metal}`, () => steelMaps(new THREE.MeshStandardMaterial({ color: M.color, metalness: M.metal, roughness: clamp((M.rough + 0.05) * 1.6, 0.15, 1), map: tex('steel'), envMapIntensity: 1.25 }), 0.5));
 }
 function gripMat(kind, color) {
   return mat(`grip|${kind}|${color}`, () => {
-    const t = kind === 'wood' ? tex('wood', { repeat: [1, 1] }) : kind === 'tsuka' ? tsukaTex() : kind === 'cloth' ? tex('leather', { repeat: [2, 1.4] }) : tex('leather', { repeat: [1, 0.8] });
-    return new THREE.MeshStandardMaterial({ color, map: t, roughness: kind === 'wood' ? 0.6 : 0.8, metalness: 0 });
+    const rep = kind === 'wood' ? [1, 1] : kind === 'cloth' ? [2, 1.4] : [1, 0.8];
+    const t = kind === 'wood' ? tex('wood', { repeat: rep }) : kind === 'tsuka' ? tsukaTex() : tex('leather', { repeat: rep });
+    const m = new THREE.MeshStandardMaterial({ color, map: t, roughness: kind === 'wood' ? 0.62 : kind === 'cloth' ? 0.92 : 0.72, metalness: 0 });
+    if (kind !== 'tsuka') { m.normalMap = tex(kind === 'wood' ? 'ch_wood_n' : 'ch_leather_n', { repeat: rep }); m.normalScale = new THREE.Vector2(1, 1); }
+    return m;
   });
 }
-function woodMat(color = '#a77a4c') { return mat(`wood|${color}`, () => new THREE.MeshStandardMaterial({ color, map: tex('wood'), roughness: 0.62, metalness: 0 })); }
+function woodMat(color = '#a77a4c') { return mat(`wood|${color}`, () => new THREE.MeshStandardMaterial({ color, map: tex('wood'), normalMap: tex('ch_wood_n'), normalScale: new THREE.Vector2(0.8, 0.8), roughness: 0.66, metalness: 0 })); }
 function gemMat(color) { return mat(`gem|${color}`, () => new THREE.MeshStandardMaterial({ color, emissive: color, emissiveIntensity: 1.2, roughness: 0.08, metalness: 0.2 })); }
 
 // =====================================================================================
@@ -253,7 +337,9 @@ function extrudeShape(pts, depth, bevel = 0.003, curveSeg = 6) {
   for (let i = 1; i < pts.length; i++) { const p = pts[i]; if (p.length === 4) sh.quadraticCurveTo(p[0], p[1], p[2], p[3]); else sh.lineTo(p[0], p[1]); }
   sh.closePath();
   const g = new THREE.ExtrudeGeometry(sh, { depth, bevelEnabled: bevel > 0, bevelThickness: bevel, bevelSize: bevel, bevelSegments: 2, curveSegments: curveSeg });
-  g.translate(0, 0, -depth / 2); return g;
+  g.translate(0, 0, -depth / 2);
+  const uv = g.attributes.uv; for (let i = 0; i < uv.count; i++) uv.setXY(i, uv.getX(i) * 9, uv.getY(i) * 9);   // [gfx] metre UVs -> ~11 cm tiles
+  return g;
 }
 
 const TYPE_DEFAULTS = {
@@ -308,7 +394,7 @@ export function buildWeapon(itemDef = {}, opts = {}) {
     const w1 = lathe([[shaftR + 0.003, -0.08], [shaftR + 0.0045, -0.07], [shaftR + 0.0045, 0.08], [shaftR + 0.003, 0.09]], 12);
     wraps.push({ geo: w1 });
     if (type === 'spear') wraps.push({ geo: lathe([[shaftR + 0.003, -0.55], [shaftR + 0.0045, -0.54], [shaftR + 0.0045, -0.36], [shaftR + 0.003, -0.35]], 12) });
-    add(mergeParts(wraps), gripMat('leather', look.gripColor));
+    add(mergeParts(wraps), gripMat('leather', look.gripColor)).userData.noShadow = true;
     // metal bands / butt
     fitParts.push({ geo: lathe([[shaftR * 1.15, bottom - 0.002], [shaftR * 1.25, bottom + 0.01], [shaftR * 1.2, bottom + 0.035], [shaftR * 1.05, bottom + 0.04]], 12) });
     if (type === 'spear') {
@@ -361,7 +447,7 @@ export function buildWeapon(itemDef = {}, opts = {}) {
     if (type === 'katana') {        // diamond-wrapped tsuka: oval section
       gripG.scale(0.85, 1, 1.12);
     }
-    add(gripG, gripMat(type === 'katana' && !itemDef.look?.gripKind ? 'tsuka' : look.gripKind, look.gripColor));
+    add(gripG, gripMat(type === 'katana' && !itemDef.look?.gripKind ? 'tsuka' : look.gripKind, look.gripColor)).userData.noShadow = true;   // [gfx] hidden in the fist
     // guard
     const gd = look.guard;
     const wBase = look.width / 2;
@@ -431,9 +517,9 @@ export function buildWeapon(itemDef = {}, opts = {}) {
       fitParts.push({ geo: X(cyl(0.014, 0.012, 0.03, 10), [0, -gl * 0.42, 0]) }); // mid grip ring (parrying hook ring)
       for (const s of [-1, 1]) fitParts.push({ geo: X(extrudeShape([[0, 0], [0.028, 0.018, 0.012, 0.045], [0.0, 0.03]], 0.008, 0.002), [s * W * 1.0, 0.13, 0], [0, 0, 0], [s, 1, 1]) }); // parrying lugs
     }
-    if (gemGeo) add(gemGeo, gemMat(accent || '#88ccff'));
+    if (gemGeo) add(gemGeo, gemMat(accent || '#88ccff')).userData.noShadow = true;
     // accent ring under guard (uncommon+)
-    if (accent && type !== 'katana') { const ring = X(cyl(gr * 1.18, gr * 1.18, 0.008, 14), [0, -0.012, 0]); add(ring, mat('accent|' + accent, () => new THREE.MeshStandardMaterial({ color: accent, metalness: 0.7, roughness: 0.3, emissive: accent, emissiveIntensity: RARITY_IDX[rarity] >= 3 ? 0.5 : 0.08 }))); }
+    if (accent && type !== 'katana') { const ring = X(cyl(gr * 1.18, gr * 1.18, 0.008, 14), [0, -0.012, 0]); add(ring, mat('accent|' + accent, () => new THREE.MeshStandardMaterial({ color: accent, metalness: 0.7, roughness: 0.3, emissive: accent, emissiveIntensity: RARITY_IDX[rarity] >= 3 ? 0.5 : 0.08 }))).userData.noShadow = true; }
     const st = bgeo.userData.stations, last = st[st.length - 1];
     base.set(0, bladeY + 0.02, 0); tip.set(last.cx, bladeY + L, 0);
     if (type === 'greatsword') secondGrip = new V3(0, -gl * 0.72, 0);
@@ -450,7 +536,9 @@ export function buildWeapon(itemDef = {}, opts = {}) {
     const aura = add(both, mat('aura|' + glow, () => new THREE.MeshBasicMaterial({ color: glow, map: auraTex(), transparent: true, opacity: 0.35, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide, toneMapped: false })));
     aura.renderOrder = 2; aura.userData.aura = true;
   }
-  group.traverse(o => { if (o.isMesh) { o.castShadow = false; o.receiveShadow = false; } });
+  // [gfx] shadows: blade / fittings / haft cast (gem, accent ring, aura don't — too small, saves shadow draw calls)
+  const castOn = opts.shadow !== false;
+  group.traverse(o => { if (o.isMesh) { const small = o.userData.aura || o.userData.noShadow; o.castShadow = castOn && !small; o.receiveShadow = true; o.userData.castShadow = o.castShadow; o.userData.receiveShadow = true; } });
   const length = tip.length();
   return {
     group, gripOffset: new V3(0, 0, 0), secondGrip, base, tip, hitBase: hitBase || base.clone(), length, type, rarity,
@@ -473,40 +561,137 @@ function auraTex() {
 // CREATURE RIGS — rigid-skinned SkinnedMesh (1 draw call per creature), procedural animation
 // Convention: creature faces +Z, stands on y=0 at its root's origin. Left side = +X.
 // =====================================================================================
-function creatureMat(map = 'detail') {
-  const m = new THREE.MeshStandardMaterial({ vertexColors: true, map: tex(map, { srgb: false }), roughness: 1, metalness: 0, envMapIntensity: 0.9, emissive: '#000000' });
+// [gfx] Surface types for creature / NPC / avatar parts (one material, one draw call per model):
+// triplanar detail heights from ch_detail.jpg (R fur strands, G scales/cells, B fibres) in bind-pose space,
+// derivative bump mapping (no tangents needed), albedo + roughness variation per surface. Params:
+//   chan: rgb weights picking the height channel, f: frequency (1/m), amp: bump depth (m), alb: albedo variation,
+//   rv: roughness variation, weave: 1 = procedural cloth weave on top.
+const SURF_LIST = ['none', 'skin', 'fur', 'scale', 'bark', 'cloth', 'metal', 'rock', 'moss', 'leather', 'chitin', 'ice', 'bone', 'mail', 'hair', 'wood', 'leaf'];
+const SURF = Object.fromEntries(SURF_LIST.map((n, i) => [n, i]));
+const SURF_P = {
+  none: { chan: [0, 0, 0], f: 1, amp: 0, alb: 0, rv: 0 },
+  skin: { chan: [0, 0, 1], f: 11, amp: 0.0006, alb: 0.12, rv: 0.1 },
+  fur: { chan: [1, 0, 0], f: 6.5, amp: 0.005, alb: 0.6, rv: 0.1 },
+  scale: { chan: [0, 1, 0], f: 9, amp: 0.0022, alb: 0.38, rv: 0.25 },
+  bark: { chan: [0, 0, 1], f: 2.6, amp: 0.009, alb: 0.6, rv: 0.1 },
+  cloth: { chan: [0, 0, 1], f: 5, amp: 0.0006, alb: 0.18, rv: 0.05, weave: 1 },
+  metal: { chan: [1, 0, 0], f: 3.5, amp: 0.0009, alb: 0.16, rv: 0.5 },
+  rock: { chan: [0, 1, 0.5], f: 2.4, amp: 0.012, alb: 0.5, rv: 0.1 },
+  moss: { chan: [1, 0, 0.4], f: 12, amp: 0.0025, alb: 0.5, rv: 0.05 },
+  leather: { chan: [0, 0.3, 0.7], f: 9, amp: 0.0012, alb: 0.25, rv: 0.25 },
+  chitin: { chan: [0, 1, 0], f: 2.2, amp: 0.002, alb: 0.25, rv: 0.4 },
+  ice: { chan: [0, 0.6, 0.4], f: 1.6, amp: 0.003, alb: 0.12, rv: 0.6 },
+  bone: { chan: [0, 0, 1], f: 7, amp: 0.0012, alb: 0.2, rv: 0.15 },
+  mail: { chan: [0, 1, 0], f: 55, amp: 0.0012, alb: 0.45, rv: 0.3 },
+  hair: { chan: [1, 0, 0], f: 14, amp: 0.0015, alb: 0.45, rv: 0.15 },
+  wood: { chan: [0, 0, 1], f: 5, amp: 0.002, alb: 0.4, rv: 0.1 },
+  leaf: { chan: [0, 0.5, 0.5], f: 7, amp: 0.0012, alb: 0.3, rv: 0.1 },
+};
+const SURF_U = { a: SURF_LIST.map(n => new THREE.Vector4(...SURF_P[n].chan, SURF_P[n].f)), b: SURF_LIST.map(n => new THREE.Vector4(SURF_P[n].amp, SURF_P[n].alb, SURF_P[n].rv, SURF_P[n].weave || 0)) };
+function surfId(x) { return typeof x === 'number' ? x : (SURF[x] ?? SURF.skin); }
+let _detTex = null;
+function detailTex() {
+  if (!_detTex) { _detTex = tex('ch_detail', { srgb: false }); }
+  return _detTex;
+}
+function creatureMat(detK = 1) {
+  const m = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 1, metalness: 0, envMapIntensity: 1.0, emissive: '#000000' });
+  const det = detailTex();
   m.onBeforeCompile = (sh) => {
-    sh.vertexShader = sh.vertexShader.replace('#include <common>', '#include <common>\nattribute float glow; attribute vec2 pbr; varying float vGlow; varying vec2 vPbr;')
-      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvGlow = glow; vPbr = pbr;');
-    sh.fragmentShader = sh.fragmentShader.replace('#include <common>', '#include <common>\nvarying float vGlow; varying vec2 vPbr;')
-      .replace('#include <map_fragment>', '#ifdef USE_MAP\n diffuseColor.rgb *= 0.5 + texture2D(map, vMapUv).r;\n#endif')
-      .replace('#include <roughnessmap_fragment>', 'float roughnessFactor = vPbr.x;')
+    sh.uniforms.detMap = { value: det };
+    sh.uniforms.surfA = { value: SURF_U.a }; sh.uniforms.surfB = { value: SURF_U.b }; sh.uniforms.detK = { value: detK };
+    sh.vertexShader = sh.vertexShader.replace('#include <common>', `#include <common>
+attribute float glow; attribute vec2 pbr; attribute float surf;
+uniform vec4 surfA[${SURF_LIST.length}]; uniform vec4 surfB[${SURF_LIST.length}]; uniform float detK;
+varying float vGlow; varying vec2 vPbr; varying vec3 vObjP; varying vec3 vObjN; varying vec4 vSA; varying vec4 vSB;`)
+      .replace('#include <begin_vertex>', `#include <begin_vertex>
+vGlow = glow; vPbr = pbr; int si = int(surf + 0.5); vSA = surfA[si]; vSB = surfB[si];
+vObjP = position * vSA.w * detK; vObjN = normal;`);
+    sh.fragmentShader = sh.fragmentShader.replace('#include <common>', `#include <common>
+uniform sampler2D detMap;
+varying float vGlow; varying vec2 vPbr; varying vec3 vObjP; varying vec3 vObjN; varying vec4 vSA; varying vec4 vSB;
+float detH;
+vec3 detBump(vec3 pos, vec3 n, float h, float k) {
+  vec3 dpdx = dFdx(pos), dpdy = dFdy(pos);
+  float dhx = dFdx(h) * k, dhy = dFdy(h) * k;
+  vec3 r1 = cross(dpdy, n), r2 = cross(n, dpdx);
+  float det = dot(dpdx, r1);
+  vec3 g = sign(det) * (dhx * r1 + dhy * r2);
+  return normalize(abs(det) * n - g);
+}`)
+      .replace('#include <map_fragment>', `
+  detH = 0.5;
+  if (vSB.x > 0.0) {
+    vec3 tw = pow(abs(normalize(vObjN)), vec3(4.0)); tw /= (tw.x + tw.y + tw.z);
+    vec3 s = texture2D(detMap, vObjP.zy).rgb * tw.x + texture2D(detMap, vObjP.xz).rgb * tw.y + texture2D(detMap, vObjP.xy).rgb * tw.z;
+    detH = dot(s, vSA.xyz) / max(0.001, vSA.x + vSA.y + vSA.z);
+    if (vSB.w > 0.5) { vec3 q = vObjP * 18.0; float wv = (sin(q.x + q.z) * sin(q.y * 1.02) * 0.5 + 0.5); detH = mix(detH, wv, 0.6); }
+    diffuseColor.rgb *= clamp(1.0 + vSB.y * (detH - 0.5) * 2.0, 0.25, 1.6);
+  }`)
+      .replace('#include <roughnessmap_fragment>', 'float roughnessFactor = clamp(vPbr.x + vSB.z * (0.5 - detH) * 0.6, 0.04, 1.0);')
       .replace('#include <metalnessmap_fragment>', 'float metalnessFactor = vPbr.y;')
+      .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
+  if (vSB.x > 0.0) normal = detBump(-vViewPosition, normal, detH, vSB.x);`)
       .replace('#include <emissivemap_fragment>', '#include <emissivemap_fragment>\n totalEmissiveRadiance += vColor.rgb * vGlow;');
   };
-  m.customProgramCacheKey = () => 'creature';
+  m.customProgramCacheKey = () => 'ss27creature2';
   return m;
 }
+function shadowFlags(o, cast = true, recv = true) { o.castShadow = cast; o.receiveShadow = recv; o.userData.castShadow = cast; o.userData.receiveShadow = recv; }
+const GEO_CACHE = new Map();   // [gfx] merged + AO-baked creature geometry per model type (shared by all instances)
 class Rig {
-  constructor() { this.bones = []; this.by = {}; this.parts = []; this.caps = []; this.wpn = null; }
+  constructor() { this.bones = []; this.by = {}; this.parts = []; this.caps = []; this.wpn = null; this.surfMap = {}; this.defSurf = 'skin'; }
   bone(name, parent, x, y, z) { const b = new THREE.Bone(); b.name = name; b.position.set(x, y, z); if (parent) this.by[parent].add(b); this.bones.push(b); this.by[name] = b; return b; }
-  // geo in the bone's local rest frame
-  add(bone, geo, color, o = {}) { this.parts.push({ bone, geo, color, glow: o.glow || 0, pbr: [o.rough ?? 0.85, o.metal ?? 0] }); return geo; }
+  surfs(map, def) { Object.assign(this.surfMap, map); if (def) this.defSurf = def; return this; }
+  // geo in the bone's local rest frame. o: {glow, rough, metal, surf, joint:{dir,len,r,child} | jointHalf:true}
+  add(bone, geo, color, o = {}) {
+    const surf = o.surf ?? ((o.glow || 0) >= 1.5 ? 'none' : this.surfMap[color] ?? ((o.metal ?? 0) > 0.5 ? 'metal' : this.defSurf));
+    this.parts.push({ bone, geo, color, glow: o.glow || 0, pbr: [o.rough ?? 0.85, o.metal ?? 0], surf: surfId(surf), joint: o.joint, jointHalf: o.jointHalf });
+    return geo;
+  }
   cap(bone, a, b, r, part = 'body') { this.caps.push({ bone, a: new V3(...a), b: new V3(...b), r, part }); }
   weapon(bone, base, tip) { this.wpn = { bone, base: new V3(...base), tip: new V3(...tip) }; }
-  build(map) {
+  build(map, key) {
     const root = this.bones[0], holder = new THREE.Group(); holder.add(root); holder.updateMatrixWorld(true);
-    const parts = this.parts.map(p => {
-      const b = this.by[p.bone]; if (!b) throw new Error('rig: no bone ' + p.bone);
-      p.geo.applyMatrix4(b.matrixWorld);
-      return { geo: p.geo, color: p.color, glow: p.glow, pbr: p.pbr, skinIndex: [this.bones.indexOf(b), 0, 0, 0], skinWeight: [1, 0, 0, 0] };
-    });
-    const geo = mergeParts(parts, { colors: true, extra: { glow: 1, pbr: 2, skinIndex: 4, skinWeight: 4 } });
-    geo.clearGroups(); parts.forEach(p => p.geo.dispose());
-    geo.boundingSphere.radius *= 1.6;
-    const mesh = new THREE.SkinnedMesh(geo, creatureMat(map));
+    let geo = key ? GEO_CACHE.get(key) : null;
+    if (geo) this.parts.forEach(p => p.geo.dispose());
+    else {
+      const bi = (b) => this.bones.indexOf(b);
+      const parts = this.parts.map(p => {
+        const b = this.by[p.bone]; if (!b) throw new Error('rig: no bone ' + p.bone);
+        const n = p.geo.attributes.position.count, own = bi(b);
+        let si = [own, 0, 0, 0], sw = [1, 0, 0, 0];
+        // smooth skinning at joints: blend toward the parent bone near the segment start, toward the child near its end
+        if ((p.joint || p.jointHalf) && b.parent && b.parent.isBone) {
+          const par = bi(b.parent), ch = p.joint?.child ? bi(this.by[p.joint.child]) : -1;
+          const SI = new Float32Array(n * 4), SW = new Float32Array(n * 4), pos = p.geo.attributes.position;
+          const d = p.joint?.dir || [0, -1, 0], L = p.joint?.len || 0, r = p.joint?.r || 0.05, W = p.joint?.w ?? 0.35;
+          for (let i = 0; i < n; i++) {
+            let wp = 0.5, wc = 0;
+            if (!p.jointHalf) {
+              const t = pos.getX(i) * d[0] + pos.getY(i) * d[1] + pos.getZ(i) * d[2];
+              wp = W * (1 - smooth(0, r, t));
+              if (ch >= 0 && L > 0) wc = W * smooth(L - r, L, t);
+            }
+            SI[i * 4] = own; SI[i * 4 + 1] = par; SI[i * 4 + 2] = ch >= 0 ? ch : 0;
+            SW[i * 4] = 1 - wp - wc; SW[i * 4 + 1] = wp; SW[i * 4 + 2] = wc;
+          }
+          si = SI; sw = SW;
+        }
+        p.geo.applyMatrix4(b.matrixWorld);
+        return { geo: p.geo, color: p.color, glow: p.glow, pbr: p.pbr, surf: p.surf, skinIndex: si, skinWeight: sw };
+      });
+      bakeAO(parts, { reach: this.aoReach || 0.07 });
+      geo = mergeParts(parts, { colors: true, extra: { glow: 1, pbr: 2, surf: 1, skinIndex: 4, skinWeight: 4 } });
+      geo.clearGroups(); parts.forEach(p => p.geo.dispose());
+      geo.boundingSphere.radius *= 1.6;
+      geo.userData.shared = !!key;
+      if (key) GEO_CACHE.set(key, geo);
+    }
+    const mesh = new THREE.SkinnedMesh(geo, creatureMat(this.detK || 1));
     holder.remove(root); mesh.add(root); mesh.updateMatrixWorld(true);
     mesh.bind(new THREE.Skeleton(this.bones));
+    shadowFlags(mesh);
     return mesh;
   }
 }
@@ -535,17 +720,24 @@ function humanoid(R, P) {
   return { S, hipH, thigh, shin, arm: (P.arm ?? 0.3) * S, fore: (P.fore ?? 0.27) * S };
 }
 // generic limbs for humanoids
+// [gfx] limb segment with 4 rings + smooth joint skinning (start blends to the parent bone, end to the child)
+function jseg(a, b, r1, r2, n, child, w) {
+  const g = new THREE.CylinderGeometry(r2, r1, 1, n, 4, true); between(g, a, b);
+  const d = new V3(b[0] - a[0], b[1] - a[1], b[2] - a[2]), L = d.length(); d.normalize();
+  return { geo: g, joint: { dir: [d.x, d.y, d.z], len: L, r: Math.min(L * 0.45, Math.max(r1, r2) * 2.2), child, w } };
+}
 function humanLimbs(R, H, c, o = {}) {
   const S = H.S;
+  const J = (bone, j, color, extra = {}) => R.add(bone, j.geo, color, Object.assign({ joint: j.joint }, extra));
   for (const sd of ['L', 'R']) {
     const s = sd === 'L' ? 1 : -1;
-    R.add('th' + sd, seg([0, 0, 0], [0, -H.thigh, 0], (o.thighR ?? 0.075) * S, (o.kneeR ?? 0.055) * S), c.leg);
-    R.add('sh' + sd, seg([0, 0, 0], [0, -H.shin, 0], (o.kneeR ?? 0.055) * S, (o.ankleR ?? 0.04) * S), c.leg2 || c.leg);
+    J('th' + sd, jseg([0, 0, 0], [0, -H.thigh, 0], (o.thighR ?? 0.075) * S, (o.kneeR ?? 0.055) * S, 10, 'sh' + sd, 0.3), c.leg);
+    J('sh' + sd, jseg([0, 0, 0], [0, -H.shin, 0], (o.kneeR ?? 0.055) * S, (o.ankleR ?? 0.04) * S, 10, 'ft' + sd), c.leg2 || c.leg);
     R.add('sh' + sd, ball([0, 0, 0], (o.kneeR ?? 0.055) * S * 1.05), c.leg2 || c.leg);
     R.add('ft' + sd, blk([0, 0.02 * S, 0.05 * S], 0.09 * S * (o.footW ?? 1), 0.06 * S, 0.2 * S * (o.footL ?? 1)), c.foot || c.leg);
-    R.add('ua' + sd, seg([0, 0, 0], [0, -H.arm, 0], (o.armR ?? 0.055) * S, (o.elbowR ?? 0.045) * S), c.arm);
+    J('ua' + sd, jseg([0, 0, 0], [0, -H.arm, 0], (o.armR ?? 0.055) * S, (o.elbowR ?? 0.045) * S, 10, 'fa' + sd, 0.25), c.arm);
     R.add('ua' + sd, ball([0, 0, 0], (o.armR ?? 0.055) * S * 1.15), c.shoulder || c.arm);
-    R.add('fa' + sd, seg([0, 0, 0], [0, -H.fore, 0], (o.elbowR ?? 0.045) * S, (o.wristR ?? 0.035) * S), c.fore || c.arm);
+    J('fa' + sd, jseg([0, 0, 0], [0, -H.fore, 0], (o.elbowR ?? 0.045) * S, (o.wristR ?? 0.035) * S, 10, 'hand' + sd), c.fore || c.arm);
     if (!o.noHands) R.add('hand' + sd, ball([0, -0.04 * S, 0.01 * S], 0.045 * S * (o.handS ?? 1), 0.9, 1.2, 0.8), c.hand || c.arm);
     R.cap('th' + sd, [0, 0, 0], [0, -H.thigh, 0], (o.thighR ?? 0.075) * S + 0.02, 'leg');
     R.cap('sh' + sd, [0, 0, 0], [0, -H.shin, 0], (o.kneeR ?? 0.055) * S + 0.02, 'leg');
@@ -576,9 +768,9 @@ function quadLegs(R, Q, c, o = {}) {
   for (const sd of ['L', 'R']) for (const fb of ['F', 'B']) {
     const sh = R.by['sh' + fb + sd].position, ft = R.by['ft' + fb + sd].position;
     const r1 = (fb === 'F' ? o.frontR : o.backR) ?? 0.09;
-    R.add('th' + fb + sd, seg([0, 0.04, 0], [sh.x, sh.y, sh.z], r1 * 1.25, r1 * 0.7), c.leg);
+    { const j = jseg([0, 0.04, 0], [sh.x, sh.y, sh.z], r1 * 1.25, r1 * 0.7, 10, 'sh' + fb + sd, 0.3); R.add('th' + fb + sd, j.geo, c.leg, { joint: j.joint }); }
     R.add('th' + fb + sd, ball([0, 0.02, 0], r1 * 1.3, 1, 1.2, 1.3), c.leg);
-    R.add('sh' + fb + sd, seg([0, 0, 0], [ft.x, ft.y, ft.z], r1 * 0.72, r1 * 0.45), c.leg2 || c.leg);
+    { const j = jseg([0, 0, 0], [ft.x, ft.y, ft.z], r1 * 0.72, r1 * 0.45, 9, 'ft' + fb + sd); R.add('sh' + fb + sd, j.geo, c.leg2 || c.leg, { joint: j.joint }); }
     R.add('sh' + fb + sd, ball([0, 0, 0], r1 * 0.78), c.leg2 || c.leg);
     R.add('ft' + fb + sd, ball([0, 0.02, 0.03], r1 * 0.6, 1, 0.6, 1.4), c.foot || c.leg2 || c.leg);
     if (o.claws) for (const k of [-1, 0, 1]) R.add('ft' + fb + sd, spike([k * r1 * 0.35, 0.0, r1 * 0.7], [Math.PI / 2, 0, 0], r1 * 0.12, r1 * 0.5, 5), o.claws);
@@ -778,7 +970,7 @@ function poseInsect(B, a, t, P, st) {
 
 // creature wrapper: handles animation state, blending, flash, capsules, weapon segment
 function makeCreature(typeId, R, P) {
-  const mesh = R.build(P.map);
+  const mesh = R.build(P.map, P.cacheKey ?? typeId);
   const root = new THREE.Group(); root.name = 'enemy:' + typeId; root.add(mesh);
   const B = R.by, bones = R.bones;
   const rest = bones.map(b => b.position.clone());
@@ -817,7 +1009,7 @@ function makeCreature(typeId, R, P) {
         B.head.rotation.y += clamp(Math.atan2(l.x, l.z), -0.9, 0.9) * 0.8;
       }
       if (st.blend < 1) {
-        st.blend = Math.min(1, st.blend + dt / 0.16); const k = ease(st.blend);
+        st.blend = Math.min(1, st.blend + dt / (st.anim === 'hit' ? 0.1 : 0.22)); const k = ease(st.blend);   // [gfx] softer cross-fades
         for (let i = 0; i < bones.length; i++) { _tq.copy(bones[i].quaternion); bones[i].quaternion.slerpQuaternions(snap[i], _tq, k); bones[i].position.lerpVectors(snapP[i], bones[i].position, k); }
       }
       if (st.flash > 0) { st.flash = Math.max(0, st.flash - dt * 5); mat.emissive.setRGB(st.flash * 0.9, st.flash * 0.75, st.flash * 0.6); }
@@ -828,7 +1020,7 @@ function makeCreature(typeId, R, P) {
       for (const c of caps) { const m = B[c.def.bone].matrixWorld; c.a.copy(c.def.a).applyMatrix4(m); c.b.copy(c.def.b).applyMatrix4(m); }
       return caps;
     },
-    dispose() { mesh.geometry.dispose(); mat.dispose(); root.removeFromParent(); },
+    dispose() { if (!mesh.geometry.userData.shared) mesh.geometry.dispose(); mat.dispose(); root.removeFromParent(); },
   };
   self.update(0);
   return self;
@@ -842,6 +1034,7 @@ const ENEMY_BUILDERS = {};
 ENEMY_BUILDERS.mossling = () => {
   const R = new Rig(), c = { body: '#4f6b2a', moss: '#6f8f36', leaf: '#7fae3a', skin: '#5a7a34', dark: '#2a3a16', wood: '#6a4a2a', eye: '#ffe066' };
   const P = { S: 0.66, hipH: 0.6, torso: 0.2, neckY: 0.2, shoulder: 0.2, arm: 0.26, fore: 0.24, legW: 0.12 };
+  R.surfs({ [c.body]: 'moss', [c.moss]: 'moss', [c.leaf]: 'leaf', [c.skin]: 'bark', [c.dark]: 'bark', [c.wood]: 'wood', '#bcb8a0': 'bone' }, 'bark');
   const H = humanoid(R, P), S = H.S;
   humanLimbs(R, H, { leg: c.skin, arm: c.skin, foot: c.dark, hand: c.skin }, { thighR: 0.12, kneeR: 0.095, ankleR: 0.08, armR: 0.08, elbowR: 0.065, wristR: 0.06, handS: 1.5, footL: 1.3, footW: 1.5 });
   // pot-bellied mossy body
@@ -868,6 +1061,7 @@ ENEMY_BUILDERS.mossling = () => {
 };
 function wolf(typeId, c, o = {}) {
   const R = new Rig(), S = o.S || 1;
+  R.surfs({ [c.fur]: 'fur', [c.fur2]: 'fur', [c.belly]: 'fur', [c.dark]: 'skin', [c.claw]: 'chitin', [c.spike]: o.spikeGlow ? 'ice' : 'bark', '#f2ecd8': 'bone' }, 'fur');
   const Q = quadruped(R, { len: 1.1 * S, legH: 0.62 * S, hipW: 0.13 * S, neckF: 0.2 * S, neckUp: 0.12 * S, neckLen: 0.26 * S, headUp: 0.04 * S, tailSeg: 0.32 * S, frontLegH: 0.66 * S });
   quadLegs(R, Q, { leg: c.fur, leg2: c.fur2, foot: c.dark }, { frontR: 0.07 * S, backR: 0.08 * S, claws: c.claw });
   // body: deep chest, tucked belly
@@ -901,6 +1095,7 @@ ENEMY_BUILDERS.thornwolf = () => wolf('thornwolf', { fur: '#4a5040', fur2: '#6a6
 ENEMY_BUILDERS.frostfang = () => wolf('frostfang', { fur: '#c8d4e0', fur2: '#eef4fa', belly: '#ffffff', dark: '#3a4a5a', eye: '#6ad8ff', claw: '#a8d8f8', spike: '#9fe0ff' }, { S: 1.18, spikeS: 1.4, spikeGlow: 0.6, spikeRough: 0.1 });
 ENEMY_BUILDERS.bramblehog = () => {
   const R = new Rig(), S = 1, c = { hide: '#5a4030', hide2: '#7a5a40', dark: '#2a1c14', thorn: '#6a7a32', tusk: '#f0e8d0', eye: '#ff5a2a' };
+  R.surfs({ [c.hide]: 'fur', [c.hide2]: 'fur', [c.dark]: 'skin', [c.thorn]: 'bark', '#4a5a22': 'bark', '#4a6a2a': 'moss', [c.tusk]: 'bone', '#a07060': 'skin' }, 'fur');
   const Q = quadruped(R, { len: 1.0, legH: 0.45, hipW: 0.17, neckF: 0.12, neckUp: 0.02, neckLen: 0.2, headUp: -0.02, tailSeg: 0.12, frontLegH: 0.47, jawY: 0.08, jawZ: 0.06 });
   quadLegs(R, Q, { leg: c.hide, leg2: c.hide2, foot: c.dark }, { frontR: 0.08, backR: 0.09 });
   R.add('pelvis', ball([0, 0.06, 0.1], 0.3, 1, 0.95, 1.15), c.hide);
@@ -927,6 +1122,7 @@ ENEMY_BUILDERS.bramblehog = () => {
 };
 ENEMY_BUILDERS.ashcrawler = () => {
   const R = new Rig(), c = { shell: '#1c1616', shell2: '#2e2420', glow: '#ff6a1a', leg: '#241c1a', mand: '#3a2a20' };
+  R.surfs({ [c.shell]: 'chitin', [c.shell2]: 'chitin', [c.leg]: 'chitin', [c.mand]: 'chitin' }, 'chitin');
   R.bone('body', null, 0, 0.55, 0);
   R.bone('head', 'body', 0, 0.02, 0.62);
   R.bone('mandL', 'head', 0.1, -0.06, 0.2); R.bone('mandR', 'head', -0.1, -0.06, 0.2);
@@ -955,6 +1151,7 @@ ENEMY_BUILDERS.ashcrawler = () => {
 };
 ENEMY_BUILDERS.cinderimp = () => {
   const R = new Rig(), c = { skin: '#7a1e14', skin2: '#3a0e0a', horn: '#1a1412', glow: '#ffaa3a', wing: '#4a1410', blade: '#2a2224' };
+  R.surfs({ [c.skin]: 'scale', [c.skin2]: 'scale', [c.horn]: 'chitin', [c.wing]: 'skin', [c.blade]: 'ice' }, 'scale');
   const P = { S: 0.7, hipH: 0.86, torso: 0.22, shoulder: 0.17, arm: 0.3, fore: 0.28, legW: 0.09 };
   const H = humanoid(R, P), S = H.S;
   R.bone('wingL', 'chest', 0.08 * S, 0.12 * S, -0.1 * S); R.bone('wingR', 'chest', -0.08 * S, 0.12 * S, -0.1 * S);
@@ -994,6 +1191,7 @@ ENEMY_BUILDERS.cinderimp = () => {
 };
 ENEMY_BUILDERS.slagbrute = () => {
   const R = new Rig(), c = { rock: '#3a3230', rock2: '#55463e', glow: '#ff7a20', iron: '#2a2628' };
+  R.surfs({ [c.rock]: 'rock', [c.rock2]: 'rock', '#b8400c': 'rock', [c.iron]: 'metal' }, 'rock'); R.detK = 0.8; R.aoReach = 0.1;
   const P = { S: 1.32, hipH: 0.8, torso: 0.28, neckY: 0.28, neckZ: 0.08, shoulder: 0.34, shoulderY: 0.16, arm: 0.36, fore: 0.36, legW: 0.15 };
   const H = humanoid(R, P), S = H.S;
   humanLimbs(R, H, { leg: c.rock, leg2: c.rock2, arm: c.rock, fore: c.rock2, foot: c.rock, hand: c.rock2 }, { thighR: 0.12, kneeR: 0.1, ankleR: 0.09, armR: 0.13, elbowR: 0.1, wristR: 0.09, noHands: true, footW: 1.6, footL: 1.3 });
@@ -1021,6 +1219,7 @@ ENEMY_BUILDERS.slagbrute = () => {
 };
 ENEMY_BUILDERS.rimesentinel = () => {
   const R = new Rig(), c = { plate: '#a8c8e0', plate2: '#d8ecfa', dark: '#2a3a4a', glow: '#7ad8ff', ice: '#c8f0ff', cloth: '#2a4a6a' };
+  R.surfs({ [c.dark]: 'mail', [c.cloth]: 'cloth', [c.ice]: 'ice' }, 'metal');
   const P = { S: 1.16, hipH: 0.95, torso: 0.26, shoulder: 0.23, arm: 0.31, fore: 0.28, legW: 0.11 };
   const H = humanoid(R, P), S = H.S, m = { rough: 0.25, metal: 0.7 }, ic = { rough: 0.1, metal: 0.2 };
   humanLimbs(R, H, { leg: c.plate, leg2: c.plate2, arm: c.dark, fore: c.plate, foot: c.plate, hand: c.dark }, { thighR: 0.08, kneeR: 0.06, ankleR: 0.05, armR: 0.06, elbowR: 0.055, wristR: 0.045 });
@@ -1054,6 +1253,7 @@ ENEMY_BUILDERS.rimesentinel = () => {
 };
 ENEMY_BUILDERS.snowhusk = () => {
   const R = new Rig(), c = { fur: '#e8eef2', fur2: '#c8d4dc', skin: '#5a7a96', horn: '#3a3a40', eye: '#9fe8ff', claw: '#2a2a30' };
+  R.surfs({ [c.fur]: 'fur', [c.fur2]: 'fur', [c.skin]: 'skin', [c.horn]: 'bone', [c.claw]: 'chitin', '#f0ece0': 'bone' }, 'fur');
   const P = { S: 1.4, hipH: 0.78, torso: 0.3, neckY: 0.26, neckZ: 0.1, shoulder: 0.32, shoulderY: 0.14, arm: 0.42, fore: 0.4, legW: 0.15 };
   const H = humanoid(R, P), S = H.S;
   humanLimbs(R, H, { leg: c.fur, leg2: c.fur2, arm: c.fur, fore: c.fur2, foot: c.skin, hand: c.skin }, { thighR: 0.13, kneeR: 0.1, ankleR: 0.08, armR: 0.12, elbowR: 0.1, wristR: 0.08, handS: 1.8, footW: 1.6, footL: 1.3 });
@@ -1081,6 +1281,7 @@ ENEMY_BUILDERS.snowhusk = () => {
 // ---------------- BOSSES ----------------
 ENEMY_BUILDERS.gnarlroot = () => {
   const R = new Rig(), c = { bark: '#4a3424', bark2: '#6a4a30', moss: '#5a7a2a', leaf: '#7aa03a', glow: '#8dff5a', dark: '#140e08' };
+  R.surfs({ [c.bark]: 'bark', [c.bark2]: 'bark', [c.moss]: 'moss', [c.leaf]: 'leaf', [c.dark]: 'bark' }, 'bark'); R.aoReach = 0.16; R.detK = 0.55;
   const P = { S: 2.7, hipH: 0.74, torso: 0.32, neckY: 0.24, neckZ: 0.12, shoulder: 0.34, shoulderY: 0.12, arm: 0.44, fore: 0.5, legW: 0.17 };
   const H = humanoid(R, P), S = H.S, r = rngFrom(51);
   humanLimbs(R, H, { leg: c.bark, leg2: c.bark2, arm: c.bark, fore: c.bark2, foot: c.bark, hand: c.bark2 }, { thighR: 0.14, kneeR: 0.11, ankleR: 0.12, armR: 0.13, elbowR: 0.105, wristR: 0.09, noHands: true, footW: 1.6, footL: 1.2 });
@@ -1089,7 +1290,7 @@ ENEMY_BUILDERS.gnarlroot = () => {
   R.add('chest', X(cyl(0.34 * S, 0.24 * S, 0.46 * S, 10), [0, 0.12 * S, -0.02 * S]), c.bark2);
   for (const sd of ['L', 'R']) R.add('fa' + sd, X(new THREE.DodecahedronGeometry(0.1 * S, 0), [0, -0.12 * S, 0.03 * S]), c.bark);
   R.add('chest', X(ell(0.1 * S, 0.14 * S, 0.05 * S), [0, 0.1 * S, 0.26 * S]), c.dark);
-  R.add('chest', ball([0, 0.1 * S, 0.24 * S], 0.06 * S, 1, 1.2, 0.6), c.glow, { glow: 3 });
+  R.add('chest', ball([0, 0.1 * S, 0.285 * S], 0.06 * S, 1, 1.2, 0.6), c.glow, { glow: 3 });
   for (let i = 0; i < 10; i++) { const a = r() * PI * 2; R.add('chest', seg([Math.cos(a) * 0.26 * S, -0.05 * S, Math.sin(a) * 0.22 * S], [Math.cos(a) * 0.3 * S, 0.3 * S, Math.sin(a) * 0.26 * S], 0.05 * S, 0.03 * S, 5), c.bark); }
   // mossy shoulders with leaf clumps + branch antlers
   for (const [s, sd] of [[1, 'L'], [-1, 'R']]) {
@@ -1102,7 +1303,7 @@ ENEMY_BUILDERS.gnarlroot = () => {
   R.add('head', X(cyl(0.13 * S, 0.16 * S, 0.24 * S, 9), [0, 0.08 * S, 0]), c.bark);
   R.add('head', X(ell(0.11 * S, 0.06 * S, 0.04 * S), [0, 0.1 * S, 0.13 * S]), c.dark);
   for (const s of [1, -1]) {
-    R.add('head', ball([s * 0.05 * S, 0.11 * S, 0.15 * S], 0.022 * S), c.glow, { glow: 5 });
+    R.add('head', ball([s * 0.05 * S, 0.11 * S, 0.172 * S], 0.022 * S), c.glow, { glow: 5 });
     R.add('head', seg([s * 0.08 * S, 0.18 * S, 0], [s * 0.25 * S, 0.45 * S, -0.05 * S], 0.035 * S, 0.012 * S, 5), c.bark2);
     R.add('head', seg([s * 0.18 * S, 0.33 * S, -0.03 * S], [s * 0.3 * S, 0.38 * S, 0.06 * S], 0.015 * S, 0.006 * S, 4), c.bark2);
     R.add('head', X(new THREE.IcosahedronGeometry(0.07 * S, 1), [s * 0.24 * S, 0.43 * S, -0.04 * S]), c.leaf);
@@ -1115,6 +1316,7 @@ ENEMY_BUILDERS.gnarlroot = () => {
 };
 ENEMY_BUILDERS.vharka = () => {
   const R = new Rig(), S = 2.3, c = { scale: '#3a1a14', scale2: '#5a2618', belly: '#8a4a2a', glow: '#ff8a1a', horn: '#1a1010', crown: '#e0a040' };
+  R.surfs({ [c.scale]: 'scale', [c.scale2]: 'scale', [c.belly]: 'leather', [c.horn]: 'chitin', '#f0d8b0': 'bone', '#f6ecd0': 'bone' }, 'scale'); R.aoReach = 0.14; R.detK = 0.5;
   const Q = quadruped(R, { len: 1.3 * S, legH: 0.55 * S, hipW: 0.2 * S, neckF: 0.22 * S, neckUp: 0.12 * S, neckLen: 0.55 * S, headUp: 0.05 * S, tailSeg: 0.65 * S, frontLegH: 0.58 * S, jawY: 0.05 * S, jawZ: 0.04 * S });
   R.bone('neck2', 'neck', 0, 0.04 * S, 0.28 * S); // (visual only)
   quadLegs(R, Q, { leg: c.scale, leg2: c.scale2, foot: c.horn }, { frontR: 0.12 * S, backR: 0.14 * S, claws: '#f0d8b0' });
@@ -1154,6 +1356,7 @@ ENEMY_BUILDERS.vharka = () => {
 };
 ENEMY_BUILDERS.isveld = () => {
   const R = new Rig(), c = { plate: '#e8f0f8', plate2: '#a8c8e8', gown: '#2a4a7a', gown2: '#6a9ad0', skin: '#d8e4f0', glow: '#9fe8ff', gold: '#e8c870', ice: '#c8f0ff', hair: '#f0f6ff' };
+  R.surfs({ [c.gown]: 'cloth', [c.gown2]: 'cloth', [c.skin]: 'skin', [c.hair]: 'hair', [c.ice]: 'ice' }, 'metal');
   const P = { S: 1.62, hipH: 0.97, torso: 0.24, shoulder: 0.19, arm: 0.3, fore: 0.28, legW: 0.09 };
   const H = humanoid(R, P), S = H.S, m = { rough: 0.18, metal: 0.85 }, ic = { rough: 0.08, metal: 0.3 };
   R.bone('cape', 'chest', 0, 0.16 * S, -0.13 * S); R.bone('cape2', 'cape', 0, -0.55 * S, -0.02 * S);
@@ -1221,6 +1424,7 @@ const NPC_LOOKS = {
 };
 export function buildNPC(role) {
   const L = NPC_LOOKS[role] || NPC_LOOKS.barter, R = new Rig();
+  R.surfs({ [L.skin]: 'skin', [L.hair]: 'hair', [L.top]: 'cloth', [L.legs]: 'cloth', [L.top2]: L.mail ? 'mail' : 'cloth', [L.apron]: 'leather', '#2a1e16': 'leather', '#c83a2a': 'cloth', '#5a3a20': 'wood', '#7a3a2a': 'skin' }, 'cloth'); R.aoReach = 0.04;
   const P = { S: L.S, hipH: 0.95, torso: 0.24, shoulder: L.burly ? 0.23 : 0.19, arm: 0.29, fore: 0.26, legW: 0.1 };
   const H = humanoid(R, P), S = H.S;
   humanLimbs(R, H, { leg: L.legs, arm: L.top, fore: L.coat ? L.top : L.skin, foot: '#2a1e16', hand: L.skin }, { thighR: 0.075, kneeR: 0.058, armR: L.burly ? 0.07 : 0.055, elbowR: L.burly ? 0.058 : 0.045, wristR: 0.038 });
@@ -1266,13 +1470,15 @@ export function armorLook(armorId) {
   lk.rarity = it?.rarity || 'common';
   return lk;
 }
-function armorPBR(style) { return style === 'plate' ? { rough: 0.25, metal: 0.85 } : style === 'mail' || style === 'scale' ? { rough: 0.45, metal: 0.7 } : style === 'leather' ? { rough: 0.6, metal: 0 } : { rough: 0.9, metal: 0 }; }
+function armorPBR(style) { return style === 'plate' ? { rough: 0.32, metal: 0.85, surf: 'metal' } : style === 'mail' ? { rough: 0.45, metal: 0.7, surf: 'mail' } : style === 'scale' ? { rough: 0.4, metal: 0.7, surf: 'scale' } : style === 'leather' ? { rough: 0.62, metal: 0, surf: 'leather' } : { rough: 0.9, metal: 0, surf: 'cloth' }; }
+// [gfx] default surface for an avatar/gauntlet part when the caller doesn't name one
+const autoSurf = (color, o) => o.surf ?? (o.glow ? 'none' : (o.metal ?? 0) > 0.5 ? 'metal' : color === '#d8a888' ? 'skin' : (color === '#2a1e16' || color === '#4a3424' || color === '#3a2a1e' || color === '#3a2a1a') ? 'leather' : 'cloth');
 // first-person gauntlet in grip space (handle axis = (0,0.34,-0.94) through the origin). side: 1 = right, -1 = left
 function gauntletGeo(lk, side) {
   const parts = [], pbr = armorPBR(lk.style), metalPBR = { rough: 0.3, metal: 0.9 };
   const isMetal = lk.style === 'plate' || lk.style === 'mail' || lk.style === 'scale';
   const main = isMetal ? lk.primary : lk.secondary, trim = isMetal ? lk.secondary : lk.primary, glove = lk.style === 'plate' ? lk.primary : '#4a3424';
-  const P = (geo, color, o = pbr) => parts.push({ geo, color, glow: o.glow || 0, pbr: [o.rough, o.metal] });
+  const P = (geo, color, o = pbr) => parts.push({ geo, color, glow: o.glow || 0, pbr: [o.rough, o.metal], surf: surfId(color === '#4a3424' ? 'leather' : autoSurf(color, o)) });
   // the fist wraps the Z axis (later tilted to the handle axis): back of hand toward +X (right hand), palm/fingers toward -X
   P(X(ell(0.042, 0.047, 0.056, 14, 10), [0.014, -0.002, 0.006]), glove);                    // fist core (hides the grip)
   for (let k = 0; k < 4; k++) {                                                              // curled fingers rolling around the grip
@@ -1287,25 +1493,26 @@ function gauntletGeo(lk, side) {
   P(cuff, isMetal ? main : lk.primary, isMetal ? metalPBR : pbr);
   P(X(new THREE.TorusGeometry(0.046, 0.006, 6, 16), [0.025, -0.006, 0.05], [0.1, 0, 0]), trim, metalPBR);
   if (lk.glow) P(X(box(0.006, 0.006, 0.09), [0.074, -0.004, 0.11], [0.1, 0, 0]), lk.glow, { rough: 0.3, metal: 0, glow: 2.5 });
-  const g = mergeParts(parts, { colors: true, extra: { glow: 1, pbr: 2 } });
+  bakeAO(parts, { reach: 0.025 });
+  const g = mergeParts(parts, { colors: true, extra: { glow: 1, pbr: 2, surf: 1 } });
   g.rotateX(Math.atan2(0.34, 0.94));
   if (side < 0) mirrorX(g);
   return g;
 }
 function mirrorX(g) { const p = g.attributes.position, n = g.attributes.normal; for (let i = 0; i < p.count; i++) { p.setX(i, -p.getX(i)); n.setX(i, -n.getX(i)); } const idx = g.index.array; for (let i = 0; i < idx.length; i += 3) { const t = idx[i + 1]; idx[i + 1] = idx[i + 2]; idx[i + 2] = t; } g.index.needsUpdate = true; g.computeBoundingSphere(); }
 let _handMat = null;
-function handMat() { if (!_handMat) { _handMat = creatureMat('detail'); } return _handMat; }
+function handMat() { if (!_handMat) { _handMat = creatureMat(1); } return _handMat; }
 export function buildArmorHands(armorId) {
   const lk = armorLook(armorId);
   const right = new THREE.Mesh(gauntletGeo(lk, 1), handMat()), left = new THREE.Mesh(gauntletGeo(lk, -1), handMat());
-  right.name = 'gauntletR'; left.name = 'gauntletL';
+  right.name = 'gauntletR'; left.name = 'gauntletL'; shadowFlags(right); shadowFlags(left);   // [gfx] first-person hands cast shadows
   return { left, right, armorId, dispose() { left.geometry.dispose(); right.geometry.dispose(); left.removeFromParent(); right.removeFromParent(); } };
 }
 function avatarParts(lk) {
   const pbr = armorPBR(lk.style), mp = { rough: 0.3, metal: 0.85 };
   const isPlate = lk.style === 'plate', isMetal = isPlate || lk.style === 'mail' || lk.style === 'scale';
   const head = [], torso = [], legs = [];
-  const A = (arr, geo, color, o = pbr) => arr.push({ geo, color, glow: o.glow || 0, pbr: [o.rough, o.metal] });
+  const A = (arr, geo, color, o = pbr) => arr.push({ geo, color, glow: o.glow || 0, pbr: [o.rough, o.metal], surf: surfId(autoSurf(color, o)) });
   // HEAD (origin = eyes, faces -Z like the HMD)
   if (isPlate) {
     A(head, X(cyl(0.115, 0.12, 0.25, 16), [0, -0.02, 0.01]), lk.primary, mp);
@@ -1337,17 +1544,19 @@ function avatarParts(lk) {
   A(leg, seg([0, 0, 0], [0, -0.42, 0], 0.075, 0.055), lk.secondary, pbr);
   A(leg, seg([0, -0.42, 0], [0, -0.82, 0], 0.055, 0.045), isPlate ? lk.primary : '#3a2a1e', isPlate ? mp : pbr);
   A(leg, X(box(0.1, 0.07, 0.22), [0, -0.85, -0.04]), '#2a1e16', { rough: 0.7, metal: 0 });
-  return { head: mergeParts(head, { colors: true, extra: { glow: 1, pbr: 2 } }), torso: mergeParts(torso, { colors: true, extra: { glow: 1, pbr: 2 } }), leg: mergeParts(leg, { colors: true, extra: { glow: 1, pbr: 2 } }) };
+  const MP = (arr, reach) => mergeParts(bakeAO(arr, { reach }), { colors: true, extra: { glow: 1, pbr: 2, surf: 1 } });
+  return { head: MP(head, 0.03), torso: MP(torso, 0.05), leg: MP(leg, 0.04) };
 }
 const BLADE_Q = new THREE.Quaternion().setFromUnitVectors(new V3(0, 1, 0), new V3(0, 0.34, -0.94).normalize());
 export function buildAvatar({ armorId = null, weaponItem = null, name = null } = {}) {
   const root = new THREE.Group(); root.name = 'avatar';
-  const mat = creatureMat('detail');
+  const mat = creatureMat(1);
   const head = new THREE.Mesh(undefined, mat), torso = new THREE.Mesh(undefined, mat), legL = new THREE.Mesh(undefined, mat), legR = new THREE.Mesh(undefined, mat);
   const hips = new THREE.Group(); hips.add(legL, legR); legL.position.x = 0.1; legR.position.x = -0.1;
   const lHand = new THREE.Group(), rHand = new THREE.Group();
   const lG = new THREE.Mesh(undefined, mat), rG = new THREE.Mesh(undefined, mat); lHand.add(lG); rHand.add(rG);
   root.add(head, torso, hips, lHand, rHand);
+  for (const m of [head, torso, legL, legR, lG, rG]) shadowFlags(m);   // [gfx]
   let weapon = null, tag = null, curArmor;
   const prev = new V3(); let walkPh = 0, init = false;
   const self = {

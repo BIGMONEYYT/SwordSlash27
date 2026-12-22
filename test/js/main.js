@@ -1,8 +1,9 @@
 // SwordSlash 27 RPG — core engine (Helper 2): renderer/XR, `game` object, module loading, input, main loop, areas + portals.
 import * as THREE from 'three';
 
-const MODULES = ['data', 'textures', 'models', 'world', 'audio', 'economy', 'ui', 'player', 'combat', 'skills', 'enemies', 'net'];
-const UPDATE_ORDER = ['player', 'combat', 'skills', 'enemies', 'net', 'world', 'ui', 'audio'];
+const MODULES = ['data', 'textures', 'models', 'world', 'gfx', 'audio',  // [gfx] gfx.js = lighting & shadows
+  'economy', 'ui', 'player', 'combat', 'skills', 'enemies', 'net'];
+const UPDATE_ORDER = ['player', 'combat', 'skills', 'enemies', 'net', 'world', 'gfx', 'ui', 'audio'];  // [gfx]
 
 /* ---------------- renderer / scene ---------------- */
 const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });

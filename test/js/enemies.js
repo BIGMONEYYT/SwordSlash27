@@ -248,7 +248,7 @@ function spawn(typeId, pos, opts = {}) {
   if (e.isBoss) { e.maxHp = e.hp = Math.round(def.hp * (1 + 0.75 * (partySize() - 1))); e.state = 'dormant'; e.yaw = arena ? Math.atan2(arena.pos.x - pos.x, arena.pos.z - pos.z) : 0; }
   e.pos.set(pos.x, groundAt(pos.x, pos.z), pos.z); e.root.rotation.y = e.yaw;
   game.scene.add(e.root);
-  e.root.traverse((o) => { if (o.isMesh) { o.castShadow = false; } });
+  e.root.traverse((o) => { if (o.isMesh) { o.castShadow = !!o.userData.castShadow; } });   // [gfx] models.js flags shadow casters via userData
   setAnim(e, 'idle');
   makeBar(e);
   enemies.push(e);

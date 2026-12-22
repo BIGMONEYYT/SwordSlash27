@@ -1,0 +1,19 @@
+# Graphics update brief — "look like Blade & Sorcery (Nomad), with shadows, but NOT laggy"
+
+Read docs/RPG_CONTRACT.md first (rules, ownership, testing, no commits, test/ only). This update only changes the LOOK.
+Target: realistic, grounded, gritty medieval look like Blade & Sorcery Nomad on Quest — PBR materials with real-looking textures
+(color + normal + roughness), natural sun + sky lighting, soft real-time SHADOWS from the sun on characters, weapons, trees, buildings,
+ambient occlusion feel (baked/vertex AO, contact darkening), atmospheric fog/haze, believable foliage (alpha-tested leaf cards, not blobs),
+realistic rocks, worn wood/stone, metal that reflects the sky. Original assets only (procedural / generated offline with python numpy/PIL/cv2).
+
+## Performance is a hard requirement (Quest 2/3 at 72 fps)
+- Whole frame ≤ ~120 draw calls (shadow pass counts!), ≤ ~300k triangles; no post-processing passes (no bloom/SSAO composer — too slow on Quest; fake it).
+- One DirectionalLight shadow: 2048 map (1024 in 'fast'), tight frustum (~±20 m) that FOLLOWS the player, snapped to texels to avoid shimmering, updated every frame is fine but cast shadows only from nearby things: big terrain does NOT cast, only receives; distant instanced trees don't cast (or use a separate near-set). `shadowMap.type = PCFSoftShadowMap` or PCF. 'fast' gfx setting: shadows off.
+- Textures ≤1024 (terrain detail ≤2048), jpg, total test/assets < ~12 MB. Reuse textures across areas.
+- Measure renderer.info (calls/tris) with shadows ON in every area (worst view) and report before/after. If over budget, cut.
+
+## Who does what (edit only your files; tiny hooks elsewhere must be marked `// [gfx]`)
+- Helper A — Lighting & shadows: new test/js/gfx.js (exports init(game), update(dt)): renderer shadow setup, sun light rig following the player with texel snapping, castShadow/receiveShadow policy (traverse scene after `areaChanged`: meshes flagged by world/models via `userData.castShadow`/`receiveShadow`, or by size/distance rules), per-area light mood (sun color/angle, hemisphere/IBL env from a generated sky, fog), exposure/tone mapping, cheap "fake bloom" sprites for lava/portals/glow if needed, gfx 'high'/'fast' switch. Hook into test/js/main.js module list (marked `// [gfx]`). Coordinate with world.js lights: if world.js creates lights, gfx.js takes them over or world.js stops (tell the others via your code comments and report).
+- Helper B — Environment: test/js/world.js, test/js/textures.js, test/assets/*: realistic PBR texture sets (grass/dirt/forest floor, cobble, stone wall, plaster, timber, roof tiles, rock, bark, moss, ash/basalt, snow/ice), terrain blend with normal maps and macro variation, realistic trees (trunks + leaf-card canopies with alpha test, wind sway in the vertex shader), grass cards near the player, realistic rocks (noise-displaced, normal-mapped), buildings with weathered materials and trim, props (barrels, crates, carts, fences, torches), skies (gradient + clouds + sun disc) per area. Mark meshes for shadows (userData) per Helper A's policy.
+- Helper C — Characters & weapons: test/js/models.js: weapons with realistic steel (normal + roughness maps, edge wear, sky reflections), leather-wrapped grips, wood; enemies/bosses/NPCs/avatars/gauntlets with realistic materials (fur, bark, scale, cloth, armor plate with scratches), better proportions and smoother animation, all casting shadows; keep each enemy ≤ 2 draw calls and ≤ ~6k tris (bosses ≤ 4 calls, ≤ 20k).
+Everyone: keep all existing APIs/behaviour working (combat, enemies, UI, net). Test in the real test/index.html with the harness /home/claude/work/h1rpg/game.py (usage: python3 game.py "<url>?net=off&save=x" script.json — see the file). Screenshot each area/model, LOOK at them, iterate. Report briefly: what changed, files, before/after draw calls & triangles per area with shadows on, known issues.
