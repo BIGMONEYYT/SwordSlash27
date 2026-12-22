@@ -3,15 +3,22 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>SwordSlash 27 (TEST)</title>
+<title>SwordSlash 27 RPG (test)</title>
 <style>
-  html, body { margin: 0; height: 100%; overflow: hidden; background: #1b1512; font-family: system-ui, sans-serif; }
-  #menu { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; color: #f3e9d2; text-shadow: 0 2px 8px #000a; background: linear-gradient(#0000, #0006); }
-  h1 { margin: 0; font-size: 54px; letter-spacing: 3px; }
-  #vrBtn { font-size: 24px; font-weight: 700; padding: 16px 40px; border-radius: 12px; border: 2px solid #f3e9d2; background: #3b2a20cc; color: #f3e9d2; cursor: pointer; }
-  #vrBtn:disabled { opacity: 0.5; cursor: default; }
-  #vrNote { font-size: 16px; opacity: 0.85; }
-  .how { font-size: 15px; opacity: 0.8; text-align: center; line-height: 1.6; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #120d0a; font-family: system-ui, -apple-system, sans-serif; }
+  canvas { display: block; }
+  #menu { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px; color: #f6ead0;
+    text-shadow: 0 2px 10px #000c; background: radial-gradient(ellipse at 50% 40%, #3a201488 0%, #0c0806ee 75%); z-index: 2; }
+  #menu h1 { margin: 0; font-size: clamp(34px, 7vw, 64px); letter-spacing: 4px; font-weight: 800; }
+  #menu h2 { margin: -8px 0 6px; font-size: 18px; font-weight: 500; letter-spacing: 6px; opacity: 0.75; text-transform: uppercase; }
+  #vrBtn { font-size: 24px; font-weight: 800; padding: 16px 46px; border-radius: 14px; border: 2px solid #ffcf7a; background: linear-gradient(#8a3a18, #4a1c0c);
+    color: #fff3dc; cursor: pointer; letter-spacing: 2px; box-shadow: 0 0 24px #ff8a3a55; }
+  #vrBtn:disabled { opacity: 0.45; cursor: default; box-shadow: none; }
+  #vrNote { font-size: 15px; opacity: 0.85; min-height: 20px; }
+  #loadBar { width: 260px; height: 6px; border-radius: 3px; background: #ffffff22; overflow: hidden; }
+  #loadBar > div { height: 100%; width: 0%; background: #ffb52e; transition: width 0.2s; }
+  .how { font-size: 14px; opacity: 0.78; text-align: center; line-height: 1.7; max-width: 640px; padding: 0 16px; }
+  .how b { color: #ffcf7a; font-weight: 600; }
 </style>
 <script type="importmap">
 { "imports": {
@@ -19,13 +26,21 @@
   "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
 } }
 </script>
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
 </head>
 <body>
 <div id="menu">
-  <h1>SWORDSLASH 27</h1><div style="color:#ffcc55;font-weight:700">TEST VERSION</div>
-  <button id="vrBtn">PLAY IN VR</button>
-  <div id="vrNote">Meta Quest</div>
-  <div class="how">Left stick: walk &nbsp;·&nbsp; swing your arms while walking: sprint<br>Right stick: turn &nbsp;·&nbsp; swing your sword to fight the skeletons</div>
+  <h1>SWORDSLASH 27</h1>
+  <h2>The Floors of Emberhold</h2>
+  <div id="loadBar"><div></div></div>
+  <button id="vrBtn" disabled>PLAY IN VR</button>
+  <div id="vrNote">Loading…</div>
+  <div class="how">
+    <b>Left stick</b> walk · swing both arms while walking to <b>sprint</b> · <b>Right stick</b> turn<br>
+    Swing your weapon for real — faster swings hit harder · two-handed weapons: <b>grip the handle with your other hand</b><br>
+    Skills: <b>A / X</b> (or hold trigger + swing) and <b>B / Y</b> on your weapon hand<br>
+    Backpack: reach <b>over your shoulder</b> and squeeze grip · Walk onto glowing pads to travel
+  </div>
 </div>
 <script type="module" src="./js/main.js"></script>
 </body>

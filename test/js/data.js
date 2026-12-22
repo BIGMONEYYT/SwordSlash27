@@ -1,0 +1,224 @@
+// SwordSlash 27 RPG — game data (Helper 2). Pure data + small helpers, no three.js.
+// Shapes follow docs/RPG_CONTRACT.md. All names/places are original.
+
+export const RARITIES = ['common', 'uncommon', 'rare', 'epic', 'legendary'];
+export const RARITY_COLORS = { common: '#c9c9c9', uncommon: '#5fd35f', rare: '#4aa3ff', epic: '#b765ff', legendary: '#ffb52e' };
+const RARITY_DMG = { common: 1, uncommon: 1.12, rare: 1.26, epic: 1.42, legendary: 1.62 };
+const RARITY_PRICE = { common: 1, uncommon: 1.6, rare: 2.6, epic: 4.2, legendary: 7 };
+
+export const MAX_LEVEL = 30;
+export const UPGRADE_STEP = 0.08;   // +8% per upgrade
+export const MAX_UPGRADES = { common: 3, uncommon: 5, rare: 7, epic: 9, legendary: 12 };
+
+// mass -> how sluggish the weapon follows the hand (combat.js); reach = blade length hint (m)
+export const WEAPON_TYPES = {
+  sword:      { name: 'Sword',      hands: 1, mass: 1.2, reach: 0.85, skills: ['sword_rising', 'sword_whirl'] },
+  greatsword: { name: 'Greatsword', hands: 2, mass: 2.8, reach: 1.25, skills: ['gs_earth', 'gs_titan'] },
+  dagger:     { name: 'Dagger',     hands: 1, mass: 0.6, reach: 0.4,  skills: ['dagger_step', 'dagger_venom'] },
+  spear:      { name: 'Spear',      hands: 2, mass: 2.0, reach: 1.7,  skills: ['spear_lunge', 'spear_vault'] },
+  axe:        { name: 'Axe',        hands: 1, mass: 1.7, reach: 0.75, skills: ['axe_cleave', 'axe_berserk'] },
+  katana:     { name: 'Katana',     hands: 1, mass: 1.1, reach: 0.95, skills: ['katana_iaido', 'katana_moon'] },
+  rapier:     { name: 'Rapier',     hands: 1, mass: 0.8, reach: 0.95, skills: ['rapier_riposte', 'rapier_flurry'] },
+};
+
+// kind: what skills.js does. mult = x weapon damage.
+export const SKILLS = {
+  sword_rising:   { id: 'sword_rising',   name: 'Rising Slash',   weaponType: 'sword',      cooldown: 6,  mult: 1.8, kind: 'wave',   desc: 'Launch a crescent of light that cuts through enemies ahead.' },
+  sword_whirl:    { id: 'sword_whirl',    name: 'Whirlwind',      weaponType: 'sword',      cooldown: 12, mult: 1.4, kind: 'ring',   desc: 'Spin and strike everything around you.' },
+  gs_earth:       { id: 'gs_earth',       name: 'Earthsplitter',  weaponType: 'greatsword', cooldown: 10, mult: 2.4, kind: 'quake',  desc: 'Slam the ground: a shockwave hurls and staggers foes in front of you.' },
+  gs_titan:       { id: 'gs_titan',       name: 'Titan Guard',    weaponType: 'greatsword', cooldown: 18, dur: 5, def: 0.4, kind: 'buff', desc: 'Take 60% less damage for 5 seconds.' },
+  dagger_step:    { id: 'dagger_step',    name: 'Shadowstep',     weaponType: 'dagger',     cooldown: 7,  dist: 5, kind: 'blink',  desc: 'Blink forward. Your next hit within 3 s is a critical strike.' },
+  dagger_venom:   { id: 'dagger_venom',   name: 'Venom Flurry',   weaponType: 'dagger',     cooldown: 14, dur: 6, kind: 'buff',   desc: 'For 6 s your hits poison enemies (damage over time).' },
+  spear_lunge:    { id: 'spear_lunge',    name: 'Piercing Lunge', weaponType: 'spear',      cooldown: 8,  mult: 2.0, dist: 4.5, kind: 'dash', desc: 'Dash forward, piercing every enemy in the line.' },
+  spear_vault:    { id: 'spear_vault',    name: 'Vaulting Strike',weaponType: 'spear',      cooldown: 12, mult: 1.8, dist: 5, kind: 'vault', desc: 'Vault into the air and crash down with an impact.' },
+  axe_cleave:     { id: 'axe_cleave',     name: 'Cleave',         weaponType: 'axe',        cooldown: 7,  mult: 2.0, kind: 'cone',   desc: 'A huge sweeping chop that hits every enemy in front of you.' },
+  axe_berserk:    { id: 'axe_berserk',    name: 'Berserk',        weaponType: 'axe',        cooldown: 20, dur: 7, dmg: 1.4, speed: 1.2, kind: 'buff', desc: '+40% damage and +20% move speed for 7 s.' },
+  katana_iaido:   { id: 'katana_iaido',   name: 'Iaido Dash',     weaponType: 'katana',     cooldown: 9,  mult: 2.2, dist: 6, kind: 'dash', desc: 'Draw-cut while dashing through your enemies.' },
+  katana_moon:    { id: 'katana_moon',    name: 'Moonlit Arc',    weaponType: 'katana',     cooldown: 14, mult: 1.6, kind: 'ring',   desc: 'A wide silver arc that slices all around you.' },
+  rapier_riposte: { id: 'rapier_riposte', name: 'Riposte',        weaponType: 'rapier',     cooldown: 8,  dur: 2, mult: 3, kind: 'buff', desc: 'For 2 s, blocking an attack counter-strikes for triple damage.' },
+  rapier_flurry:  { id: 'rapier_flurry',  name: 'Flurry',         weaponType: 'rapier',     cooldown: 10, mult: 0.7, hits: 6, kind: 'flurry', desc: 'Six lightning-fast thrusts on the nearest enemy.' },
+};
+for (const t in WEAPON_TYPES) WEAPON_TYPES[t].type = t;
+
+/* ------------------------------------------------------------------ items */
+export const ITEMS = {};
+// look: optional overrides for models.buildWeapon (see models.js): metal: steel|iron|dark|bronze|gold|silver|ice|obsidian|bone|ember,
+// fit (guard/pommel metal), blade: straight|leaf|broad|needle|curved|cleaver, guard: cross|wing|bar|disk|swept|none,
+// pommel: wheel|ball|scent|cap|spike|ring, gripColor, accent, glow, head: bearded|crescent|double, spearHead: leaf|broad|winged, gem
+function weapon(id, name, type, level, rarity, look = {}) {
+  const T = WEAPON_TYPES[type];
+  const typeDmg = { sword: 1, greatsword: 1.55, dagger: 0.7, spear: 1.25, axe: 1.15, katana: 1.05, rapier: 0.85 }[type];
+  const dmg = Math.round((8 + level * 2.3) * RARITY_DMG[rarity] * typeDmg);
+  const price = Math.round((20 + level * level * 2 + level * 10) * RARITY_PRICE[rarity] / 5) * 5;
+  ITEMS[id] = { id, name, kind: 'weapon', type, level, rarity, dmg, hp: 0, price, hands: T.hands, mass: T.mass,
+    look: Object.assign({}, look) };   // models.js vocabulary (metal, blade shape, guard, pommel, gripColor, head, spearHead, accent, glow, gem...)
+}
+function armor(id, name, level, rarity, look = {}) {
+  const hp = Math.round((10 + level * 9) * RARITY_DMG[rarity]);
+  const price = Math.round((25 + level * level * 2 + level * 11) * RARITY_PRICE[rarity] / 5) * 5;
+  ITEMS[id] = { id, name, kind: 'armor', type: 'armor', level, rarity, dmg: 0, hp, price,
+    look: Object.assign({ style: 'cloth', primary: '#6b5a44', secondary: '#3a2f24', metal: '#8f8f96', glow: rarity === 'common' || rarity === 'uncommon' ? null : RARITY_COLORS[rarity] }, look) };
+}
+
+// --- swords
+weapon('sw_driftwood', 'Driftwood Shortsword', 'sword', 1, 'common', { metal: 'iron', gripColor: '#6b4a2c' });
+weapon('sw_tinker', "Tinker's Arming Sword", 'sword', 4, 'uncommon', { guard: 'cross', fit: 'bronze' });
+weapon('sw_lanternguard', 'Lanternguard Blade', 'sword', 10, 'rare', { guard: 'wing', fit: 'gold', gripColor: '#3a2418', gem: true });
+weapon('sw_ashbrand', 'Ashbrand', 'sword', 17, 'epic', { metal: 'ember', fit: 'dark', accent: '#ff6a2a', glow: '#ff5a1a', blade: 'broad' });
+weapon('sw_dawnwarden', 'Dawnwarden', 'sword', 28, 'legendary', { metal: 'silver', fit: 'gold', guard: 'wing', gem: true });
+// --- greatswords
+weapon('gs_millstone', 'Millstone Greatsword', 'greatsword', 2, 'common', { metal: 'iron', fit: 'iron' });
+weapon('gs_oathcleaver', 'Oathcleaver', 'greatsword', 9, 'uncommon', { fit: 'bronze', blade: 'broad' });
+weapon('gs_cinderfall', 'Cinderfall Zweihander', 'greatsword', 15, 'rare', { metal: 'ember', accent: '#ff7a30', glow: '#ff6a20', blade: 'cleaver' });
+weapon('gs_glacierfang', 'Glacierfang', 'greatsword', 24, 'epic', { metal: 'ice', fit: 'silver', accent: '#7ad0ff', glow: '#8fd8ff' });
+weapon('gs_worldsplitter', 'Worldsplitter', 'greatsword', 30, 'legendary', { metal: 'obsidian', fit: 'gold', accent: '#ffb52e', glow: '#ff9a1e', gem: true });
+// --- daggers
+weapon('dg_rustnail', 'Rustnail Knife', 'dagger', 1, 'common', { metal: 'iron', fit: 'iron' });
+weapon('dg_quickthorn', 'Quickthorn', 'dagger', 6, 'uncommon', { blade: 'leaf', gripColor: '#3a5a2a' });
+weapon('dg_emberfang', 'Emberfang Dirk', 'dagger', 13, 'rare', { metal: 'ember', accent: '#ff6a2a', blade: 'straight' });
+weapon('dg_nightwhisper', 'Nightwhisper', 'dagger', 22, 'epic', { metal: 'obsidian', accent: '#b765ff', glow: '#a24bff' });
+// --- spears
+weapon('sp_ashpole', 'Ashwood Pike', 'spear', 1, 'common', { metal: 'iron', spearHead: 'leaf' });
+weapon('sp_bramble', 'Bramblepoint Spear', 'spear', 7, 'uncommon', { spearHead: 'broad', gripColor: '#4a6a3a' });
+weapon('sp_magmaspire', 'Magmaspire', 'spear', 16, 'rare', { metal: 'ember', accent: '#ff6a2a', spearHead: 'winged' });
+weapon('sp_frostlance', 'Pale Frostlance', 'spear', 26, 'epic', { metal: 'ice', fit: 'silver', spearHead: 'winged', glow: '#8fd8ff' });
+// --- axes
+weapon('ax_woodsplit', "Woodsman's Hatchet", 'axe', 1, 'common', { metal: 'iron', head: 'bearded' });
+weapon('ax_hogtusk', 'Hogtusk Axe', 'axe', 5, 'uncommon', { metal: 'bone', head: 'crescent' });
+weapon('ax_slagbiter', 'Slagbiter', 'axe', 18, 'rare', { metal: 'ember', head: 'crescent', accent: '#ffa040' });
+weapon('ax_yetimaw', 'Yetimaw Reaver', 'axe', 27, 'epic', { metal: 'ice', head: 'double', fit: 'silver' });
+// --- katanas
+weapon('kt_reedcutter', 'Reedcutter', 'katana', 3, 'common', { metal: 'steel', gripColor: '#2a2a30' });
+weapon('kt_mistveil', 'Mistveil', 'katana', 11, 'rare', { metal: 'silver', gripColor: '#30283a' });
+weapon('kt_emberwake', 'Emberwake', 'katana', 20, 'epic', { metal: 'ember', accent: '#ff5a2a', glow: '#ff5a1a', gripColor: '#3a1a14' });
+weapon('kt_paleorbit', 'Pale Orbit', 'katana', 29, 'legendary', { metal: 'silver', fit: 'gold', gripColor: '#1a2440', glow: '#9fd8ff' });
+// --- rapiers
+weapon('rp_fencer', "Fencer's Needle", 'rapier', 2, 'common', { metal: 'iron', fit: 'bronze' });
+weapon('rp_silverbell', 'Silverbell', 'rapier', 8, 'uncommon', { metal: 'silver', fit: 'silver' });
+weapon('rp_cinderlace', 'Cinderlace', 'rapier', 14, 'rare', { metal: 'steel', fit: 'bronze', accent: '#c06030' });
+weapon('rp_queensthorn', "Starlit Thorn", 'rapier', 25, 'legendary', { metal: 'silver', fit: 'gold', gem: true });
+
+// --- armor sets (12+)
+armor('ar_wayfarer', "Wayfarer's Tunic", 1, 'common', { style: 'cloth', primary: '#7a6650', secondary: '#4a3a2a' });
+armor('ar_hidejerkin', 'Boarhide Jerkin', 3, 'common', { style: 'leather', primary: '#6a4a30', secondary: '#3a2818' });
+armor('ar_mossweave', 'Mossweave Garb', 6, 'uncommon', { style: 'leather', primary: '#4a6a3a', secondary: '#2a3a22' });
+armor('ar_emberhold', 'Emberhold Watch Mail', 9, 'uncommon', { style: 'mail', primary: '#8a2a20', secondary: '#9a9aa0' });
+armor('ar_rootbark', 'Rootbark Plate', 11, 'rare', { style: 'plate', primary: '#5a4028', secondary: '#7a9a50', glow: RARITY_COLORS.rare });
+armor('ar_ashwalker', 'Ashwalker Coat', 13, 'uncommon', { style: 'leather', primary: '#3a3434', secondary: '#a04a24' });
+armor('ar_slagforged', 'Slagforged Cuirass', 16, 'rare', { style: 'plate', primary: '#3a3030', secondary: '#ff7a30' });
+armor('ar_matriarch', 'Matriarch Scale', 20, 'epic', { style: 'scale', primary: '#7a1a14', secondary: '#ffb040' });
+armor('ar_furlined', 'Furlined Brigandine', 21, 'uncommon', { style: 'mail', primary: '#d8d0c4', secondary: '#5a4a3a' });
+armor('ar_rimeguard', 'Rimeguard Plate', 24, 'rare', { style: 'plate', primary: '#bcd8ea', secondary: '#e8f2fa' });
+armor('ar_glacial', 'Glacial Sentinel Plate', 27, 'epic', { style: 'plate', primary: '#8ec8f0', secondary: '#f0f8ff' });
+armor('ar_palecrown', 'Raiment of the Pale Crown', 30, 'legendary', { style: 'plate', primary: '#f2f0ea', secondary: '#ffcf5a' });
+armor('ar_hearthguard', 'Hearthguard Vest', 5, 'common', { style: 'leather', primary: '#8a5a34', secondary: '#4a3020' });
+
+export const STARTER_WEAPONS = Object.values(ITEMS).filter((i) => i.kind === 'weapon' && i.level === 1 && i.rarity === 'common').map((i) => i.id);
+export const STARTER_ARMOR = 'ar_wayfarer';
+
+export const SHOPS = {
+  beginner: ['sw_driftwood', 'dg_rustnail', 'sp_ashpole', 'ax_woodsplit', 'gs_millstone', 'rp_fencer', 'kt_reedcutter', 'ar_wayfarer', 'ar_hidejerkin', 'ar_hearthguard'],
+  weapons: ['sw_tinker', 'ax_hogtusk', 'dg_quickthorn', 'sp_bramble', 'rp_silverbell', 'gs_oathcleaver', 'sw_lanternguard', 'kt_mistveil', 'dg_emberfang', 'rp_cinderlace', 'gs_cinderfall', 'sp_magmaspire', 'ax_slagbiter'],
+  armor: ['ar_mossweave', 'ar_emberhold', 'ar_rootbark', 'ar_ashwalker', 'ar_slagforged', 'ar_furlined', 'ar_rimeguard'],
+};
+export const SHOP_INFO = {
+  beginner: { name: 'Hearthstart Outfitters', npc: 'Tilla' },
+  weapons: { name: 'The Gilded Edge', npc: 'Marro Vance' },
+  armor: { name: 'Ironleaf Armory', npc: 'Sefa Dun' },
+  forge: { name: 'The Crucible', npc: 'Brannoc' },
+};
+export const SELL_RATE = 0.3;
+
+/* ------------------------------------------------------------------ enemies */
+// model = models.js key. reach = melee range (m), windup = telegraph seconds, aggro = m. blockable: weapon can be clashed/blocked.
+export const ENEMIES = {
+  mossling:    { name: 'Mossling',    floor: 1, level: 2,  hp: 38,   dmg: 6,   xp: 14,  money: 4,   speed: 2.0, reach: 1.3, windup: 0.75, aggro: 9,  model: 'mossling', blockable: true },
+  bramblehog:  { name: 'Bramblehog',  floor: 1, level: 4,  hp: 70,   dmg: 10,  xp: 26,  money: 7,   speed: 3.2, reach: 1.5, windup: 0.9,  aggro: 10, model: 'bramblehog', charge: true },
+  thornwolf:   { name: 'Thornwolf',   floor: 1, level: 7,  hp: 105,  dmg: 14,  xp: 44,  money: 11,  speed: 4.0, reach: 1.5, windup: 0.6,  aggro: 13, model: 'thornwolf' },
+  ashcrawler:  { name: 'Ashcrawler',  floor: 2, level: 12, hp: 260,  dmg: 24,  xp: 95,  money: 22,  speed: 2.6, reach: 1.5, windup: 0.8,  aggro: 10, model: 'ashcrawler' },
+  cinderimp:   { name: 'Cinder Imp',  floor: 2, level: 14, hp: 210,  dmg: 28,  xp: 115, money: 26,  speed: 3.6, reach: 1.4, windup: 0.6,  aggro: 12, model: 'cinderimp', blockable: true },
+  slagbrute:   { name: 'Slag Brute',  floor: 2, level: 17, hp: 520,  dmg: 42,  xp: 170, money: 38,  speed: 2.0, reach: 2.0, windup: 1.1,  aggro: 10, model: 'slagbrute', blockable: true },
+  frostfang:   { name: 'Frostfang',   floor: 3, level: 22, hp: 600,  dmg: 48,  xp: 260, money: 55,  speed: 4.4, reach: 1.6, windup: 0.55, aggro: 14, model: 'frostfang' },
+  rimesentinel:{ name: 'Rime Sentinel',floor: 3,level: 25, hp: 880,  dmg: 60,  xp: 330, money: 70,  speed: 2.4, reach: 1.9, windup: 0.8,  aggro: 11, model: 'rimesentinel', blockable: true, blocks: 0.35 },
+  snowhusk:    { name: 'Snowhusk Yeti',floor: 3,level: 27, hp: 1300, dmg: 75,  xp: 420, money: 90,  speed: 2.6, reach: 2.2, windup: 1.0,  aggro: 11, model: 'snowhusk' },
+  // bosses: patterns used by enemies.js (see there). summon = minion type for phase 2.
+  gnarlroot:   { name: 'Gnarlroot, the Hollow Warden', floor: 1, level: 10, hp: 1400, dmg: 18, xp: 600, money: 150, speed: 1.6, reach: 3.0, windup: 1.2, aggro: 18, model: 'gnarlroot', boss: true, blockable: false,
+                 patterns: ['melee', 'slam', 'spikes'], phase2: ['slam', 'spikes', 'summon', 'melee'], summon: 'mossling', radius: 1.6 },
+  vharka:      { name: 'Vharka, the Molten Matriarch', floor: 2, level: 20, hp: 6200, dmg: 45, xp: 2400, money: 600, speed: 2.4, reach: 3.4, windup: 1.0, aggro: 20, model: 'vharka', boss: true,
+                 patterns: ['melee', 'breath', 'slam'], phase2: ['breath', 'melee', 'spikes', 'breath', 'summon'], summon: 'cinderimp', radius: 2.0 },
+  isveld:      { name: 'Queen Isveld of the Pale Crown', floor: 3, level: 30, hp: 15000, dmg: 80, xp: 8000, money: 2500, speed: 3.2, reach: 2.4, windup: 0.75, aggro: 20, model: 'isveld', boss: true, blockable: true,
+                 patterns: ['melee', 'melee', 'shards'], phase2: ['melee', 'shards', 'blink', 'melee', 'spikes'], summon: 'frostfang', radius: 0.6 },
+};
+for (const k in ENEMIES) ENEMIES[k].id = k;
+export const BOSSES = Object.keys(ENEMIES).filter((k) => ENEMIES[k].boss);
+
+export const FLOORS = [
+  { id: 'floor1', n: 1, name: 'Mossfall Wilds', levelRange: [1, 10], enemies: ['mossling', 'bramblehog', 'thornwolf'], boss: 'gnarlroot', unlockedBy: null },
+  { id: 'floor2', n: 2, name: 'Cindervale', levelRange: [10, 20], enemies: ['ashcrawler', 'cinderimp', 'slagbrute'], boss: 'vharka', unlockedBy: 'floor1' },
+  { id: 'floor3', n: 3, name: 'Rimeholt Peaks', levelRange: [20, 30], enemies: ['frostfang', 'rimesentinel', 'snowhusk'], boss: 'isveld', unlockedBy: 'floor2' },
+];
+export const AREAS = { hub: { name: 'Emberhold' }, floor1: FLOORS[0], floor2: FLOORS[1], floor3: FLOORS[2] };
+export function floorOf(areaId) { return FLOORS.find((f) => f.id === areaId) || null; }
+
+/* ------------------------------------------------------------------ progression */
+export function xpToNext(level) { return level >= MAX_LEVEL ? Infinity : Math.round(40 * Math.pow(level, 1.55) + 10 * level); }
+export function baseMaxHp(level) { return 100 + (level - 1) * 14; }
+
+/* ------------------------------------------------------------------ crystals */
+export const CRYSTAL_TIERS = ['common', 'uncommon', 'rare', 'legendary'];
+export const CRYSTALS = [];
+for (const k of ['weapon', 'armor']) for (const t of CRYSTAL_TIERS) CRYSTALS.push(k + '_' + t);
+export const FUSE = [ { from: 'common', n: 10, to: 'uncommon' }, { from: 'uncommon', n: 10, to: 'rare' }, { from: 'rare', n: 5, to: 'legendary' } ];
+const TIER_OF = { common: 'common', uncommon: 'uncommon', rare: 'rare', epic: 'rare', legendary: 'legendary' };
+/** salvage(itemDef) -> { crystalId: count } (epic gives rare x2) */
+export function salvage(def) {
+  const kind = def.kind === 'weapon' ? 'weapon' : 'armor';
+  const tier = TIER_OF[def.rarity]; const n = def.rarity === 'epic' ? 2 : 1;
+  return { [kind + '_' + tier]: n };
+}
+/** which crystal ids can upgrade this item (its tier or lower), best first */
+export function upgradeCrystalsFor(def) {
+  const kind = def.kind === 'weapon' ? 'weapon' : 'armor';
+  const max = CRYSTAL_TIERS.indexOf(TIER_OF[def.rarity]);
+  const out = []; for (let i = max; i >= 0; i--) out.push(kind + '_' + CRYSTAL_TIERS[i]); return out;
+}
+export function upgradeMult(upg) { return 1 + UPGRADE_STEP * (upg || 0); }
+export function sellPrice(def, upg = 0) { return Math.max(1, Math.round(def.price * SELL_RATE * (1 + 0.1 * (upg || 0)))); }
+
+/* ------------------------------------------------------------------ loot */
+export const DROP_RARITY_WEIGHTS = {
+  1: { common: 70, uncommon: 25, rare: 5, epic: 0, legendary: 0 },
+  2: { common: 35, uncommon: 40, rare: 20, epic: 5, legendary: 0 },
+  3: { common: 10, uncommon: 35, rare: 35, epic: 17, legendary: 3 },
+  boss: { common: 0, uncommon: 30, rare: 45, epic: 20, legendary: 5 },
+};
+function pickWeighted(w) { let s = 0; for (const k in w) s += w[k]; let r = Math.random() * s; for (const k in w) { r -= w[k]; if (r <= 0) return k; } return 'common'; }
+/** item ids that can drop on a floor: items whose level falls inside the floor's level range (+ a bit) */
+export function floorLoot(floorN) {
+  const f = FLOORS[floorN - 1]; if (!f) return [];
+  return Object.values(ITEMS).filter((i) => i.level >= f.levelRange[0] - 2 && i.level <= f.levelRange[1] + 1).map((i) => i.id);
+}
+/** rollLoot(floorN, isBoss) -> array of item ids (often empty for normal enemies) */
+export function rollLoot(floorN, isBoss = false) {
+  const out = [];
+  const tries = isBoss ? 2 : (Math.random() < 0.22 ? 1 : 0);
+  const pool = floorLoot(floorN);
+  for (let i = 0; i < tries; i++) {
+    let rar = pickWeighted(isBoss ? DROP_RARITY_WEIGHTS.boss : DROP_RARITY_WEIGHTS[floorN] || DROP_RARITY_WEIGHTS[1]);
+    let cands = pool.filter((id) => ITEMS[id].rarity === rar);
+    for (let k = RARITIES.indexOf(rar); !cands.length && k >= 0; k--) cands = pool.filter((id) => ITEMS[id].rarity === RARITIES[k]);
+    if (cands.length) out.push(cands[(Math.random() * cands.length) | 0]);
+  }
+  return out;
+}
+
+export function defaultState() {
+  const w = STARTER_WEAPONS[(Math.random() * STARTER_WEAPONS.length) | 0];
+  return {
+    name: 'Wanderer', level: 1, xp: 0, money: 50, unlockedFloor: 1, bossesBeaten: [],
+    inventory: [{ uid: 'u1', id: w, upg: 0 }, { uid: 'u2', id: STARTER_ARMOR, upg: 0 }],
+    equipped: { weapon: 'u1', armor: 'u2' },
+    crystals: Object.fromEntries(CRYSTALS.map((c) => [c, 0])),
+    settings: { turn: 'snap', snapDeg: 30, vol: 0.8, gfx: 'high', dominant: 'right' },
+  };
+}
