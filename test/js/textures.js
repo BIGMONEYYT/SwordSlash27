@@ -6,7 +6,7 @@ const BASE = new URL('../assets/', import.meta.url).href;
 const cache = new Map();
 const pending = new Set();
 const loader = new THREE.TextureLoader();
-let maxAniso = 4;
+let maxAniso = 8;   // [tex] raised to the renderer max (<=16) in init(); applied to every map incl. repeat clones
 
 // name: file stem in test/assets (e.g. 'cobble', 'cobble_n'). opts: {srgb (default true unless name ends _n/_e), repeat:[u,v]|n}
 // Returns a shared texture immediately (image streams in). Same name+colorspace+repeat -> same Texture object.
@@ -23,14 +23,14 @@ export function tex(name, opts = {}) {
     base = loader.load(BASE + name + '.jpg', () => { (base.userData.clones || []).forEach(c => c.needsUpdate = true); done(); }, undefined, () => { console.warn('[textures] missing', name); done(); });
     base.wrapS = base.wrapT = THREE.RepeatWrapping;
     base.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
-    base.anisotropy = maxAniso;
+    base.anisotropy = maxAniso; base.minFilter = THREE.LinearMipmapLinearFilter; base.magFilter = THREE.LinearFilter; base.generateMipmaps = true;
     base.userData.clones = []; base.userData.loaded = p;
     pending.add(p); p.then(() => pending.delete(p));
     cache.set(bkey, base);
   }
   if (!rep) return base;
   t = new THREE.Texture(); t.source = base.source;          // shares the image Source -> one GPU upload
-  t.wrapS = t.wrapT = THREE.RepeatWrapping; t.colorSpace = base.colorSpace; t.anisotropy = base.anisotropy; t.repeat.set(rep[0], rep[1]);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping; t.colorSpace = base.colorSpace; t.anisotropy = maxAniso; t.minFilter = THREE.LinearMipmapLinearFilter; t.repeat.set(rep[0], rep[1]);
   if (base.image) t.needsUpdate = true; else base.userData.clones.push(t);
   cache.set(key, t);
   return t;
@@ -111,7 +111,8 @@ export function signTexture(lines, { w = 512, h = 256, bg = '#5a3a20', fg = '#f3
 }
 
 export function init(game) {
-  try { maxAniso = Math.min(4, game?.renderer?.capabilities?.getMaxAnisotropy?.() || 4); } catch (e) { }
+  try { maxAniso = Math.max(1, Math.min(16, game?.renderer?.capabilities?.getMaxAnisotropy?.() || 8)); } catch (e) { }
+  for (const t of cache.values()) t.anisotropy = maxAniso;   // [tex] textures requested before init
   const api = { tex, ready, canvasTexture, glowTexture, labelTexture, bannerTexture, signTexture };
   if (game) game.textures = api;
   // warm the common ones

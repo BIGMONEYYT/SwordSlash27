@@ -85,6 +85,25 @@ function limb(a, b, r1, r2 = r1, seg = 9) {
   between(g, a, b);
   return g;
 }
+// [tex] real-size UVs. boxUV: planar projection on the dominant normal axis, `d` tiles per metre (uniform texel density
+// on small fittings whose stock UVs were 0..1 over a few cm). latheUV: keep u (once around), v = height / (circ * vTile).
+function boxUV(g, d = STEEL_D) {
+  const p = g.attributes.position, n = g.attributes.normal || (g.computeVertexNormals(), g.attributes.normal);
+  const uv = new Float32Array(p.count * 2);
+  for (let i = 0; i < p.count; i++) {
+    const ax = Math.abs(n.getX(i)), ay = Math.abs(n.getY(i)), az = Math.abs(n.getZ(i)), x = p.getX(i), y = p.getY(i), z = p.getZ(i);
+    // brushing streaks run along v: keep v = y (weapon length axis) on side faces
+    if (ay >= ax && ay >= az) { uv[i * 2] = x * d; uv[i * 2 + 1] = z * d; }
+    else if (ax >= az) { uv[i * 2] = z * d; uv[i * 2 + 1] = y * d; }
+    else { uv[i * 2] = x * d; uv[i * 2 + 1] = y * d; }
+  }
+  g.setAttribute('uv', new THREE.BufferAttribute(uv, 2)); return g;
+}
+function latheUV(g, r, vTile = 1) {
+  const p = g.attributes.position, uv = g.attributes.uv, circ = 2 * Math.PI * r * vTile;
+  for (let i = 0; i < p.count; i++) uv.setY(i, p.getY(i) / circ);
+  uv.needsUpdate = true; return g;
+}
 // lathe from [[r, y], ...]
 function lathe(profile, seg = 16) { return new THREE.LatheGeometry(profile.map(p => new THREE.Vector2(Math.max(0.0001, p[0]), p[1])), seg); }
 // sphere squashed into an ellipsoid
@@ -120,7 +139,7 @@ function bakeAO(parts, o = {}) {
   const reach = o.reach || 0.06, steps = [0.25, 0.6, 1.0], desat = o.desat ?? 0.12;
   parts.forEach((p, pi) => {
     const g = p.geo, pos = g.attributes.position.array, nor = g.attributes.normal.array, n = pos.length / 3;
-    const col = new Float32Array(n * 3);
+    const col = new Float32Array(n * 3), occA = new Float32Array(n);
     _c1.set(p.color ?? '#ffffff'); if (p.colorLinear) _c1.copy(p.colorLinear);
     if (!(p.glow > 0)) { const l = _c1.r * 0.3 + _c1.g * 0.55 + _c1.b * 0.15; _c1.lerp(_gray.setRGB(l, l, l), desat); }
     for (let i = 0; i < n; i++) {
@@ -136,10 +155,16 @@ function bakeAO(parts, o = {}) {
           if (m < 1.6) occ += (1 - Math.max(0, m - 0.6)) / steps.length;
         }
       }
-      let ao = 1 / (1 + occ * 1.6);
-      ao *= 0.72 + 0.28 * Math.min(1, Math.max(0, ny * 0.6 + 0.6));          // sky visibility: undersides darker
+      occA[i] = 1 / (1 + occ * 1.6);
+    }
+    // [tex] no AO blotches: a part that sits wholly inside its neighbours used to go uniformly dark (patchy body segments with
+    // hard seams). Normalise each part's occlusion by its own bright end so only real local creases stay dark, and soften them.
+    const sorted = Float32Array.from(occA).sort(), ref = Math.max(0.05, sorted[Math.min(n - 1, Math.floor(n * 0.9))]);
+    for (let i = 0; i < n; i++) {
+      let ao = Math.min(1, occA[i] / ref);
+      ao = 0.42 + 0.58 * ao;                                                 // contact darkening only, never black goo
+      ao *= 0.8 + 0.2 * Math.min(1, Math.max(0, nor[i * 3 + 1] * 0.6 + 0.6));   // sky visibility: undersides a bit darker
       if (p.glow > 0) ao = 1;
-      ao = Math.max(ao, 0.25);
       col[i * 3] = _c1.r * ao; col[i * 3 + 1] = _c1.g * ao; col[i * 3 + 2] = _c1.b * ao;
     }
     p.vcol = col;
@@ -166,10 +191,18 @@ const METALS = {
 };
 // [gfx] PBR steel: brushed/scratched normal map + roughness map (smudges, scratches, pits) + polished edge bevels
 // (blade vertex colour 1.0 = edge strip -> lower roughness, "edge wear"); reflects scene.environment (sky).
-const N_STEEL = new THREE.Vector2(0.45, 0.45);
+// [tex] every character/weapon map: anisotropy = renderer max (<=16), trilinear mipmaps (no blurry smear at grazing angles)
+function maxAniso() { try { return Math.min(16, G?.renderer?.capabilities?.getMaxAnisotropy?.() || 8); } catch (e) { return 8; } }
+function ctex(name, opts) {
+  const t = tex(name, opts), a = maxAniso();
+  if (t.anisotropy !== a) { t.anisotropy = a; t.minFilter = THREE.LinearMipmapLinearFilter; t.generateMipmaps = true; if (t.image) t.needsUpdate = true; }
+  return t;
+}
+const N_STEEL = new THREE.Vector2(0.5, 0.5);
+const STEEL_D = 4.5;     // [tex] steel texel density: tiles per metre (blade, guards, pommels, axe heads all share it)
 function steelMaps(m, normalK = 1) {
-  m.normalMap = tex('ch_steel_n'); m.normalScale = N_STEEL.clone().multiplyScalar(normalK);
-  m.roughnessMap = tex('ch_steel_r');
+  m.normalMap = ctex('ch_steel_n'); m.normalScale = N_STEEL.clone().multiplyScalar(normalK);
+  m.roughnessMap = ctex('ch_steel_r');
   return m;
 }
 function edgeWear(m) {   // polished edges / duller flats from the blade's vertex colour
@@ -189,7 +222,7 @@ function bladeMat(metal, rarity, polish = 0) {
     const r = RARITY_IDX[rarity] || 0;
     const m = new THREE.MeshStandardMaterial({
       color: M.color, metalness: M.metal, roughness: clamp((M.rough - r * 0.03 - polish * 0.05) * 1.55, 0.12, 1),
-      map: tex('steel'), vertexColors: true, envMapIntensity: 1.35,
+      map: ctex('ch_steel'), vertexColors: true, envMapIntensity: 1.35,
     });
     return edgeWear(steelMaps(m, M.metal > 0.5 ? 1 : 0.5));
   });
@@ -199,7 +232,7 @@ function fullerMat(metal, rarity, glow) {
   return mat(`fuller|${metal}|${rarity}|${glow || ''}`, () => {
     const m = new THREE.MeshStandardMaterial({
       color: new THREE.Color(M.color).multiplyScalar(0.72), metalness: M.metal, roughness: clamp((M.rough + 0.08) * 1.5, 0, 1),
-      map: tex('steel'), envMapIntensity: 1.2,
+      map: ctex('ch_steel'), envMapIntensity: 1.2,
     });
     steelMaps(m, 0.8);
     if (glow) { m.emissive = new THREE.Color(glow); m.emissiveIntensity = rarity === 'legendary' ? 2.2 : 1.8; m.emissiveMap = runeTex(rarity === 'legendary' ? 0.35 : 0.0); m.color.multiplyScalar(0.55); }
@@ -222,40 +255,46 @@ function runeTex(baseLevel) {      // original angular glyphs for the fuller inl
     if (r() < 0.5) { g.beginPath(); g.moveTo(14, cy); g.lineTo(50, cy); g.stroke(); }
   }
   const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.channel = 1; t.anisotropy = maxAniso();     // [tex] fuller-relative uv1 (the steel maps use real-size uv)
   return (_runes[baseLevel] = t);
 }
-let _tsuka;
-function tsukaTex() {             // diamond-wrapped grip (silk over ray-skin)
-  if (_tsuka) return _tsuka;
-  const c = document.createElement('canvas'); c.width = 128; c.height = 256; const g = c.getContext('2d');
-  g.fillStyle = '#e9e2cf'; g.fillRect(0, 0, 128, 256);
-  for (let i = 0; i < 900; i++) { g.fillStyle = `rgba(150,140,120,${Math.random() * 0.5})`; g.beginPath(); g.arc(Math.random() * 128, Math.random() * 256, 1 + Math.random() * 2, 0, 7); g.fill(); }
-  g.fillStyle = '#ffffff'; g.strokeStyle = 'rgba(0,0,0,0.55)'; g.lineWidth = 3;
+const _tsuka = {};
+function tsukaTex(silk = '#26405e') {             // diamond-wrapped grip (silk over ray-skin)
+  if (_tsuka[silk]) return _tsuka[silk];
+  // [tex] 256x512: ray-skin nodules in the diamonds + silk braid with individual threads (was 128x256 soft blobs)
+  const c = document.createElement('canvas'); c.width = 256; c.height = 512; const g = c.getContext('2d'); const r = rngFrom(4242);
+  g.fillStyle = '#ece6d4'; g.fillRect(0, 0, 256, 512);
+  for (let i = 0; i < 2600; i++) { const x = r() * 256, y = r() * 512, rr = 1.2 + r() * 2.2; const gr = g.createRadialGradient(x - rr * 0.3, y - rr * 0.3, 0, x, y, rr); gr.addColorStop(0, 'rgba(255,255,250,0.9)'); gr.addColorStop(0.7, 'rgba(205,195,170,0.6)'); gr.addColorStop(1, 'rgba(120,110,90,0.5)'); g.fillStyle = gr; g.beginPath(); g.arc(x, y, rr, 0, 7); g.fill(); }
+  g.lineJoin = 'round';
   for (let k = -1; k < 5; k++) {
-    const y = k * 64;
+    const y = k * 128;
     for (const dir of [1, -1]) {
-      g.beginPath(); g.moveTo(0, y + 32 - dir * 32 + 0); g.lineTo(64, y + 32); g.lineTo(128, y + 32 - dir * 32);
-      g.lineTo(128, y + 32 - dir * 32 + 26 * dir); g.lineTo(64, y + 32 + 26 * dir); g.lineTo(0, y + 32 - dir * 32 + 26 * dir); g.closePath();
-      g.fillStyle = '#d8d8d8'; g.fill(); g.stroke();
+      g.beginPath(); g.moveTo(0, y + 64 - dir * 64); g.lineTo(128, y + 64); g.lineTo(256, y + 64 - dir * 64);
+      g.lineTo(256, y + 64 - dir * 64 + 52 * dir); g.lineTo(128, y + 64 + 52 * dir); g.lineTo(0, y + 64 - dir * 64 + 52 * dir); g.closePath();
+      g.fillStyle = silk; g.fill();
+      g.save(); g.clip();                                   // silk threads along each band
+      for (let q = -60; q < 60; q += 3) { g.strokeStyle = `rgba(${q % 2 ? 255 : 0},${q % 2 ? 255 : 0},${q % 2 ? 255 : 0},0.13)`; g.lineWidth = 1.2; g.beginPath(); g.moveTo(0, y + 64 - dir * 64 + q + 26 * dir); g.lineTo(128, y + 64 + q + 26 * dir); g.lineTo(256, y + 64 - dir * 64 + q + 26 * dir); g.stroke(); }
+      g.restore();
+      g.strokeStyle = 'rgba(0,0,0,0.6)'; g.lineWidth = 4; g.stroke();
     }
   }
-  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(2, 1.2);
-  return (_tsuka = t);
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(2, 1); t.anisotropy = maxAniso();
+  return (_tsuka[silk] = t);
 }
 function fitMat(metal) {        // guard / pommel metal
   const M = METALS[metal] || METALS.iron;
-  return mat(`fit|${metal}`, () => steelMaps(new THREE.MeshStandardMaterial({ color: M.color, metalness: M.metal, roughness: clamp((M.rough + 0.05) * 1.6, 0.15, 1), map: tex('steel'), envMapIntensity: 1.25 }), 0.5));
+  return mat(`fit|${metal}`, () => steelMaps(new THREE.MeshStandardMaterial({ color: M.color, metalness: M.metal, roughness: clamp((M.rough + 0.05) * 1.6, 0.15, 1), map: ctex('ch_steel'), envMapIntensity: 1.25 }), 0.7));
 }
 function gripMat(kind, color) {
   return mat(`grip|${kind}|${color}`, () => {
-    const rep = kind === 'wood' ? [1, 1] : kind === 'cloth' ? [2, 1.4] : [1, 0.8];
-    const t = kind === 'wood' ? tex('wood', { repeat: rep }) : kind === 'tsuka' ? tsukaTex() : tex('leather', { repeat: rep });
-    const m = new THREE.MeshStandardMaterial({ color, map: t, roughness: kind === 'wood' ? 0.62 : kind === 'cloth' ? 0.92 : 0.72, metalness: 0 });
-    if (kind !== 'tsuka') { m.normalMap = tex(kind === 'wood' ? 'ch_wood_n' : 'ch_leather_n', { repeat: rep }); m.normalScale = new THREE.Vector2(1, 1); }
+    // [tex] grips carry real-size lathe UVs (u = once around, v = metres / circumference), so the maps tile 1:1 — no stretch
+    const t = kind === 'wood' ? ctex('ch_wood') : kind === 'tsuka' ? tsukaTex(color) : ctex('ch_leather');
+    const m = new THREE.MeshStandardMaterial({ color: kind === 'tsuka' ? '#ffffff' : new THREE.Color(color).multiplyScalar(kind === 'wood' ? 1 : 1.25), map: t, roughness: kind === 'wood' ? 0.62 : kind === 'cloth' ? 0.92 : 0.68, metalness: 0 });
+    if (kind !== 'tsuka') { m.normalMap = ctex(kind === 'wood' ? 'ch_wood_n' : 'ch_leather_n'); m.normalScale = new THREE.Vector2(1, 1); }
     return m;
   });
 }
-function woodMat(color = '#a77a4c') { return mat(`wood|${color}`, () => new THREE.MeshStandardMaterial({ color, map: tex('wood'), normalMap: tex('ch_wood_n'), normalScale: new THREE.Vector2(0.8, 0.8), roughness: 0.66, metalness: 0 })); }
+function woodMat(color = '#a77a4c') { return mat(`wood|${color}`, () => new THREE.MeshStandardMaterial({ color: new THREE.Color(color).multiplyScalar(1.15), map: ctex('ch_wood'), normalMap: ctex('ch_wood_n'), normalScale: new THREE.Vector2(0.9, 0.9), roughness: 0.66, metalness: 0 })); }
 function gemMat(color) { return mat(`gem|${color}`, () => new THREE.MeshStandardMaterial({ color, emissive: color, emissiveIntensity: 1.2, roughness: 0.08, metalness: 0.2 })); }
 
 // =====================================================================================
@@ -308,25 +347,30 @@ function bladeGeo(o) {
   const parts = [];
   for (let k = 0; k < R; k++) {
     const pa = ring[k], pb = ring[(k + 1) % R];
-    const P = [], U = [], I = [];
+    const P = [], U = [], U1 = [], I = [];
     stations.forEach((s, i) => {
       const a = pa(s), b = pb(s);
       P.push(a[0] + s.cx, s.y, a[1], b[0] + s.cx, s.y, b[1]);
-      if (kinds[k] === 1) { const fw = Math.max(s.fw, 1e-5) * 2; U.push(a[0] / fw + 0.5, s.y * 3.2, b[0] / fw + 0.5, s.y * 3.2); }
-      else U.push((a[0] / (hw0 * 2)) + 0.5, s.y * 1.6, (b[0] / (hw0 * 2)) + 0.5, s.y * 1.6);
+      // [tex] uv = real size (same texel density across and along the blade -> no 15:1 smear); uv1 = fuller-relative (runes)
+      // bevel strips use their true surface width (x + z), so the steep edge bevels aren't squeezed either
+      const ua = (a[0] + Math.sign(a[0] || 1) * Math.abs(a[1]) * 0.5) * STEEL_D, ub = (b[0] + Math.sign(b[0] || 1) * Math.abs(b[1]) * 0.5) * STEEL_D;
+      U.push(ua + 0.5, s.y * STEEL_D, ub + 0.5, s.y * STEEL_D);
+      if (kinds[k] === 1) { const fw = Math.max(s.fw, 1e-5) * 2; U1.push(a[0] / fw + 0.5, s.y * 3.2, b[0] / fw + 0.5, s.y * 3.2); }
+      else U1.push(0, 0, 0, 0);
       if (i < N) { const v = i * 2; I.push(v, v + 2, v + 1, v + 1, v + 2, v + 3); }
     });
     const g = new THREE.BufferGeometry();
     g.setAttribute('position', new THREE.Float32BufferAttribute(P, 3));
     g.setAttribute('uv', new THREE.Float32BufferAttribute(U, 2));
     g.setIndex(I); g.computeVertexNormals();
+    const uv1 = new Float32Array(U1);
     // make sure normals face outward (winding depends on ring direction)
     const kind = kinds[k];
     const bright = kind === 2 ? 1.0 : kind === 1 ? 0.9 : 0.8;
-    parts.push({ geo: g, mat: kind === 1 ? 1 : 0, color: new THREE.Color(bright, bright, bright) });
+    parts.push({ geo: g, mat: kind === 1 ? 1 : 0, color: new THREE.Color(bright, bright, bright), uv1 });
   }
   // flat cap at the base (hidden under the guard, but closes the shape)
-  const out = mergeParts(parts, { colors: true });
+  const out = mergeParts(parts, { colors: true, extra: { uv1: 2 } });
   out.userData = { stations };
   return out;
 }
@@ -338,8 +382,7 @@ function extrudeShape(pts, depth, bevel = 0.003, curveSeg = 6) {
   sh.closePath();
   const g = new THREE.ExtrudeGeometry(sh, { depth, bevelEnabled: bevel > 0, bevelThickness: bevel, bevelSize: bevel, bevelSegments: 2, curveSegments: curveSeg });
   g.translate(0, 0, -depth / 2);
-  const uv = g.attributes.uv; for (let i = 0; i < uv.count; i++) uv.setXY(i, uv.getX(i) * 9, uv.getY(i) * 9);   // [gfx] metre UVs -> ~11 cm tiles
-  return g;
+  return boxUV(g);   // [tex] uniform real-size steel density (stock extrude side-wall UVs stretch along the outline)
 }
 
 const TYPE_DEFAULTS = {
@@ -387,13 +430,14 @@ export function buildWeapon(itemDef = {}, opts = {}) {
     const shaft = look.shaft;
     const bottom = type === 'spear' ? -0.78 : -0.14, top = bottom + shaft;
     const shaftR = type === 'spear' ? 0.0155 : 0.017;
-    const haft = lathe([[shaftR * 0.9, bottom], [shaftR, bottom + 0.05], [shaftR * 1.05, (bottom + top) / 2], [shaftR * 0.95, top - 0.05], [shaftR * 0.85, top]], 12);
+    const haft = latheUV(lathe([[shaftR * 0.9, bottom], [shaftR, bottom + 0.05], [shaftR * 1.05, (bottom + top) / 2], [shaftR * 0.95, top - 0.05], [shaftR * 0.85, top]], 12), shaftR, 4);   // [tex] wood tile = circ x 4 circ
     add(haft, woodMat(type === 'spear' ? '#b18a5c' : '#9a6c42'));
     // leather wraps at hand positions
     const wraps = [];
     const w1 = lathe([[shaftR + 0.003, -0.08], [shaftR + 0.0045, -0.07], [shaftR + 0.0045, 0.08], [shaftR + 0.003, 0.09]], 12);
     wraps.push({ geo: w1 });
     if (type === 'spear') wraps.push({ geo: lathe([[shaftR + 0.003, -0.55], [shaftR + 0.0045, -0.54], [shaftR + 0.0045, -0.36], [shaftR + 0.003, -0.35]], 12) });
+    wraps.forEach(w => latheUV(w.geo, shaftR + 0.0045));
     add(mergeParts(wraps), gripMat('leather', look.gripColor)).userData.noShadow = true;
     // metal bands / butt
     fitParts.push({ geo: lathe([[shaftR * 1.15, bottom - 0.002], [shaftR * 1.25, bottom + 0.01], [shaftR * 1.2, bottom + 0.035], [shaftR * 1.05, bottom + 0.04]], 12) });
@@ -433,7 +477,7 @@ export function buildWeapon(itemDef = {}, opts = {}) {
       const bits = [{ geo: bit(1), color: '#ffffff' }];
       if (head === 'double') bits.push({ geo: bit(-1), color: '#ffffff' });
       else fitParts.push({ geo: X(cone(0.012, 0.05, 6), [-0.045, hy, 0], [0, 0, Math.PI / 2]) });  // back spike
-      add(mergeParts(bits, { colors: true }), bladeMat(look.metal, rarity, 1));
+      add(boxUV(mergeParts(bits, { colors: true })), bladeMat(look.metal, rarity, 1));
       if (glow) fitParts.push({ geo: X(sph(0.012, 10, 8), [0, hy, 0.02]), gem: true });
       base.set(0, 0.0, 0); tip.set(W * 0.9, hy, 0); hitBase = new V3(0, hy - 0.06, 0);
     }
@@ -443,7 +487,7 @@ export function buildWeapon(itemDef = {}, opts = {}) {
     const gr = type === 'katana' ? 0.0155 : type === 'dagger' ? 0.0135 : type === 'greatsword' ? 0.0165 : 0.0148;
     const gl = gripLen;
     const gp = [[gr * 0.92, -gl], [gr * 1.0, -gl + 0.012], [gr * 1.08, -gl * 0.5], [gr * 1.0, -0.012], [gr * 0.92, 0]];
-    const gripG = lathe(gp, 14);
+    const gripG = latheUV(lathe(gp, 14), gr);   // [tex] stock lathe v is per profile point (12 mm and 80 mm spans got the same texture) -> real size
     if (type === 'katana') {        // diamond-wrapped tsuka: oval section
       gripG.scale(0.85, 1, 1.12);
     }
@@ -525,7 +569,7 @@ export function buildWeapon(itemDef = {}, opts = {}) {
     if (type === 'greatsword') secondGrip = new V3(0, -gl * 0.72, 0);
     if (type === 'katana') secondGrip = new V3(0, -gl * 0.7, 0);
   }
-  if (fitParts.length) add(mergeParts(fitParts), fit);
+  if (fitParts.length) add(boxUV(mergeParts(fitParts)), fit);   // [tex] lathe/sphere/cone fittings: uniform real-size steel UVs
   // legendary: soft additive aura along the blade (one extra cheap mesh)
   if (glow && RARITY_IDX[rarity] >= 4) {
     const auraLen = tip.distanceTo(hitBase || base);
@@ -566,50 +610,62 @@ function auraTex() {
 // derivative bump mapping (no tangents needed), albedo + roughness variation per surface. Params:
 //   chan: rgb weights picking the height channel, f: frequency (1/m), amp: bump depth (m), alb: albedo variation,
 //   rv: roughness variation, weave: 1 = procedural cloth weave on top.
-const SURF_LIST = ['none', 'skin', 'fur', 'scale', 'bark', 'cloth', 'metal', 'rock', 'moss', 'leather', 'chitin', 'ice', 'bone', 'mail', 'hair', 'wood', 'leaf'];
+// [tex] two packed height maps: ch_detail (R fur strands in locks, G scales/cells, B bark plates + fibres) and
+// ch_detail2 (R woven cloth threads, G skin/leather pores + pebble + wrinkles, B metal: hammer dents, scratches, pits).
+// chan = weights on detail A rgb, chan2 = weights on detail B rgb. f = tiles per metre (real-size texel density).
+const SURF_LIST = ['none', 'skin', 'fur', 'scale', 'bark', 'cloth', 'metal', 'rock', 'moss', 'leather', 'chitin', 'ice', 'bone', 'mail', 'hair', 'wood', 'leaf', 'lava'];
 const SURF = Object.fromEntries(SURF_LIST.map((n, i) => [n, i]));
 const SURF_P = {
   none: { chan: [0, 0, 0], f: 1, amp: 0, alb: 0, rv: 0 },
-  skin: { chan: [0, 0, 1], f: 11, amp: 0.0006, alb: 0.12, rv: 0.1 },
-  fur: { chan: [1, 0, 0], f: 6.5, amp: 0.005, alb: 0.6, rv: 0.1 },
+  skin: { chan2: [0, 1, 0], f: 9, amp: 0.00035, alb: 0.1, rv: 0.22 },
+  fur: { chan: [1, 0, 0], f: 5, amp: 0.0035, alb: 0.55, rv: 0.1 },
   scale: { chan: [0, 1, 0], f: 9, amp: 0.0022, alb: 0.38, rv: 0.25 },
-  bark: { chan: [0, 0, 1], f: 2.6, amp: 0.009, alb: 0.6, rv: 0.1 },
-  cloth: { chan: [0, 0, 1], f: 5, amp: 0.0006, alb: 0.18, rv: 0.05, weave: 1 },
-  metal: { chan: [1, 0, 0], f: 3.5, amp: 0.0009, alb: 0.16, rv: 0.5 },
-  rock: { chan: [0, 1, 0.5], f: 2.4, amp: 0.012, alb: 0.5, rv: 0.1 },
-  moss: { chan: [1, 0, 0.4], f: 12, amp: 0.0025, alb: 0.5, rv: 0.05 },
-  leather: { chan: [0, 0.3, 0.7], f: 9, amp: 0.0012, alb: 0.25, rv: 0.25 },
-  chitin: { chan: [0, 1, 0], f: 2.2, amp: 0.002, alb: 0.25, rv: 0.4 },
-  ice: { chan: [0, 0.6, 0.4], f: 1.6, amp: 0.003, alb: 0.12, rv: 0.6 },
-  bone: { chan: [0, 0, 1], f: 7, amp: 0.0012, alb: 0.2, rv: 0.15 },
-  mail: { chan: [0, 1, 0], f: 55, amp: 0.0012, alb: 0.45, rv: 0.3 },
-  hair: { chan: [1, 0, 0], f: 14, amp: 0.0015, alb: 0.45, rv: 0.15 },
-  wood: { chan: [0, 0, 1], f: 5, amp: 0.002, alb: 0.4, rv: 0.1 },
+  bark: { chan: [0, 0, 1], f: 2.2, amp: 0.012, alb: 0.6, rv: 0.12 },
+  cloth: { chan2: [1, 0, 0], f: 5.5, amp: 0.0006, alb: 0.4, rv: 0.08 },      // ~3 mm homespun threads
+  metal: { chan2: [0, 0, 1], f: 3, amp: 0.001, alb: 0.12, rv: 0.8 },
+  rock: { chan: [0, 1, 0.6], f: 2.4, amp: 0.012, alb: 0.5, rv: 0.12 },
+  moss: { chan: [1, 0, 0.3], f: 10, amp: 0.0025, alb: 0.5, rv: 0.05 },
+  leather: { chan2: [0, 1, 0], f: 6, amp: 0.0006, alb: 0.22, rv: 0.3 },
+  chitin: { chan: [0, 1, 0], chan2: [0, 0, 0.5], f: 2.2, amp: 0.002, alb: 0.25, rv: 0.45 },
+  ice: { chan: [0, 0.6, 0], chan2: [0, 0, 0.5], f: 1.6, amp: 0.003, alb: 0.14, rv: 0.6 },
+  bone: { chan: [0, 0, 0.3], chan2: [0, 0.7, 0], f: 6, amp: 0.0008, alb: 0.18, rv: 0.2 },
+  mail: { chan: [0, 1, 0], chan2: [0, 0, 0.3], f: 5, amp: 0.0012, alb: 0.4, rv: 0.35 },
+  hair: { chan: [1, 0, 0], f: 9, amp: 0.0015, alb: 0.45, rv: 0.15 },
+  wood: { chan: [0, 0, 1], f: 6, amp: 0.002, alb: 0.4, rv: 0.1 },
   leaf: { chan: [0, 0.5, 0.5], f: 7, amp: 0.0012, alb: 0.3, rv: 0.1 },
+  lava: { chan: [0, 1, 0.3], f: 3, amp: 0.002, alb: 0.3, rv: 0.1, lava: 1 },     // glowing cores: dark crust cells over bright cracks
 };
-const SURF_U = { a: SURF_LIST.map(n => new THREE.Vector4(...SURF_P[n].chan, SURF_P[n].f)), b: SURF_LIST.map(n => new THREE.Vector4(SURF_P[n].amp, SURF_P[n].alb, SURF_P[n].rv, SURF_P[n].weave || 0)) };
+const SURF_U = {
+  a: SURF_LIST.map(n => new THREE.Vector4(...(SURF_P[n].chan || [0, 0, 0]), SURF_P[n].f)),
+  b: SURF_LIST.map(n => new THREE.Vector4(SURF_P[n].amp, SURF_P[n].alb, SURF_P[n].rv, SURF_P[n].lava || 0)),
+  c: SURF_LIST.map(n => new THREE.Vector4(...(SURF_P[n].chan2 || [0, 0, 0]), 0)),
+};
 function surfId(x) { return typeof x === 'number' ? x : (SURF[x] ?? SURF.skin); }
-let _detTex = null;
+let _detTex = null, _detTex2 = null;
 function detailTex() {
-  if (!_detTex) { _detTex = tex('ch_detail', { srgb: false }); }
+  if (!_detTex) { _detTex = ctex('ch_detail', { srgb: false }); }
   return _detTex;
+}
+function detailTex2() {
+  if (!_detTex2) { _detTex2 = ctex('ch_detail2', { srgb: false }); }
+  return _detTex2;
 }
 function creatureMat(detK = 1) {
   const m = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 1, metalness: 0, envMapIntensity: 1.0, emissive: '#000000' });
-  const det = detailTex();
+  const det = detailTex(), det2 = detailTex2();
   m.onBeforeCompile = (sh) => {
-    sh.uniforms.detMap = { value: det };
-    sh.uniforms.surfA = { value: SURF_U.a }; sh.uniforms.surfB = { value: SURF_U.b }; sh.uniforms.detK = { value: detK };
+    sh.uniforms.detMap = { value: det }; sh.uniforms.detMap2 = { value: det2 };
+    sh.uniforms.surfA = { value: SURF_U.a }; sh.uniforms.surfB = { value: SURF_U.b }; sh.uniforms.surfC = { value: SURF_U.c }; sh.uniforms.detK = { value: detK };
     sh.vertexShader = sh.vertexShader.replace('#include <common>', `#include <common>
 attribute float glow; attribute vec2 pbr; attribute float surf;
-uniform vec4 surfA[${SURF_LIST.length}]; uniform vec4 surfB[${SURF_LIST.length}]; uniform float detK;
-varying float vGlow; varying vec2 vPbr; varying vec3 vObjP; varying vec3 vObjN; varying vec4 vSA; varying vec4 vSB;`)
+uniform vec4 surfA[${SURF_LIST.length}]; uniform vec4 surfB[${SURF_LIST.length}]; uniform vec4 surfC[${SURF_LIST.length}]; uniform float detK;
+varying float vGlow; varying vec2 vPbr; varying vec3 vObjP; varying vec3 vObjN; varying vec4 vSA; varying vec4 vSB; varying vec3 vSC;`)
       .replace('#include <begin_vertex>', `#include <begin_vertex>
-vGlow = glow; vPbr = pbr; int si = int(surf + 0.5); vSA = surfA[si]; vSB = surfB[si];
+vGlow = glow; vPbr = pbr; int si = int(surf + 0.5); vSA = surfA[si]; vSB = surfB[si]; vSC = surfC[si].xyz;
 vObjP = position * vSA.w * detK; vObjN = normal;`);
     sh.fragmentShader = sh.fragmentShader.replace('#include <common>', `#include <common>
-uniform sampler2D detMap;
-varying float vGlow; varying vec2 vPbr; varying vec3 vObjP; varying vec3 vObjN; varying vec4 vSA; varying vec4 vSB;
+uniform sampler2D detMap; uniform sampler2D detMap2;
+varying float vGlow; varying vec2 vPbr; varying vec3 vObjP; varying vec3 vObjN; varying vec4 vSA; varying vec4 vSB; varying vec3 vSC;
 float detH;
 vec3 detBump(vec3 pos, vec3 n, float h, float k) {
   vec3 dpdx = dFdx(pos), dpdy = dFdy(pos);
@@ -622,19 +678,24 @@ vec3 detBump(vec3 pos, vec3 n, float h, float k) {
       .replace('#include <map_fragment>', `
   detH = 0.5;
   if (vSB.x > 0.0) {
-    vec3 tw = pow(abs(normalize(vObjN)), vec3(4.0)); tw /= (tw.x + tw.y + tw.z);
-    vec3 s = texture2D(detMap, vObjP.zy).rgb * tw.x + texture2D(detMap, vObjP.xz).rgb * tw.y + texture2D(detMap, vObjP.xy).rgb * tw.z;
-    detH = dot(s, vSA.xyz) / max(0.001, vSA.x + vSA.y + vSA.z);
-    if (vSB.w > 0.5) { vec3 q = vObjP * 18.0; float wv = (sin(q.x + q.z) * sin(q.y * 1.02) * 0.5 + 0.5); detH = mix(detH, wv, 0.6); }
+    // [tex] sharp triplanar weights (pow 12 + cut) so the three projections don't cross-fade into a blurred ghosted mush
+    vec3 tw = pow(abs(normalize(vObjN)), vec3(12.0)); tw = max(tw - 0.02 * (tw.x + tw.y + tw.z), 0.0); tw /= (tw.x + tw.y + tw.z + 1e-5);
+    vec3 s = vec3(0.0), s2 = vec3(0.0);
+    float wa = vSA.x + vSA.y + vSA.z, wb = vSC.x + vSC.y + vSC.z;
+    if (wa > 0.0) s = texture2D(detMap, vObjP.zy).rgb * tw.x + texture2D(detMap, vObjP.xz).rgb * tw.y + texture2D(detMap, vObjP.xy).rgb * tw.z;
+    if (wb > 0.0) s2 = texture2D(detMap2, vObjP.zy).rgb * tw.x + texture2D(detMap2, vObjP.xz).rgb * tw.y + texture2D(detMap2, vObjP.xy).rgb * tw.z;
+    detH = (dot(s, vSA.xyz) + dot(s2, vSC)) / max(0.001, wa + wb);
     diffuseColor.rgb *= clamp(1.0 + vSB.y * (detH - 0.5) * 2.0, 0.25, 1.6);
   }`)
       .replace('#include <roughnessmap_fragment>', 'float roughnessFactor = clamp(vPbr.x + vSB.z * (0.5 - detH) * 0.6, 0.04, 1.0);')
       .replace('#include <metalnessmap_fragment>', 'float metalnessFactor = vPbr.y;')
       .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
   if (vSB.x > 0.0) normal = detBump(-vViewPosition, normal, detH, vSB.x);`)
-      .replace('#include <emissivemap_fragment>', '#include <emissivemap_fragment>\n totalEmissiveRadiance += vColor.rgb * vGlow;');
+      .replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
+  float glowK = vSB.w > 0.5 ? (0.12 + 1.9 * smoothstep(0.25, 0.85, 1.0 - detH)) : 1.0;   // lava: crust cells dark, cracks bright
+  totalEmissiveRadiance += vColor.rgb * vGlow * glowK;`);
   };
-  m.customProgramCacheKey = () => 'ss27creature2';
+  m.customProgramCacheKey = () => 'ss27creature3';
   return m;
 }
 function shadowFlags(o, cast = true, recv = true) { o.castShadow = cast; o.receiveShadow = recv; o.userData.castShadow = cast; o.userData.receiveShadow = recv; }
@@ -1191,7 +1252,7 @@ ENEMY_BUILDERS.cinderimp = () => {
 };
 ENEMY_BUILDERS.slagbrute = () => {
   const R = new Rig(), c = { rock: '#3a3230', rock2: '#55463e', glow: '#ff7a20', iron: '#2a2628' };
-  R.surfs({ [c.rock]: 'rock', [c.rock2]: 'rock', '#b8400c': 'rock', [c.iron]: 'metal' }, 'rock'); R.detK = 0.8; R.aoReach = 0.1;
+  R.surfs({ [c.rock]: 'rock', [c.rock2]: 'rock', '#b8400c': 'lava', [c.iron]: 'metal' }, 'rock');   // [tex] molten core: crust + cracks R.detK = 0.8; R.aoReach = 0.1;
   const P = { S: 1.32, hipH: 0.8, torso: 0.28, neckY: 0.28, neckZ: 0.08, shoulder: 0.34, shoulderY: 0.16, arm: 0.36, fore: 0.36, legW: 0.15 };
   const H = humanoid(R, P), S = H.S;
   humanLimbs(R, H, { leg: c.rock, leg2: c.rock2, arm: c.rock, fore: c.rock2, foot: c.rock, hand: c.rock2 }, { thighR: 0.12, kneeR: 0.1, ankleR: 0.09, armR: 0.13, elbowR: 0.1, wristR: 0.09, noHands: true, footW: 1.6, footL: 1.3 });
