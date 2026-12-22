@@ -12,7 +12,7 @@ const hitCd = new Map(), clashCd = new Map();
 // sparks
 const SPARK_N = 220; let sparkPts, sparkGeo, sparkCol, sparks = [], sparkHead = 0;
 // trail
-const TRAIL_N = 16; let trail, trailPos, trailCol, trailBuf = [], trailHead = 0, trailColor;
+const TRAIL_N = 24; let trail, trailPos, trailCol, trailBuf = [], trailHead = 0, trailColor;
 
 export function init(g) {
   game = g; THREE = g.THREE; D = g.data;
@@ -35,7 +35,7 @@ export function init(g) {
     baseDamage, swingFactor, sparks: burst, guards, bladeNear, rebuild: () => { weaponKey = ''; }, update, segSegDist,
     hitEnemy, flashBlade,
   });
-  game.on('areaChanged', () => { hasPrev = false; hitCd.clear(); clashCd.clear(); });
+  game.on('areaChanged', () => { hasPrev = false; hitCd.clear(); clashCd.clear(); resetTrail(); });
   game.on('equip', () => { weaponKey = ''; });
   return C;
 }
@@ -88,8 +88,7 @@ function rebuildIfNeeded() {
   holder.add(w.group);
   w.group.traverse((o) => { if (o.isMesh) o.frustumCulled = false; });
   st.twoHanded = typeInfo?.hands === 2; st.gripped = false; hasPrev = false;
-  trailColor.set(D.RARITY_COLORS?.[d.rarity] || '#ffffff');
-  if (d.rarity === 'common') trailColor.set('#dfe6f0');
+  setTrailTint(d.rarity);   // [u3]
 }
 
 /* ---------------- damage ---------------- */
@@ -140,35 +139,86 @@ function updateSparks(dt) {
   }
   sparkGeo.attributes.position.needsUpdate = true; sparkCol.needsUpdate = true;
 }
+// [u3] slash trail: soft, see-through ribbon (normal blending, gradient alpha texture, low-alpha rarity tint),
+// time-based fade, Catmull-Rom smoothed between frame samples. 1 draw call, preallocated buffers.
+const TRAIL_SUB = 3, TRAIL_COLS = (TRAIL_N - 1) * TRAIL_SUB + 1, TRAIL_LIFE = 0.2, TRAIL_ALPHA = 0.5;
+let trailUv, trailClock = 0, trailFlash = null;
+function makeTrailTex() {
+  // alpha profile across the blade (v: 0 = inner edge near the hilt, 1 = tip edge): soft fade-in, densest just inside
+  // the tip edge, feathered outer rim; faint lengthwise streaks so it reads as air/motion, not a solid sheet.
+  const W = 8, H = 128, cv = document.createElement('canvas'); cv.width = W; cv.height = H;
+  const c = cv.getContext('2d'), img = c.createImageData(W, H); let seed = 7;
+  const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+  const streak = []; for (let y = 0; y < H; y++) streak.push(0.72 + 0.28 * rnd());
+  for (let y = 0; y < H; y++) {
+    const v = 1 - y / (H - 1);                                    // canvas top = v 1 (flipY)
+    const inner = THREE.MathUtils.smoothstep(v, 0.0, 0.62), rim = 1 - THREE.MathUtils.smoothstep(v, 0.86, 1.0);
+    const s = 0.5 * (streak[y] + streak[Math.max(0, y - 1)]);
+    const a = Math.pow(inner, 1.6) * rim * s;
+    for (let x = 0; x < W; x++) { const i = (y * W + x) * 4; img.data[i] = img.data[i + 1] = img.data[i + 2] = Math.round(255 * a); img.data[i + 3] = 255; }
+  }
+  c.putImageData(img, 0, 0);
+  const t = new THREE.CanvasTexture(cv); t.wrapS = THREE.ClampToEdgeWrapping; t.wrapT = THREE.ClampToEdgeWrapping; t.colorSpace = THREE.NoColorSpace;
+  return t;
+}
 function makeTrail() {
-  trailColor = new THREE.Color(1, 1, 1);
-  const g = new THREE.BufferGeometry();
-  trailPos = new THREE.BufferAttribute(new Float32Array(TRAIL_N * 2 * 3), 3).setUsage(THREE.DynamicDrawUsage);
-  trailCol = new THREE.BufferAttribute(new Float32Array(TRAIL_N * 2 * 3), 3).setUsage(THREE.DynamicDrawUsage);
-  g.setAttribute('position', trailPos); g.setAttribute('color', trailCol);
+  trailColor = new THREE.Color(0.66, 0.72, 0.8); trailFlash = new THREE.Color();
+  const g = new THREE.BufferGeometry(), NV = TRAIL_COLS * 2;
+  trailPos = new THREE.BufferAttribute(new Float32Array(NV * 3), 3).setUsage(THREE.DynamicDrawUsage);
+  trailCol = new THREE.BufferAttribute(new Float32Array(NV * 4), 4).setUsage(THREE.DynamicDrawUsage);   // rgba -> vertex alpha
+  trailUv = new THREE.BufferAttribute(new Float32Array(NV * 2), 2);
+  for (let i = 0; i < TRAIL_COLS; i++) { const u = i / (TRAIL_COLS - 1); trailUv.setXY(i * 2, u, 0); trailUv.setXY(i * 2 + 1, u, 1); }
+  g.setAttribute('position', trailPos); g.setAttribute('color', trailCol); g.setAttribute('uv', trailUv);
   const idx = [];
-  for (let i = 0; i < TRAIL_N - 1; i++) { const a = i * 2, b = a + 1, c = a + 2, d = a + 3; idx.push(a, b, c, b, d, c); }
+  for (let i = 0; i < TRAIL_COLS - 1; i++) { const a = i * 2, b = a + 1, c = a + 2, d = a + 3; idx.push(a, b, c, b, d, c); }
   g.setIndex(idx);
-  trail = new THREE.Mesh(g, new THREE.MeshBasicMaterial({ vertexColors: true, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide, toneMapped: false, fog: false }));
-  trail.frustumCulled = false; trail.renderOrder = 4; game.scene.add(trail);
-  for (let i = 0; i < TRAIL_N; i++) trailBuf.push({ b: new THREE.Vector3(), t: new THREE.Vector3(), k: 0 });
+  trail = new THREE.Mesh(g, new THREE.MeshBasicMaterial({ vertexColors: true, alphaMap: makeTrailTex(), transparent: true, blending: THREE.NormalBlending,
+    depthWrite: false, side: THREE.DoubleSide, toneMapped: false, fog: true }));
+  trail.name = 'slashTrail'; trail.frustumCulled = false; trail.renderOrder = 4; trail.castShadow = false; trail.receiveShadow = false; game.scene.add(trail);
+  for (let i = 0; i < TRAIL_N; i++) trailBuf.push({ b: new THREE.Vector3(), t: new THREE.Vector3(), k: 0, at: -9 });
+}
+/** soft, desaturated tint from the weapon's rarity (never pure white) */
+function setTrailTint(rarity) {
+  const steel = _f.set(0.55, 0.66, 0.82);
+  if (!rarity || rarity === 'common') { trailColor.setRGB(steel.x, steel.y, steel.z); return; }
+  trailColor.set(D.RARITY_COLORS?.[rarity] || '#9fb2c8');
+  trailColor.r = trailColor.r * 0.6 + steel.x * 0.4; trailColor.g = trailColor.g * 0.6 + steel.y * 0.4; trailColor.b = trailColor.b * 0.6 + steel.z * 0.4;
 }
 let flashT = 0, flashColor = null;
 function flashBlade(color, secs = 0.4) { flashColor = color; flashT = secs; }
+function crPt(p0, p1, p2, p3, t, out) {   // Catmull-Rom (uniform)
+  const t2 = t * t, t3 = t2 * t;
+  const a = -0.5 * t3 + t2 - 0.5 * t, b = 1.5 * t3 - 2.5 * t2 + 1, c = -1.5 * t3 + 2 * t2 + 0.5 * t, d = 0.5 * t3 - 0.5 * t2;
+  out.x = p0.x * a + p1.x * b + p2.x * c + p3.x * d; out.y = p0.y * a + p1.y * b + p2.y * c + p3.y * d; out.z = p0.z * a + p1.z * b + p2.z * c + p3.z * d;
+  return out;
+}
+function resetTrail() { for (const e of trailBuf) e.k = 0; }
 function updateTrail(dt) {
+  trailClock += dt;
   const s = trailBuf[trailHead = (trailHead + 1) % TRAIL_N];
-  s.b.lerpVectors(base, tip, 0.35); s.t.copy(tip);
-  const want = THREE.MathUtils.clamp((st.speed - 2.5) / 4, 0, 1) * (st.limp ? 0 : 1);
-  s.k = flashT > 0 ? Math.max(want, 0.8) : want;
+  s.b.lerpVectors(base, tip, 0.3); s.t.copy(tip); s.at = trailClock;
+  // only real swings leave a trail: ramps in just under the damage threshold
+  const reach = typeInfo?.reach || 0.85, kk = THREE.MathUtils.clamp(0.55 + 0.45 * reach / 0.85, 0.7, 1.4);
+  const want = weapon && !st.limp && holder.visible ? THREE.MathUtils.smoothstep(st.speed, 2.2 * kk, 5.5 * kk) : 0;
   flashT -= dt;
+  s.k = flashT > 0 && flashColor != null ? Math.max(want, 0.45) : want;
+  const col = flashT > 0 && flashColor != null ? trailFlash.set(flashColor).lerp(trailColor, 0.35) : trailColor;
   const P = trailPos.array, Cc = trailCol.array; let any = false;
-  const col = flashT > 0 && flashColor != null ? _tmpColor.set(flashColor) : trailColor;
-  for (let i = 0; i < TRAIL_N; i++) {
-    const e = trailBuf[(trailHead - i + TRAIL_N) % TRAIL_N];
-    const age = 1 - i / (TRAIL_N - 1); const k = e.k * age * 0.7; if (k > 0.01) any = true;
-    P[i * 6] = e.b.x; P[i * 6 + 1] = e.b.y; P[i * 6 + 2] = e.b.z; P[i * 6 + 3] = e.t.x; P[i * 6 + 4] = e.t.y; P[i * 6 + 5] = e.t.z;
-    Cc[i * 6] = col.r * k * 0.25; Cc[i * 6 + 1] = col.g * k * 0.25; Cc[i * 6 + 2] = col.b * k * 0.25;
-    Cc[i * 6 + 3] = col.r * k; Cc[i * 6 + 4] = col.g * k; Cc[i * 6 + 5] = col.b * k;
+  const smp = (i) => trailBuf[(trailHead - Math.max(0, Math.min(TRAIL_N - 1, i)) + TRAIL_N) % TRAIL_N];
+  for (let i = 0; i < TRAIL_N - 1; i++) {
+    const e0 = smp(i - 1), e1 = smp(i), e2 = smp(i + 1), e3 = smp(i + 2);
+    for (let j = 0; j < (i === TRAIL_N - 2 ? TRAIL_SUB + 1 : TRAIL_SUB); j++) {
+      const f = j / TRAIL_SUB, col_i = i * TRAIL_SUB + j;
+      crPt(e0.b, e1.b, e2.b, e3.b, f, cA); crPt(e0.t, e1.t, e2.t, e3.t, f, cB);
+      const age = trailClock - (e1.at + (e2.at - e1.at) * f);
+      const life = Math.max(0, 1 - age / TRAIL_LIFE);
+      const k = (e1.k + (e2.k - e1.k) * f) * life * life * TRAIL_ALPHA;
+      if (k > 0.004) any = true;
+      const o = col_i * 6, q = col_i * 8;
+      P[o] = cA.x; P[o + 1] = cA.y; P[o + 2] = cA.z; P[o + 3] = cB.x; P[o + 4] = cB.y; P[o + 5] = cB.z;
+      Cc[q] = col.r; Cc[q + 1] = col.g; Cc[q + 2] = col.b; Cc[q + 3] = k * 0.6;
+      Cc[q + 4] = col.r; Cc[q + 5] = col.g; Cc[q + 6] = col.b; Cc[q + 7] = k;
+    }
   }
   trailPos.needsUpdate = true; trailCol.needsUpdate = true; trail.visible = any;
 }
@@ -193,7 +243,7 @@ function update(dt) {
   if (!weapon || !mh.grip) { st.speed = 0; updateTrail(dt); return; }
   const P = game.player;
   const teleported = P?.teleported; if (P) P.teleported = false;
-  if (teleported) frameSkip = 2;
+  if (teleported) { frameSkip = 2; resetTrail(); }   // [u3]
 
   // ---- target pose
   prevQuat.copy(holder.quaternion);
@@ -350,6 +400,19 @@ function checkHits() {
         game.emit('pvpHit', { peerId: peer, damage: amount, pos: clashPt.clone(), head });
       }
     }
+  }
+  // [u3] PvP Mode: open-world PvP against players in PvP zones (net.pvpTargets() already checks both zones + party; the victim re-validates)
+  const pvp = !peer && st.factor > 0 && game.net?.pvpTargets?.();
+  if (pvp) for (const t of pvp) {
+    if ((hitCd.get('p' + t.peerId) || 0) > now) continue;
+    const res = sweepCapsules(t.capsules(), 0.03); if (!res) continue;
+    const head = res.cap.part === 'head';
+    const amount = Math.max(1, Math.round(baseDamage() * st.factor * (head ? 1.5 : 1)));
+    hitCd.set('p' + t.peerId, now + 0.45);
+    burst(clashPt, 14, 0xc01818, 2.5); game.input.haptic(mainHand, 0.6, 50);
+    game.audio?.play?.('hit', { pos: clashPt });
+    game.net.sendPvpHit(t.peerId, amount, { head });
+    game.emit('pvpHit', { peerId: t.peerId, damage: amount, pos: clashPt.clone(), head, open: true });
   }
 }
 

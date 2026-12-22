@@ -422,6 +422,7 @@ export function buildWeapon(itemDef = {}, opts = {}) {
   const accent = look.accent;
   const glow = look.glow || (upg >= 6 && accent) || null;
   let base = new V3(0, 0, 0), tip = new V3(0, 1, 0), secondGrip = null, hitBase = null;
+  let gripR = 0.016, gripY = 0;   // [u3] handle radius under the fist + where the fist centre sits on the handle (body.js wraps the fingers)
   const fit = fitMat(look.fit);
   const fitParts = [];  // merged into one mesh
 
@@ -430,6 +431,7 @@ export function buildWeapon(itemDef = {}, opts = {}) {
     const shaft = look.shaft;
     const bottom = type === 'spear' ? -0.78 : -0.14, top = bottom + shaft;
     const shaftR = type === 'spear' ? 0.0155 : 0.017;
+    gripR = shaftR + 0.0045;   // [u3] leather wrap
     const haft = latheUV(lathe([[shaftR * 0.9, bottom], [shaftR, bottom + 0.05], [shaftR * 1.05, (bottom + top) / 2], [shaftR * 0.95, top - 0.05], [shaftR * 0.85, top]], 12), shaftR, 4);   // [tex] wood tile = circ x 4 circ
     add(haft, woodMat(type === 'spear' ? '#b18a5c' : '#9a6c42'));
     // leather wraps at hand positions
@@ -486,6 +488,7 @@ export function buildWeapon(itemDef = {}, opts = {}) {
     // grip: lathe along -Y from 0 (guard) to -gripLen
     const gr = type === 'katana' ? 0.0155 : type === 'dagger' ? 0.0135 : type === 'greatsword' ? 0.0165 : 0.0148;
     const gl = gripLen;
+    gripR = gr * (type === 'katana' ? 1.04 : 1.06); gripY = -Math.min(0.062, gl * 0.5);   // [u3] fist just below the guard, not through it
     const gp = [[gr * 0.92, -gl], [gr * 1.0, -gl + 0.012], [gr * 1.08, -gl * 0.5], [gr * 1.0, -0.012], [gr * 0.92, 0]];
     const gripG = latheUV(lathe(gp, 14), gr);   // [tex] stock lathe v is per profile point (12 mm and 80 mm spans got the same texture) -> real size
     if (type === 'katana') {        // diamond-wrapped tsuka: oval section
@@ -585,7 +588,7 @@ export function buildWeapon(itemDef = {}, opts = {}) {
   group.traverse(o => { if (o.isMesh) { const small = o.userData.aura || o.userData.noShadow; o.castShadow = castOn && !small; o.receiveShadow = true; o.userData.castShadow = o.castShadow; o.userData.receiveShadow = true; } });
   const length = tip.length();
   return {
-    group, gripOffset: new V3(0, 0, 0), secondGrip, base, tip, hitBase: hitBase || base.clone(), length, type, rarity,
+    group, gripOffset: new V3(0, gripY, 0), gripRadius: gripR, secondGrip, base, tip, hitBase: hitBase || base.clone(), length, type, rarity,
     dispose() { geos.forEach(g => g.dispose()); group.removeFromParent(); },
   };
 }
@@ -1631,7 +1634,7 @@ export function buildAvatar({ armorId = null, weaponItem = null, name = null } =
     setWeapon(def) {
       if (weapon) { weapon.dispose(); weapon = null; }
       if (!def) return;
-      weapon = buildWeapon(def, { upg: def.upg || 0 }); weapon.group.quaternion.copy(BLADE_Q); rHand.add(weapon.group);
+      weapon = buildWeapon(def, { upg: def.upg || 0 }); weapon.group.quaternion.copy(BLADE_Q); weapon.group.position.copy(weapon.gripOffset).negate().applyQuaternion(BLADE_Q); rHand.add(weapon.group);   // [u3] grip point in the fist
       self.weapon = weapon;
     },
     nameTag(text) {
@@ -1662,12 +1665,337 @@ export function buildAvatar({ armorId = null, weaponItem = null, name = null } =
 }
 const _e2 = new THREE.Euler();
 
+// =====================================================================================
+// [u3] FIRST-PERSON PLAYER BODY (Blade & Sorcery style) — built here, posed every frame by body.js
+// ONE SkinnedMesh (1 draw call + 1 shadow draw): anatomical hands (palm with thenar/hypothenar pads, 4 fingers x 3
+// phalanges, 3-bone thumb, knuckles, nails — or leather gloves / plate gauntlets per armour), arms (sleeves, bracers,
+// mail, vambraces), torso, belt, legs, boots and a shadow-only head (casts a shadow, never drawn in colour).
+// Bones are FLAT world-space bones (children of the mesh, which stays at the scene origin); finger/thumb bones are
+// parented to their hand bone. body.js writes world poses directly.
+// Hand space H (right hand): origin = wrist centre, fingers toward -Z, back of hand +Y, thumb on -X. Left = mirror in X.
+// Limb bones: local +Y runs along the segment (joint -> next joint), local -Z = anterior (biceps / palm / kneecap side).
+// =====================================================================================
+export const PLAYER_HAND = {
+  fingers: [   // MCP joint (H), phalanx lengths, radii (prox, mid, dist, tip), splay (rad about Y)
+    { p: [-0.0285, 0.001, -0.093], L: [0.043, 0.025, 0.021], R: [0.0097, 0.0088, 0.0079, 0.0071], splay: 0.035 },
+    { p: [-0.0090, 0.003, -0.098], L: [0.047, 0.029, 0.022], R: [0.0101, 0.0091, 0.0082, 0.0073], splay: 0.0 },
+    { p: [0.0105, 0.001, -0.094], L: [0.044, 0.028, 0.022], R: [0.0094, 0.0086, 0.0077, 0.0069], splay: -0.03 },
+    { p: [0.0285, -0.003, -0.085], L: [0.034, 0.021, 0.019], R: [0.0083, 0.0076, 0.0069, 0.0062], splay: -0.08 },
+  ],
+  // thumb CMC joint, rest direction of the metacarpal, nail-side hint, lengths, radii
+  thumb: { p: [-0.024, -0.011, -0.03], d: [-0.55, -0.22, -0.8], n: [-0.72, 0.68, -0.1], L: [0.046, 0.033, 0.029], R: [0.0142, 0.0126, 0.0115, 0.0102] },
+  palmHalf: 0.0145,
+};
+export const PLAYER_DIMS = { upper: 0.29, fore: 0.26, thigh: 0.44, shin: 0.42, ankle: 0.075, hipY: 0.955, hipJoint: [0.092, -0.02], torso: 0.48, chestY: 0.32, spineY: 0.15, shoulder: [0.185, 0.44, 0.0] };
+
+const _bc = new THREE.Color();
+function weldNormals(g) {   // average normals of coincident vertices (lathe/sphere seams) -> no seam creases
+  const p = g.attributes.position, n = g.attributes.normal, map = new Map();
+  for (let i = 0; i < p.count; i++) {
+    const k = Math.round(p.getX(i) * 1e5) + ',' + Math.round(p.getY(i) * 1e5) + ',' + Math.round(p.getZ(i) * 1e5);
+    let a = map.get(k); if (!a) { a = []; map.set(k, a); } a.push(i);
+  }
+  for (const a of map.values()) {
+    if (a.length < 2) continue;
+    let x = 0, y = 0, z = 0; for (const i of a) { x += n.getX(i); y += n.getY(i); z += n.getZ(i); }
+    const l = Math.hypot(x, y, z) || 1; for (const i of a) n.setXYZ(i, x / l, y / l, z / l);
+  }
+  n.needsUpdate = true; return g;
+}
+// tapered capsule along -Z from 0 to len (joint spheres overlap the neighbours -> smooth knuckles when bent)
+function phalanxGeo(len, r0, r1, seg = 10, flat = 0.88) {
+  const pr = [];
+  for (let i = 0; i <= 4; i++) { const a = -PI / 2 + (i / 4) * PI / 2; pr.push([r0 * Math.cos(a), r0 * Math.sin(a)]); }
+  for (let i = 1; i <= 5; i++) { const a = (i / 5) * PI / 2; pr.push([r1 * Math.cos(a), len + r1 * Math.sin(a) * 1.08]); }
+  const g = lathe(pr, seg); g.rotateX(-PI / 2); g.scale(1, flat, 1);
+  return weldNormals(g);
+}
+// loft: rings of ellipses along +Y. st: [{y, rx, rz, cx, cz, c, s, r, m, g}] -> {geo, vcol, surf, pbr, glow}
+function loftGeo(st, N = 14, caps = [true, true]) {
+  const pos = [], idx = [], cols = [], surf = [], pbr = [], glow = [];
+  const push = (x, y, z, s) => { pos.push(x, y, z); _bc.set(s.c); cols.push(_bc.r, _bc.g, _bc.b); surf.push(surfId(s.s)); pbr.push(s.r, s.m); glow.push(s.g || 0); };
+  for (const s of st) for (let i = 0; i < N; i++) { const a = i / N * PI * 2; push((s.cx || 0) + s.rx * Math.cos(a), s.y, (s.cz || 0) + s.rz * Math.sin(a), s); }
+  const R = st.length;
+  for (let r = 0; r < R - 1; r++) for (let i = 0; i < N; i++) { const a = r * N + i, b = r * N + (i + 1) % N, c = a + N, d = b + N; idx.push(a, c, b, b, c, d); }
+  if (caps[0]) { const s = st[0], ci = pos.length / 3; push(s.cx || 0, s.y - Math.min(s.rx, s.rz) * 0.35, s.cz || 0, s); for (let i = 0; i < N; i++) idx.push(ci, i, (i + 1) % N); }
+  if (caps[1]) { const s = st[R - 1], ci = pos.length / 3, o = (R - 1) * N; push(s.cx || 0, s.y + Math.min(s.rx, s.rz) * 0.35, s.cz || 0, s); for (let i = 0; i < N; i++) idx.push(ci, o + (i + 1) % N, o + i); }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); g.setIndex(idx); g.computeVertexNormals();
+  g.setAttribute('uv', new THREE.Float32BufferAttribute(new Float32Array(pos.length / 3 * 2), 2));
+  return { geo: g, vcol: new Float32Array(cols), surf: new Float32Array(surf), pbr: new Float32Array(pbr), glow: new Float32Array(glow) };
+}
+// anatomy stations [y, rx, rz, cz] + covers [{y0, y1, add, c, s, r, m, g}] (later covers win) -> loft stations with
+// doubled rings at every cover edge (a crisp sleeve / bracer / boot lip instead of a colour smear)
+function coverStations(base, covers, skin) {
+  const at = (y) => {
+    let i = 0; while (i < base.length - 2 && base[i + 1][0] < y) i++;
+    const A = base[i], B = base[i + 1], t = clamp((y - A[0]) / ((B[0] - A[0]) || 1), 0, 1), k = t * t * (3 - 2 * t);
+    return [y, lerp(A[1], B[1], k), lerp(A[2], B[2], k), lerp(A[3] || 0, B[3] || 0, k)];
+  };
+  const state = (y, below) => { let s = skin; for (const c of covers) if (below ? (y > c.y0 && y <= c.y1) : (y >= c.y0 && y < c.y1)) s = c; return s; };
+  const ys = new Set(base.map(b => b[0]));
+  const edges = new Set(); for (const c of covers) { for (const y of [c.y0, c.y1]) if (y > base[0][0] && y < base[base.length - 1][0]) edges.add(y); }
+  for (const y of edges) ys.delete(y);
+  const out = [];
+  const mk = (y, s) => { const a = at(y), add = s.add || 0; return { y, rx: a[1] + add, rz: a[2] + add, cz: a[3], c: s.c, s: s.s, r: s.r, m: s.m, g: s.g || 0 }; };
+  const all = [...ys, ...edges].sort((a, b) => a - b);
+  for (const y of all) {
+    if (edges.has(y)) { const lo = state(y, true), hi = state(y, false); out.push(mk(y, lo)); if (lo !== hi) out.push(mk(y + 0.0001, hi)); }
+    else out.push(mk(y, state(y, false)));
+  }
+  return out;
+}
+function bodyMat() {   // creature PBR + near-camera dithered fade (never in your face) + shadow-only parts (glow < -0.5)
+  const m = creatureMat(1);
+  const base = m.onBeforeCompile;
+  m.onBeforeCompile = (sh, r) => {
+    base(sh, r);
+    sh.uniforms.surfA = { value: SURF_U.a.map((v, i) => i === SURF.skin ? new THREE.Vector4(0, 1, 0, 38) : v) };    // fine pores (~1 mm)
+    sh.uniforms.surfB = { value: SURF_U.b.map((v, i) => i === SURF.skin ? new THREE.Vector4(0.00006, 0.07, 0.18, 0) : v) };
+    sh.uniforms.surfC = { value: SURF_U.c.map((v, i) => i === SURF.skin ? new THREE.Vector4(0, 0, 0, 0) : v) };
+    sh.uniforms.nearFade = { value: m.userData.nearFade };
+    sh.fragmentShader = sh.fragmentShader.replace('#include <common>', '#include <common>\nuniform vec2 nearFade;')
+      .replace('#include <clipping_planes_fragment>', `#include <clipping_planes_fragment>
+  if (vGlow < -0.5) discard;
+  { float kf = smoothstep(nearFade.x, nearFade.y, length(vViewPosition));
+    float dith = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+    if (kf < 0.999 && kf <= dith) discard; }`);
+  };
+  m.userData.nearFade = new THREE.Vector2(0.1, 0.17);
+  m.customProgramCacheKey = () => 'ss27body1';
+  return m;
+}
+const mirQ = (q) => q.set(q.x, -q.y, -q.z, q.w);
+function basisQuat(x, y, z) { return new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().makeBasis(x, y, z)); }
+// thumb metacarpal rest orientation (local -Z = metacarpal direction, +Y = nail side)
+export function thumbRestQuat(d = PLAYER_HAND.thumb.d, n = PLAYER_HAND.thumb.n) {
+  const Z = new V3(...d).normalize().negate(), Y = new V3(...n); Y.addScaledVector(Z, -Y.dot(Z)).normalize();
+  return basisQuat(new V3().crossVectors(Y, Z), Y, Z);
+}
+
+export function buildPlayerBody(armorId) {
+  const lk = armorLook(armorId), style = lk.style;
+  const isPlate = style === 'plate', isMail = style === 'mail' || style === 'scale', isLeather = style === 'leather';
+  const SKIN = '#c99272', NAIL = '#cf9d8a';
+  const skin = { c: SKIN, s: 'skin', r: 0.52, m: 0 };
+  const cloth = (c) => ({ c, s: 'cloth', r: 0.9, m: 0 });
+  const leather = (c) => ({ c, s: 'leather', r: 0.6, m: 0 });
+  const metal = (c, s = 'metal') => ({ c, s, r: s === 'metal' ? 0.3 : 0.45, m: s === 'metal' ? 0.88 : 0.7 });
+  const GLOVE = '#3b2a1f', BOOT = '#3a2a1e';
+  const gloved = isPlate || isMail;
+  const handSurf = gloved ? leather(GLOVE) : skin;
+
+  // ---------------- bones ----------------
+  const bones = [], by = {};
+  const D = PLAYER_DIMS;
+  const bone = (name, parent, pos, quat) => { const b = new THREE.Bone(); b.name = name; b.position.set(...pos); if (quat) b.quaternion.copy(quat); (parent ? by[parent] : null)?.add(b); bones.push(b); by[name] = b; return b; };
+  const DOWN = new THREE.Quaternion().setFromAxisAngle(new V3(0, 0, 1), PI);
+  const HANDQ = basisQuat(new V3(-1, 0, 0), new V3(0, 0, 1), new V3(0, 1, 0));
+  bone('pelvis', null, [0, D.hipY, 0]); bone('spine', null, [0, D.hipY + D.spineY, 0]); bone('chest', null, [0, D.hipY + D.chestY, 0]);
+  bone('head', null, [0, 1.62, 0]);
+  const sideName = { '-1': 'L', '1': 'R' };
+  for (const s of [-1, 1]) {
+    const n = sideName[s];
+    const hx = s * D.hipJoint[0], hy = D.hipY + D.hipJoint[1];
+    bone('thigh' + n, null, [hx, hy, 0], DOWN); bone('shin' + n, null, [hx, hy - D.thigh, 0], DOWN); bone('foot' + n, null, [hx, hy - D.thigh - D.shin, 0]);
+    const sx = s * D.shoulder[0], sy = D.hipY + D.shoulder[1];
+    bone('upper' + n, null, [sx, sy, 0], DOWN); bone('fore' + n, null, [sx, sy - D.upper, 0], DOWN); bone('hand' + n, null, [sx, sy - D.upper - D.fore, 0], HANDQ);
+    PLAYER_HAND.fingers.forEach((f, fi) => {
+      const q0 = new THREE.Quaternion().setFromAxisAngle(new V3(0, 1, 0), f.splay); if (s < 0) mirQ(q0);
+      bone(`f${fi}a${n}`, 'hand' + n, [f.p[0] * (s < 0 ? -1 : 1), f.p[1], f.p[2]], q0);
+      bone(`f${fi}b${n}`, `f${fi}a${n}`, [0, 0, -f.L[0]]); bone(`f${fi}c${n}`, `f${fi}b${n}`, [0, 0, -f.L[1]]);
+    });
+    const T = PLAYER_HAND.thumb, tq = thumbRestQuat(); if (s < 0) mirQ(tq);
+    bone('t0' + n, 'hand' + n, [T.p[0] * (s < 0 ? -1 : 1), T.p[1], T.p[2]], tq);
+    bone('t1' + n, 't0' + n, [0, 0, -T.L[0]]); bone('t2' + n, 't1' + n, [0, 0, -T.L[1]]);
+  }
+  const root = new THREE.Group(); for (const b of bones) if (!b.parent) root.add(b);
+  root.updateMatrixWorld(true);
+  const BI = (name) => bones.indexOf(by[name]);
+
+  // ---------------- parts ----------------
+  const parts = [];
+  // part in a bone's local frame. o: {color|vcol, surf, rough, metal, glow, tint(x,y,z,nx,ny,nz)->[r,g,b], w(x,y,z)->[[bone,w]...], mirror}
+  const P = (geo, boneName, o) => parts.push({ geo, bone: boneName, o });
+  const smoothW = (a, b, x) => smooth(a, b, x);
+  const limbW = (own, prev, next, y0, y1, y2, y3, kp = 0.5, kn = 0.5) => (x, y) => {
+    const wp = prev != null ? kp * (1 - smoothW(y0, y1, y)) : 0, wn = next != null ? kn * smoothW(y2, y3, y) : 0;
+    return [[own, 1 - wp - wn], [prev ?? own, wp], [next ?? own, wn]];
+  };
+
+  // ---- torso (pelvis space: y up from the hip centre, front = -Z)
+  const tBase = [[-0.135, 0.06, 0.05, 0], [-0.12, 0.115, 0.085, 0], [-0.07, 0.158, 0.102, 0], [0.0, 0.172, 0.112, 0.004], [0.1, 0.16, 0.105, 0],
+    [0.18, 0.15, 0.1, -0.005], [0.27, 0.16, 0.108, -0.012], [0.35, 0.172, 0.112, -0.016], [0.415, 0.178, 0.102, -0.008], [0.46, 0.152, 0.086, 0.0],
+    [0.49, 0.085, 0.066, 0.008], [0.53, 0.06, 0.058, 0.014], [0.6, 0.056, 0.056, 0.02]];
+  const tunic = isPlate ? metal(lk.primary) : isMail ? metal(lk.secondary || '#9a9aa0', style === 'scale' ? 'scale' : 'mail') : isLeather ? leather(lk.primary) : cloth(lk.primary);
+  if (style === 'scale') tunic.c = lk.primary;
+  const tCovers = [
+    { y0: -0.2, y1: 0.49, add: 0.004, ...cloth(isPlate || isMail ? '#3a3028' : lk.secondary) },
+    { y0: -0.035, y1: 0.475, add: 0.009, ...tunic },
+    { y0: -0.035, y1: -0.02, add: 0.012, ...tunic },
+    { y0: 0.075, y1: 0.125, add: 0.014, ...leather('#2e2018') },
+  ];
+  if (isPlate) tCovers.push({ y0: 0.2, y1: 0.44, add: 0.02, ...metal(lk.primary) });
+  const torso = loftGeo(coverStations(tBase, tCovers, skin), 18);
+  P(torso.geo, 'pelvis', { lofted: torso, w: (x, y) => {
+    const wc = smooth(0.22, 0.36, y), wpv = 1 - smooth(0.04, 0.18, y);
+    return [[BI('pelvis'), wpv], [BI('chest'), wc], [BI('spine'), Math.max(0, 1 - wpv - wc)]];
+  } });
+  // belt buckle + glow emblem
+  P(X(box(0.045, 0.04, 0.012), [0, 0.1, -0.118]), 'pelvis', { color: lk.metal || '#a08850', surf: 'metal', rough: 0.3, metal: 0.9, w: () => [[BI('pelvis'), 1]] });
+  if (lk.glow) P(X(ell(0.02, 0.02, 0.006), [0, 0.33, -0.135]), 'pelvis', { color: lk.glow, surf: 'none', rough: 0.3, metal: 0, glow: 2.2, w: () => [[BI('chest'), 1]] });
+  // head + neck: shadow only (glow -1 -> discarded in the colour pass)
+  P(X(ell(0.09, 0.115, 0.105, 12, 8), [0, 0.03, 0.075]), 'head', { color: '#000', surf: 'none', rough: 1, metal: 0, glow: -1 });
+  P(X(cyl(0.055, 0.06, 0.16, 8), [0, -0.1, 0.09]), 'head', { color: '#000', surf: 'none', rough: 1, metal: 0, glow: -1 });
+
+  for (const s of [-1, 1]) {
+    const n = sideName[s];
+    // ---- legs
+    const thBase = [[-0.05, 0.07, 0.075, 0], [0.0, 0.088, 0.092, -0.005], [0.1, 0.083, 0.088, -0.01], [0.25, 0.068, 0.072, -0.008], [0.38, 0.056, 0.058, -0.004], [0.44, 0.052, 0.055, -0.006], [0.48, 0.048, 0.05, -0.004]];
+    const pants = cloth(isPlate || isMail ? '#3a3028' : lk.secondary);
+    const thC = [{ y0: -1, y1: 1, add: 0.004, ...pants }];
+    if (isPlate) thC.push({ y0: 0.02, y1: 0.3, add: 0.012, ...metal(lk.primary) });
+    const th = loftGeo(coverStations(thBase, thC, skin), 14);
+    P(th.geo, 'thigh' + n, { lofted: th, w: limbW(BI('thigh' + n), BI('pelvis'), BI('shin' + n), -0.05, 0.07, 0.4, 0.47) });
+    const shBase = [[-0.035, 0.048, 0.05, -0.004], [0.0, 0.051, 0.054, -0.006], [0.08, 0.053, 0.06, 0.008], [0.15, 0.051, 0.056, 0.008], [0.28, 0.04, 0.042, 0.002], [0.38, 0.035, 0.037, 0], [0.43, 0.034, 0.036, 0]];
+    const shC = [{ y0: -1, y1: 0.2, add: 0.004, ...pants }, { y0: 0.17, y1: 1, add: 0.011, ...leather(BOOT) }, { y0: 0.17, y1: 0.215, add: 0.016, ...leather('#45321f') }];
+    if (isPlate) shC.push({ y0: 0.03, y1: 0.33, add: 0.017, ...metal(lk.primary) });
+    const sh = loftGeo(coverStations(shBase, shC, skin), 14);
+    P(sh.geo, 'shin' + n, { lofted: sh, w: limbW(BI('shin' + n), BI('thigh' + n), BI('foot' + n), -0.035, 0.05, 0.37, 0.43, 0.5, 0.45) });
+    if (isPlate) P(X(ell(0.05, 0.05, 0.03, 10, 8), [0, -0.005, -0.05]), 'shin' + n, { color: lk.secondary, surf: 'metal', rough: 0.3, metal: 0.88, w: () => [[BI('shin' + n), 0.6], [BI('thigh' + n), 0.4]] });
+    // boot (foot space: ankle origin, toes -Z, sole at y = -ankle)
+    const ft = [[0.0, 0.028, 0.032, -0.042], [0.02, 0.038, 0.05, -0.026], [0.07, 0.043, 0.064, -0.012], [0.12, 0.046, 0.047, -0.03], [0.18, 0.05, 0.034, -0.043], [0.23, 0.046, 0.026, -0.05], [0.26, 0.036, 0.021, -0.054], [0.277, 0.016, 0.013, -0.056]];
+    const fl = loftGeo(ft.map(a => ({ y: a[0], rx: a[1], rz: a[2], cz: a[3], c: BOOT, s: 'leather', r: 0.55, m: 0 })), 14);
+    fl.geo.rotateX(-PI / 2); fl.geo.translate(0, 0, 0.07);
+    { const p = fl.geo.attributes.position; for (let i = 0; i < p.count; i++) if (p.getY(i) < -0.066) { _bc.set('#1e1610'); fl.vcol.set([_bc.r, _bc.g, _bc.b], i * 3); fl.pbr[i * 2] = 0.8; } }
+    P(fl.geo, 'foot' + n, { lofted: fl, w: (x, y) => { const k = 0.35 * smooth(-0.01, 0.03, y); return [[BI('foot' + n), 1 - k], [BI('shin' + n), k]]; } });
+
+    // ---- arms
+    const uaBase = [[-0.035, 0.03, 0.034, 0], [0.0, 0.046, 0.05, 0], [0.05, 0.05, 0.052, -0.003], [0.12, 0.044, 0.048, -0.006], [0.2, 0.039, 0.043, -0.004], [0.27, 0.036, 0.037, 0], [0.31, 0.034, 0.035, 0]];
+    const sleeve = isPlate || isMail ? metal(style === 'scale' ? lk.primary : (lk.secondary || '#9a9aa0'), style === 'scale' ? 'scale' : 'mail') : cloth(isLeather ? lk.secondary : lk.primary);
+    if (isPlate) { sleeve.c = '#8a8c92'; sleeve.s = 'mail'; sleeve.r = 0.45; sleeve.m = 0.7; }
+    const ua = loftGeo(coverStations(uaBase, [{ y0: -1, y1: 1, add: 0.005, ...sleeve }], skin), 14);
+    P(ua.geo, 'upper' + n, { lofted: ua, w: limbW(BI('upper' + n), BI('chest'), BI('fore' + n), -0.03, 0.06, 0.25, 0.31) });
+    if (isPlate) {   // pauldron dome + rim
+      P(X(ell(0.075, 0.06, 0.075, 14, 8), [0, 0.01, 0]), 'upper' + n, { color: lk.primary, surf: 'metal', rough: 0.3, metal: 0.88, w: () => [[BI('upper' + n), 0.6], [BI('chest'), 0.4]] });
+      P(X(new THREE.TorusGeometry(0.07, 0.006, 6, 18), [0, 0.045, 0], [PI / 2, 0, 0]), 'upper' + n, { color: lk.secondary, surf: 'metal', rough: 0.3, metal: 0.88, w: () => [[BI('upper' + n), 0.7], [BI('chest'), 0.3]] });
+    }
+    const faBase = [[-0.025, 0.034, 0.032, 0], [0.0, 0.037, 0.035, 0.003], [0.045, 0.0395, 0.036, -0.004], [0.1, 0.036, 0.03, -0.003], [0.17, 0.0305, 0.023, 0], [0.225, 0.0275, 0.0188, 0], [0.252, 0.027, 0.0176, 0], [0.272, 0.0255, 0.0158, 0], [0.285, 0.018, 0.011, 0]];
+    const faC = [];
+    if (style === 'cloth') faC.push({ y0: -1, y1: 0.12, add: 0.006, ...cloth(lk.primary) }, { y0: 0.1, y1: 0.12, add: 0.009, ...cloth(lk.secondary) });
+    else if (isLeather) faC.push({ y0: -1, y1: 0.03, add: 0.005, ...cloth(lk.secondary) }, { y0: 0.06, y1: 0.215, add: 0.007, ...leather(lk.primary) }, { y0: 0.06, y1: 0.075, add: 0.009, ...leather('#2e2018') }, { y0: 0.2, y1: 0.215, add: 0.009, ...leather('#2e2018') });
+    else if (isMail) faC.push({ y0: -1, y1: 0.2, add: 0.005, ...sleeve }, { y0: 0.19, y1: 1, add: 0.006, ...leather(GLOVE) });
+    else faC.push({ y0: -1, y1: 0.05, add: 0.005, ...sleeve }, { y0: 0.02, y1: 0.215, add: 0.011, ...metal(lk.primary) }, { y0: 0.2, y1: 1, add: 0.007, ...leather(GLOVE) });
+    if (lk.glow && (isPlate || isMail)) faC.push({ y0: 0.16, y1: 0.172, add: isPlate ? 0.012 : 0.007, c: lk.glow, s: 'none', r: 0.3, m: 0, g: 2.2 });
+    const fa = loftGeo(coverStations(faBase, faC, isMail || isPlate ? leather(GLOVE) : skin), 14);
+    P(fa.geo, 'fore' + n, { lofted: fa, w: limbW(BI('fore' + n), BI('upper' + n), BI('hand' + n), -0.025, 0.05, 0.215, 0.27, 0.5, 0.5) });
+
+    // ---- hand (H space, built as a right hand, mirrored for the left)
+    const H = PLAYER_HAND, hb = 'hand' + n, mir = s < 0;
+    const skinTint = gloved ? null : (x, y, z, nx, ny) => {   // palm lighter + pinker, back of the hand a touch darker
+      const pk = clamp(-ny, 0, 1), bk = clamp(ny, 0, 1);
+      return [1 + 0.07 * pk - 0.03 * bk, 1 + 0.02 * pk - 0.05 * bk, 1 + 0.03 * pk - 0.05 * bk];
+    };
+    const hs = handSurf;
+    const palm = sph(1, 24, 14); {
+      const p = palm.attributes.position;
+      for (let i = 0; i < p.count; i++) {
+        const x = p.getX(i), y = p.getY(i), z = p.getZ(i);
+        const sx = Math.sign(x) * Math.pow(Math.abs(x), 0.6), sy = Math.sign(y) * Math.pow(Math.abs(y), 0.8), sz = Math.sign(z) * Math.pow(Math.abs(z), 0.62);
+        const t = (1 - sz) / 2;                                    // 0 wrist .. 1 knuckles
+        const halfW = lerp(0.0285, 0.0415, smooth(0.0, 0.7, t)), halfT = lerp(0.0125, H.palmHalf, smooth(0, 0.5, t));
+        let yy = sy * halfT + (sy > 0 ? 0.0028 * (1 - sx * sx) : -0.0012 * Math.sin(PI * t));
+        let zz = 0.006 - t * 0.1;
+        zz += sx > 0 ? sx * 0.009 * t : sx * 0.002 * t;          // knuckle row curves back toward the pinky
+        p.setXYZ(i, sx * halfW, yy, zz);
+      }
+      palm.computeVertexNormals(); weldNormals(palm);
+    }
+    const handW = (x, y, z) => { const k = 0.4 * smooth(-0.025, 0.006, z); return [[BI(hb), 1 - k], [BI('fore' + n), k]]; };
+    P(palm, hb, { ...hs, tint: skinTint, w: handW, mirror: mir });
+    P(X(ell(0.0175, 0.0135, 0.031, 12, 8), [-0.021, -0.0115, -0.036], [0, -0.35, 0.25]), hb, { ...hs, tint: skinTint, mirror: mir, w: () => [[BI(hb), 0.55], [BI('t0' + n), 0.45]] });   // thenar
+    P(X(ell(0.012, 0.0095, 0.031, 10, 8), [0.024, -0.008, -0.047]), hb, { ...hs, tint: skinTint, mirror: mir, w: () => [[BI(hb), 1]] });                 // hypothenar
+    if (gloved) P(X(cyl(0.034, 0.033, 0.03, 14, 1, true), [0, -0.001, 0.008], [PI / 2, 0, 0], [1, 0.68, 1]), hb, { ...leather('#2e2018'), mirror: mir, w: () => [[BI(hb), 0.5], [BI('fore' + n), 0.5]] });
+    if (isPlate) {   // back-of-hand plate + knuckle guard
+      P(X(ell(0.04, 0.009, 0.042, 14, 6), [0.001, 0.0145, -0.05], [0.06, 0, 0]), hb, { color: lk.primary, surf: 'metal', rough: 0.3, metal: 0.88, mirror: mir, w: () => [[BI(hb), 1]] });
+      P(X(cyl(0.006, 0.006, 0.078, 8), [0.0, 0.012, -0.093], [0, 0, PI / 2]), hb, { color: lk.secondary, surf: 'metal', rough: 0.3, metal: 0.88, mirror: mir, w: () => [[BI(hb), 1]] });
+    }
+    H.fingers.forEach((f, fi) => {
+      for (let j = 0; j < 3; j++) {
+        const bn = `f${fi}${'abc'[j]}${n}`, r0 = f.R[j], r1 = f.R[j + 1];
+        P(phalanxGeo(f.L[j], r0, r1, 10), bn, { ...hs, tint: skinTint, w: () => [[BI(bn), 1]] });
+        if (j === 2 && !gloved) P(X(ell(r1 * 0.74, r1 * 0.26, f.L[2] * 0.5, 12, 6), [0, (r0 + r1) * 0.5 * 0.88 - r1 * 0.1, -f.L[2] * 0.6 - r1 * 0.2], [-0.06, 0, 0]), bn, { color: NAIL, surf: 'none', rough: 0.34, metal: 0, w: () => [[BI(bn), 1]] });
+        if (isPlate) P(X(ell(r0 * 1.12, r0 * 0.62, f.L[j] * 0.5, 10, 6), [0, r0 * 0.5, -f.L[j] * 0.5]), bn, { color: lk.primary, surf: 'metal', rough: 0.3, metal: 0.88, w: () => [[BI(bn), 1]] });
+      }
+    });
+    { const T = H.thumb;
+      for (let j = 0; j < 3; j++) {
+        const bn = `t${j}${n}`;
+        P(phalanxGeo(T.L[j], T.R[j], T.R[j + 1], 10, 0.9), bn, { ...hs, tint: skinTint, w: () => [[BI(bn), 1]] });
+      }
+      if (!gloved) P(X(ell(T.R[3] * 0.8, T.R[3] * 0.26, T.L[2] * 0.5, 12, 6), [0, (T.R[2] + T.R[3]) * 0.5 * 0.9 - T.R[3] * 0.1, -T.L[2] * 0.58 - T.R[3] * 0.2], [-0.06, 0, 0]), 't2' + n, { color: NAIL, surf: 'none', rough: 0.34, metal: 0, w: () => [[BI('t2' + n), 1]] });
+      if (isPlate) P(X(ell(T.R[1] * 1.12, T.R[1] * 0.62, T.L[1] * 0.5, 10, 6), [0, T.R[1] * 0.5, -T.L[1] * 0.5]), 't1' + n, { color: lk.primary, surf: 'metal', rough: 0.3, metal: 0.88, w: () => [[BI('t1' + n), 1]] });
+    }
+  }
+
+  // ---------------- assemble: local -> rest world, per-vertex colour / pbr / skin ----------------
+  const out = [];
+  const lin = new THREE.Color();
+  for (const pt of parts) {
+    const g = pt.geo, o = pt.o, n = g.attributes.position.count;
+    if (!g.index) { const idx = []; for (let i = 0; i < n; i++) idx.push(i); g.setIndex(idx); }
+    if (!g.attributes.normal) g.computeVertexNormals();
+    if (o.mirror) mirrorX(g);
+    const pos = g.attributes.position, nor = g.attributes.normal;
+    const L = o.lofted;
+    const vcol = L ? L.vcol : new Float32Array(n * 3), pbr = L ? L.pbr : new Float32Array(n * 2), surf = L ? L.surf : new Float32Array(n), glow = L ? L.glow : new Float32Array(n);
+    const si = new Float32Array(n * 4), sw = new Float32Array(n * 4);
+    if (!L) lin.set(o.c ?? o.color ?? '#ffffff');
+    const own = BI(pt.bone);
+    for (let i = 0; i < n; i++) {
+      const x = pos.getX(i), y = pos.getY(i), z = pos.getZ(i);
+      if (!L) {
+        let r = lin.r, gg = lin.g, b = lin.b;
+        if (o.tint) { const t = o.tint(o.mirror ? -x : x, y, z, nor.getX(i), nor.getY(i), nor.getZ(i)); r *= t[0]; gg *= t[1]; b *= t[2]; }
+        vcol[i * 3] = r; vcol[i * 3 + 1] = gg; vcol[i * 3 + 2] = b;
+        pbr[i * 2] = o.r ?? o.rough ?? 0.8; pbr[i * 2 + 1] = o.m ?? o.metal ?? 0; surf[i] = surfId(o.s ?? o.surf ?? 'skin'); glow[i] = o.g ?? o.glow ?? 0;
+      }
+      const ws = o.w ? o.w(o.mirror ? -x : x, y, z) : [[own, 1]];
+      let tot = 0; for (let k = 0; k < 4; k++) { const e = ws[k]; if (!e || !(e[1] > 0)) continue; si[i * 4 + k] = e[0]; sw[i * 4 + k] = e[1]; tot += e[1]; }
+      if (tot > 0) for (let k = 0; k < 4; k++) sw[i * 4 + k] /= tot; else { si[i * 4] = own; sw[i * 4] = 1; }
+    }
+    g.applyMatrix4(by[pt.bone].matrixWorld);
+    out.push({ geo: g, vcol, pbr, surf, glow, skinIndex: si, skinWeight: sw });
+  }
+  const geo = mergeParts(out, { colors: true, extra: { glow: 1, pbr: 2, surf: 1, skinIndex: 4, skinWeight: 4 } });
+  geo.clearGroups(); out.forEach(p => p.geo.dispose());
+  geo.boundingSphere.radius = 3;
+  const material = bodyMat();
+  const mesh = new THREE.SkinnedMesh(geo, material);
+  mesh.name = 'playerBody'; mesh.frustumCulled = false;
+  mesh.add(root); mesh.updateMatrixWorld(true);
+  mesh.bind(new THREE.Skeleton(bones));
+  shadowFlags(mesh, true, true);
+  const fingers = {}, thumbs = {};
+  for (const s of ['L', 'R']) {
+    fingers[s] = PLAYER_HAND.fingers.map((f, fi) => ['a', 'b', 'c'].map(k => by[`f${fi}${k}${s}`]));
+    thumbs[s] = [by['t0' + s], by['t1' + s], by['t2' + s]];
+  }
+  return {
+    mesh, bones: by, root, fingers, thumbs, armorId, style, nearFade: material.userData.nearFade,
+    fingerRest: { L: fingers.L.map(a => a[0].quaternion.clone()), R: fingers.R.map(a => a[0].quaternion.clone()) },
+    thumbRest: { L: thumbs.L[0].quaternion.clone(), R: thumbs.R[0].quaternion.clone() },
+    tris: geo.index.count / 3,
+    dispose() { geo.dispose(); material.dispose(); mesh.removeFromParent(); },
+  };
+}
+
 
 // =====================================================================================
 // module API
 // =====================================================================================
 export { mergeParts };
-export const api = { buildWeapon, buildEnemy, buildBoss, buildNPC, buildAvatar, buildArmorHands, armorLook };
+export const api = { buildWeapon, buildEnemy, buildBoss, buildNPC, buildAvatar, buildArmorHands, armorLook, buildPlayerBody, PLAYER_HAND, PLAYER_DIMS };   // [u3] buildPlayerBody
 export function init(game) {
   G = game || null;
   if (G) G.models = api;

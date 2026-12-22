@@ -333,6 +333,9 @@ function drawSettings(P) {
   row('Main hand'); opts('dominant', ['left', 'right'], ['Left', 'Right']);
   row('Name'); P.text(S().name || '', 420, y + 32, { size: 34, weight: 800, color: C.gold });
   P.btn('rename', 760, y, 240, 64, 'New name', () => { S().name = E()?.randomName?.() || S().name; game.emit?.('settingsChanged', { settings: s, key: 'name' }); E()?.save?.(); game.net?.refreshMe?.(); sfx('click'); }, { size: 28 }); y += 86;
+  { const n = game.net, gm = n?.gameMode || 'normal', inHub = !game.area || game.area === 'hub';   // [u3] game mode (PvP Mode)
+    row('Game mode'); ['normal', 'pvp'].forEach((v, i) => P.btn('set:mode' + v, 420 + i * 170, y, 155, 64, v === 'pvp' ? 'PvP Mode' : 'Normal', () => n?.setMode?.(v), { active: gm === v, size: 26, enabled: !!n?.setMode && (inHub || gm === v) }));
+    if (!inHub) P.text('Change in Emberhold', 760, y + 32, { size: 22, color: C.faint }); y += 86; }
   P.btn('reset', 60, 730, 320, 56, 'Reset character', () => { E()?.resetSave?.(); toast('Started a new character'); }, { danger: true, confirm: true, confirmLabel: 'Really reset?', size: 26 });
   P.text('Settings are saved automatically.', 1140, 758, { size: 24, align: 'right', color: C.faint });
 }
@@ -588,7 +591,7 @@ function skillList() {
   const arr = Array.isArray(cd) ? cd : Object.entries(cd).map(([id, v]) => (typeof v === 'number' ? { id, remaining: v } : { id, ...v }));
   return arr.slice(0, 4).map((s) => {
     const def = data().SKILLS?.[s.id] || {}; const total = s.cooldown || def.cooldown || 1; const rem = Math.max(0, s.remaining ?? s.left ?? s.cd ?? 0);
-    return { name: s.name || def.name || s.id || '?', frac: rem / total, rem, ready: rem <= 0.01, key: s.key || s.button || '' };
+    return { name: s.name || def.name || s.id || '?', frac: rem / total, rem, ready: rem <= 0.01, key: s.key || s.button || '', alt: s.alt || '', hand: s.hand || 'right', desc: s.desc || def.desc || '' };   // [u3] alt/hand/desc
   });
 }
 function scr_hud(P) {
@@ -606,8 +609,8 @@ function scr_hud(P) {
     const w = 524 / Math.max(2, sk.length) - 8, x = 18 + i * (w + 8), y = 166;
     P.rect(x, y, w, 60, 14, k.ready ? '#2f4a2a' : '#2a2434', k.ready ? C.green : 'rgba(255,255,255,0.2)', 2);
     if (!k.ready) P.rect(x, y, w * (1 - k.frac), 60, 14, 'rgba(95,220,122,0.25)');
-    P.text(k.name, x + w / 2, y + 22, { size: 20, align: 'center', weight: 800, maxW: w - 10 });
-    P.text(k.ready ? 'READY' : k.rem.toFixed(1) + 's', x + w / 2, y + 46, { size: 20, align: 'center', color: k.ready ? C.green : C.dim, weight: 700 });
+    if (k.key) { btnBadge(P, x + 22, y + 30, 15, k.key); P.text(k.name, x + 42, y + 22, { size: 20, weight: 800, maxW: w - 48 }); } else P.text(k.name, x + w / 2, y + 22, { size: 20, align: 'center', weight: 800, maxW: w - 10 });   // [u3] button badge
+    P.text(k.ready ? 'READY' : k.rem.toFixed(1) + 's', k.key ? x + 42 : x + w / 2, y + 46, { size: 20, align: k.key ? 'left' : 'center', color: k.ready ? C.green : C.dim, weight: 700 });
   });
   const party = game.net?.party; if (party) {
     const others = party.members.filter((m) => !m.me).slice(0, 3);
@@ -646,7 +649,7 @@ function scr_death(P) {
   P.rect(4, 4, P.W - 8, P.H - 8, 26, 'rgba(20,6,8,0.92)', '#a33', 4);
   drawIcon(P.ctx, 'skull', P.W / 2, 92, 110, '#e8d8d0');
   P.text('YOU HAVE FALLEN', P.W / 2, 190, { size: 60, align: 'center', color: '#ff6b6b', weight: 900, serif: true });
-  P.text('Your gear is safe. Rise again in Emberhold.', P.W / 2, 250, { size: 30, align: 'center', color: C.dim });
+  P.text(game.net?.pvpDeath ? 'Your gear is safe. Rise again in the nearest safe zone.' : 'Your gear is safe. Rise again in Emberhold.', P.W / 2, 250, { size: 30, align: 'center', color: C.dim });   // [u3] PvP death text
   const can = !!(game.player?.respawn);
   if (can) P.btn('respawn', P.W / 2 - 200, 300, 400, 80, 'Rise again', () => { game.player?.respawn?.(); }, { primary: true, size: 36 });
   else P.text('Rising again in a moment…', P.W / 2, 340, { size: 34, align: 'center', color: C.gold, weight: 700 });
@@ -906,6 +909,128 @@ function setupMouse() {
   addEventListener('keydown', (e) => { if (e.key === 'i' || e.key === 'b') ui.toggleBackpack(); if (e.key === 'Escape') ui.close(); });
 }
 
+/* ================= [u3] wrist attacks card (shows when you turn the wrist toward your face) ================= */
+// Pops up ~10 cm above the off-hand wrist HUD, facing your eyes: every skill with its exact button(s) + cooldown.
+let skillsP = null, skillsVis = 0, skillsWant = false, skillsSig = '', skillsT = 0, skillsHas = false;
+const _sk = {};
+function btnBadge(P, x, y, r, label, kind) {   // controller face button / trigger badge
+  const c = P.ctx;
+  if (kind === 'trigger') {
+    const w = r * 4.4, h = r * 1.5;
+    P.rect(x - w / 2, y - h / 2, w, h, h / 2, '#3b3446', '#d8cfe6', 3);
+    P.text('TRIGGER', x, y + 1, { size: r * 0.78, align: 'center', weight: 900, color: '#f4ecdc', shadow: false });
+    return w;
+  }
+  const g = c.createRadialGradient(x - r * 0.3, y - r * 0.35, r * 0.1, x, y, r);
+  g.addColorStop(0, '#5a5266'); g.addColorStop(1, '#221d2b');
+  c.beginPath(); c.arc(x, y, r, 0, Math.PI * 2); c.fillStyle = g; c.fill();
+  c.lineWidth = 4; c.strokeStyle = '#f0c060'; c.stroke();
+  P.text(label, x, y + 2, { size: r * 1.15, align: 'center', weight: 900, color: '#ffffff', shadow: false });
+  return r * 2;
+}
+function offHandMenuKey() { return hudHand() === 'left' ? 'Y' : 'B'; }
+function scr_skills(P) {
+  const sk = skillList(); const def = game.combat?.def; const c = P.ctx;
+  P.rect(4, 4, P.W - 8, P.H - 8, 30, 'rgba(14,12,20,0.93)', 'rgba(240,192,96,0.75)', 4);
+  P.text('ATTACKS', 34, 50, { size: 40, weight: 900, serif: true, color: C.gold });
+  if (def) P.text(def.name || '', P.W - 34, 50, { size: 32, align: 'right', weight: 800, color: rc(def.rarity), maxW: P.W - 300 });
+  c.fillStyle = 'rgba(240,192,96,0.35)'; c.fillRect(30, 88, P.W - 60, 3);
+  if (!sk.length) {
+    P.text('Hold a weapon to see its attacks', P.W / 2, 200, { size: 36, align: 'center', color: C.dim });
+  }
+  const twoNoGrip = !!(game.combat?.twoHanded && !game.combat?.gripped);
+  sk.slice(0, 2).forEach((k, i) => {
+    const y = 104 + i * 176, x = 24, w = P.W - 48, h = 164;
+    P.rect(x, y, w, h, 20, k.ready ? 'rgba(47,74,42,0.9)' : 'rgba(42,36,52,0.95)', k.ready ? C.green : 'rgba(255,255,255,0.18)', 3);
+    if (!k.ready) P.rect(x, y + h - 12, w * (1 - k.frac), 12, 6, 'rgba(95,220,122,0.55)');
+    btnBadge(P, x + 66, y + 62, 44, k.key || '?');
+    P.text(k.name, x + 132, y + 44, { size: 42, weight: 800, maxW: w - 340 });
+    P.text(k.ready ? 'READY' : k.rem.toFixed(1) + 's', x + w - 24, y + 44, { size: 38, align: 'right', weight: 900, color: k.ready ? C.green : '#ffd27a' });
+    P.text(`Press ${k.key} on your ${k.hand === 'left' ? 'left' : 'right'} (weapon) hand`, x + 132, y + 94, { size: 28, color: C.text, weight: 600, maxW: w - 160 });
+    if (k.alt) {
+      const bw = btnBadge(P, x + 132 + 24 * 2.2, y + 134, 24, '', 'trigger');
+      P.text('hold + swing hard', x + 132 + bw + 16, y + 137, { size: 27, color: C.dim, weight: 600, maxW: w - bw - 170 });
+    } else if (k.desc) P.text(k.desc, x + 132, y + 136, { size: 25, color: C.faint, weight: 500, maxW: w - 160 });
+  });
+  const fy = P.H - 46;
+  if (twoNoGrip && sk.length) P.text('Two-handed: grip the handle with both hands to use attacks', P.W / 2, fy - 44, { size: 26, align: 'center', color: '#ffb36b', weight: 700, maxW: P.W - 60 });
+  const mk = offHandMenuKey();
+  const bx = 60; btnBadge(P, bx, fy, 24, mk);
+  P.text(`Backpack (or ☰ menu)`, bx + 38, fy + 1, { size: 27, color: C.dim, weight: 600 });
+  P.text('Faster swings hit harder', P.W - 34, fy + 1, { size: 27, align: 'right', color: C.dim, weight: 600 });
+}
+function skillsSignature() {
+  const sk = skillList();
+  return [game.combat?.def?.id, game.combat?.twoHanded && !game.combat?.gripped, hudHand(), sk.map((k) => k.key + k.name + (k.ready ? 'r' : k.rem.toFixed(1))).join()].join('|');
+}
+function updateSkillsCard(dt) {
+  if (!skillsP) return;
+  const hm = hud.mesh;
+  let want = false;
+  if (hud.visible && hm.parent) {
+    hm.updateWorldMatrix(true, false);
+    hm.matrixWorld.decompose(_sk.p, _sk.q, _sk.s);
+    headPose(_o.hp, _q.hq);
+    _sk.n.set(0, 0, 1).applyQuaternion(_sk.q);
+    _sk.d.subVectors(_o.hp, _sk.p); const dist = _sk.d.length(); _sk.d.divideScalar(dist || 1);
+    const facing = _sk.n.dot(_sk.d);
+    want = dist < 0.8 && facing > (skillsWant ? 0.35 : 0.55);   // hysteresis
+  }
+  skillsWant = want;
+  skillsVis = Math.max(0, Math.min(1, skillsVis + (want ? dt * 7 : -dt * 9)));
+  if (skillsVis <= 0) { skillsP.show(false); return; }
+  // float above the wrist, toward the eyes, facing the head
+  _sk.t.copy(_sk.p).addScaledVector(_sk.d, 0.02); _sk.t.y += 0.11;
+  const m = skillsP.mesh;
+  if (!skillsP.visible || !skillsHas) { m.position.copy(_sk.t); skillsHas = true; } else m.position.lerp(_sk.t, 1 - Math.exp(-dt * 16));
+  m.lookAt(_o.hp);
+  const s = 0.86 + 0.14 * skillsVis; m.scale.setScalar(s);
+  skillsP.mat.opacity = skillsVis;
+  skillsP.show(true);
+  skillsT -= dt; if (skillsT <= 0) { skillsT = 0.15; const sig = skillsSignature(); if (sig !== skillsSig) { skillsSig = sig; skillsP.dirty = true; } }
+}
+
+/* ================= [u3] backpack buttons: ☰ menu button (if the browser exposes it) + off-hand top face button ================= */
+// Quest Browser usually reserves the left ☰ button for the system and does not put it in gamepad.buttons; if a browser does
+// expose it (any button index >= 7, or the 'standard' mapping's centre buttons), we use it. Always available: the off-hand's
+// upper face button (Y on the left hand when you're right-handed, B on the right hand when left-handed), and the shoulder reach.
+const menuPrev = { left: [], right: [] };
+function updateMenuButtons() {
+  const inp = input(); let toggle = false;
+  for (const hand of ['left', 'right']) {
+    const B = inp[hand]?.src?.gamepad?.buttons; const prev = menuPrev[hand];
+    if (B) for (let i = 7; i < B.length && i < 20; i++) { const p = !!B[i]?.pressed; if (p && !prev[i]) toggle = true; prev[i] = p; }
+  }
+  const off = inp[hudHand()];
+  if (off?.connected && off.pressed?.b) toggle = true;
+  if (toggle && !deathShown) { ui.toggleBackpack(); haptic(hudHand(), 0.6, 40); }
+}
+
+/* ================= [u3] start screen: Normal / PvP Mode ================= */
+function setupModeSelect() {
+  const menu = document.getElementById('menu'), vr = document.getElementById('vrBtn'); if (!menu || !vr || document.getElementById('modeSel')) return;
+  const box = document.createElement('div'); box.id = 'modeSel';
+  box.style.cssText = 'display:flex;flex-direction:column;align-items:center;gap:8px;';
+  const row = document.createElement('div'); row.style.cssText = 'display:flex;gap:12px;';
+  const note = document.createElement('div'); note.style.cssText = 'font-size:14px;opacity:0.85;max-width:560px;text-align:center;min-height:38px;line-height:1.4;';
+  const mk = (id, label) => { const b = document.createElement('button'); b.dataset.mode = id; b.textContent = label;
+    b.style.cssText = 'font-size:18px;font-weight:800;padding:10px 26px;border-radius:12px;cursor:pointer;letter-spacing:1px;color:#fff3dc;';
+    b.onclick = () => { game.net?.setMode?.(id); paint(); }; row.appendChild(b); return b; };
+  const bN = mk('normal', 'Normal'), bP = mk('pvp', '⚔ PvP Mode');
+  const paint = () => {
+    const m = game.net?.gameMode || 'normal';
+    for (const [b, on, col] of [[bN, m === 'normal', '#ffcf7a'], [bP, m === 'pvp', '#ff6a50']]) {
+      b.style.border = '2px solid ' + (on ? col : '#ffffff44'); b.style.background = on ? (b === bP ? 'linear-gradient(#8a1a18,#4a0c0c)' : 'linear-gradient(#6a4a18,#3a260c)') : '#ffffff12';
+      b.style.boxShadow = on ? '0 0 16px ' + col + '66' : 'none'; b.style.opacity = on ? '1' : '0.7';
+    }
+    note.innerHTML = m === 'pvp' ? '<b style="color:#ff8a70">PvP Mode</b>: same world, but outside the <b style="color:#6ee08a">safe zones</b> (town plaza, camps, portals, boss arenas) other players can attack you. You only meet PvP-Mode players.'
+      : '<b style="color:#ffcf7a">Normal</b>: co-op adventure. Players can only fight in accepted duels.';
+  };
+  const lab = document.createElement('div'); lab.textContent = 'GAME MODE'; lab.style.cssText = 'font-size:13px;letter-spacing:4px;opacity:0.7;';
+  box.append(lab, row, note); menu.insertBefore(box, vr); paint();
+  game.on?.('modeChanged', paint); game.on?.('booted', paint);
+}
+
 /* ================= init / update ================= */
 export function init(g) {
   game = g; T = g.THREE; g.ui = ui;
@@ -921,6 +1046,8 @@ export function init(g) {
   deathP = mk('death', 800, 420, 0.8, { onTop: true }); deathP.setScreen(scr_death);
   popup = mk('popup', 800, 320, 0.62, { onTop: true }); popup.setScreen(scr_popup);
   prompt = mk('prompt', 640, 140, 0.72); prompt.setScreen(scr_prompt);
+  skillsP = mk('skills', 900, 560, 0.21, { renderOrder: 26, interactive: false }); skillsP.interactive = false; skillsP.setScreen(scr_skills);   // [u3]
+  for (const k of ['p', 's', 'n', 'd', 't']) _sk[k] = new T.Vector3(); _sk.q = new T.Quaternion();   // [u3]
   for (const P of Object.values(panels)) { g.scene.add(P.mesh); panelList.push(P); }
   deathP.mesh.renderOrder = 10001; banner.mesh.renderOrder = 10001;   // above main.js's fade sphere
   followers = [
@@ -932,6 +1059,7 @@ export function init(g) {
   ];
   pointers.left = makePointer('left'); pointers.right = makePointer('right');
   setupMouse();
+  setupModeSelect();   // [u3] start-screen mode choice
 
   g.on?.('toast', (e) => ui.toast(e?.text, e?.kind));
   g.on?.('itemsChanged', () => { if (main.visible) main.dirty = true; hudSig = ''; });
@@ -961,6 +1089,7 @@ export function update(dt) {
   if (!game) return;
   attachHud();
   updateBackpackGesture();
+  updateMenuButtons();   // [u3]
   updatePrompt(dt);
   updateBoss(dt);
   for (const h of ['left', 'right']) updatePointer(pointers[h], dt);
@@ -977,6 +1106,7 @@ export function update(dt) {
   if (popupReq) { if (performance.now() > popupReq.expires) respond(false); else if ((popup._t = (popup._t || 0) + dt) > 1) { popup._t = 0; popup.dirty = true; } }
   hudT -= dt; if (hudT <= 0 && hud.visible) { hudT = 0.2; const sig = hudSignature(); if (sig !== hudSig) { hudSig = sig; hud.dirty = true; } }
   updateFollowers(dt);
+  updateSkillsCard(dt);   // [u3]
   // redraw at most 2 big panels per frame
   let budget = 2;
   for (const P of panelList) { if (P.visible && P.dirty && budget > 0) { P.redraw(); if (P.W * P.H > 400000) budget--; } }

@@ -1022,6 +1022,7 @@ async function load(areaId) {
   scene.add(group);
   world.area = areaId;
   refreshPortals();
+  buildZones();   // [u3] PvP Mode zones for this area
   // gate state
   syncGate();
   // precompile so the first frame doesn't hitch
@@ -1379,7 +1380,7 @@ function riftGate(group, B, mats, x, z, glows) {
   // portal pads (floor 1..3) in front of the gate
   const floors = [['floor1', 'Mossfall Wilds', '#6fd36a', 'I'], ['floor2', 'Cindervale', '#ff7a2a', 'II'], ['floor3', 'Rimeholt Peaks', '#8fd8ff', 'III']];
   floors.forEach(([id, name, col, num], i) => {
-    const px = x + (i - 1) * 3.6, pz = z + 3.0, py = top;
+    const px = x + (i - 1) * 2.9, pz = z + 2.3, py = top;   // [portal] keep every podium fully on the top step (r 5.2)
     B.add(mats.stone, T(cylUV(cyl(1.25, 1.35, 0.2, 24), 0.5), [px, py + 0.1, pz]));
     const pv = portalVisual(col, 1.0, { colH: 2.6 }); pv.group.position.set(px, py + 0.2, pz); group.add(pv.group);
     const lab = sprite(`${num} · ${name}`, null, col, 0.32); lab.position.set(px, py + 2.9, pz); group.add(lab);
@@ -1478,18 +1479,19 @@ function pathDist(x, z) {
   return Math.sqrt(best);
 }
 const ARENA = { x: 0, z: -66, r: 17 };
+const PORTAL_NZ = ARENA.z - ARENA.r - 6;   // [portal] next-floor portal: in an open clearing behind the boss gate
 function floorLayout(fn) {
   // common height shaping: flat path/arena/spawn, walls at the rim
   return (x, z) => {
     let h = fn(x, z);
     const pd = pathDist(x, z);
     const ad = Math.hypot(x - ARENA.x, z - ARENA.z);
-    const flat = Math.max(1 - smooth(3, 9, pd), 1 - smooth(ARENA.r + 2, ARENA.r + 8, ad), 1 - smooth(6, 12, Math.hypot(x, z - 80)), 1 - smooth(4, 9, Math.hypot(x, z + 90)));
+    const flat = Math.max(1 - smooth(3, 9, pd), 1 - smooth(ARENA.r + 2, ARENA.r + 8, ad), 1 - smooth(6, 12, Math.hypot(x, z - 80)), 1 - smooth(7, 13, Math.hypot(x, z - PORTAL_NZ)));   // [portal] wider flat clearing
     const base = 0;
     h = lerp(h, base + (h - base) * 0.15, flat);
     // rim
     const rr = Math.hypot(x * 1.0, (z + 3) * 0.92);
-    h += smooth(84, 104, rr) * 26;
+    h += smooth(84, 104, rr) * 26 * smooth(10, 20, Math.hypot(x, z - PORTAL_NZ));   // [portal] keep the rim cliff back from the portal
     // arena wall ridge (behind the arena ring) - the ring itself is built from props
     return h;
   };
@@ -1515,7 +1517,7 @@ function floorCommon(group, cfg, B, mats) {
   B.add(mats.stone, wuv(T(box(5.4, 0.8, 1.0), [ex, ey + 4.5, ez + 0.6]), 0.5));
   colAddCircle(ex - 2.2, ez + 0.6, 0.6); colAddCircle(ex + 2.2, ez + 0.6, 0.6);
   // next-floor portal behind the boss gate (or back to hub after the last floor)
-  const nz = ARENA.z - ARENA.r - 8, ny = heightAt(0, nz);
+  const nz = PORTAL_NZ, ny = heightAt(0, nz);
   const next = f < 3 ? 'floor' + (f + 1) : 'hub';
   const nname = f < 3 ? ['Mossfall Wilds', 'Cindervale', 'Rimeholt Peaks'][f] : 'Emberhold';
   const ncol = f < 3 ? ['#6fd36a', '#ff7a2a', '#8fd8ff'][f] : '#ffb35a';
@@ -1590,7 +1592,7 @@ BUILDERS.floor1 = {
     mats.rune.userData.noShadow = true; mats.timber = mats.wood;
     const B = new Batch();
     floorCommon(group, cfg, B, mats);
-    const occupied = (x, z, pad = 0) => pathDist(x, z) < 4.5 + pad || Math.hypot(x - ARENA.x, z - ARENA.z) < ARENA.r + 5 + pad || Math.hypot(x, z - 80) < 10 + pad || Math.abs(x) < 6 && z < ARENA.z - ARENA.r && z > ARENA.z - ARENA.r - 14;
+    const occupied = (x, z, pad = 0) => pathDist(x, z) < 4.5 + pad || Math.hypot(x - ARENA.x, z - ARENA.z) < ARENA.r + 5 + pad || Math.hypot(x, z - 80) < 10 + pad || Math.hypot(x, z - PORTAL_NZ) < 9 + pad || Math.abs(x) < 6 && z < ARENA.z - ARENA.r && z > ARENA.z - ARENA.r - 14;
     // ---------- trees: broadleaf oaks + tall pines (atlas cards, wind)
     const inside = (x, z) => Math.hypot(x, (z + 3) * 0.92) < 92;
     const oaks = scatter(140, 5, (r) => { const x = (r() - 0.5) * 200, z = (r() - 0.5) * 200; if (!inside(x, z) || occupied(x, z)) return null; return { x, y: heightAt(x, z) - 0.15, z, s: 0.85 + r() * 0.55, ry: r() * 6 }; });
@@ -1609,7 +1611,7 @@ BUILDERS.floor1 = {
     rocks.forEach(o => { if (o.s > 0.8) colAddCircle(o.x, o.z, o.s * 0.9); aoStamp(o.x, o.z, o.s * 1.2, 0.55); });
     // ---------- ferns (atlas fronds) + GPU grass field
     const fern = fernGeo2(4); areaGeos.push(fern);
-    const ferns = scatter(520, 8, (r) => { const x = (r() - 0.5) * 190, z = (r() - 0.5) * 190; if (!inside(x, z) || pathDist(x, z) < 2.8 || Math.hypot(x - ARENA.x, z - ARENA.z) < ARENA.r + 1) return null; return { x, y: heightAt(x, z) - 0.03, z, s: 0.7 + r() * 0.8, ry: r() * 6 }; });
+    const ferns = scatter(520, 8, (r) => { const x = (r() - 0.5) * 190, z = (r() - 0.5) * 190; if (!inside(x, z) || pathDist(x, z) < 2.8 || Math.hypot(x - ARENA.x, z - ARENA.z) < ARENA.r + 1 || Math.hypot(x, z - PORTAL_NZ) < 5) return null; return { x, y: heightAt(x, z) - 0.03, z, s: 0.7 + r() * 0.8, ry: r() * 6 }; });
     instancedChunks(group, fern, veg, ferns, { cell: 64, maxDist: 55, colorFn: tint }).forEach(m => shadowHint(m, false, true));
     grassField(group, { count: 6200, tile: 46, fade: 22, tint: '#f0f4dc' });
     // ---------- ruins: broken walls + columns along the way
@@ -1636,7 +1638,7 @@ BUILDERS.floor1 = {
     // glowing rune circle in the arena floor
     { const rc = new THREE.Mesh(new THREE.CircleGeometry(9, 48).rotateX(-Math.PI / 2), M('MeshBasicMaterial', { map: runeCircleTexture(), color: '#4a8a3a', transparent: true, opacity: 0.55, blending: THREE.AdditiveBlending, depthWrite: false })); rc.position.set(ARENA.x, heightAt(ARENA.x, ARENA.z) + 0.05, ARENA.z); rc.renderOrder = 3; group.add(rc); }
     // ---------- glowing mushrooms (merged into the batch: one draw call)
-    const ms = scatter(160, 10, (r) => { const x = (r() - 0.5) * 180, z = (r() - 0.5) * 180; if (!inside(x, z) || pathDist(x, z) < 2) return null; return { x, y: heightAt(x, z), z, s: 0.5 + r() * 0.9, ry: r() * 6 }; });
+    const ms = scatter(160, 10, (r) => { const x = (r() - 0.5) * 180, z = (r() - 0.5) * 180; if (!inside(x, z) || pathDist(x, z) < 2 || Math.hypot(x, z - PORTAL_NZ) < 5) return null; return { x, y: heightAt(x, z), z, s: 0.5 + r() * 0.9, ry: r() * 6 }; });
     for (const o of ms) { const g = mushroomGeo(); T(g, [0, 0, 0], [0, o.ry, 0], o.s); T(g, [o.x, o.y, o.z]); B.add(mats.mush, g); }
     B.build(group, { cell: 64 });
     COL.bound = { x: 0, z: -3, r: 92 };
@@ -1802,7 +1804,7 @@ BUILDERS.floor2 = {
       for (let i = 0; i < zs.length - 1; i++) { const z0 = zs[i], z1 = zs[i + 1]; const c0 = 26 + 6 * Math.sin(z0 * 0.05) - 10 * n(z0 * 0.02, 3.3), c1 = 26 + 6 * Math.sin(z1 * 0.05) - 10 * n(z1 * 0.02, 3.3); if (pathDist(c0, z0) > 6 && Math.hypot(c0 - ARENA.x, z0 - ARENA.z) > ARENA.r + 4) colAddSeg(c0, z0, c1, z1, 2.6); }
     }
     const inside = (x, z) => Math.hypot(x, (z + 3) * 0.92) < 92;
-    const occupied = (x, z, pad = 0) => pathDist(x, z) < 5 + pad || Math.hypot(x - ARENA.x, z - ARENA.z) < ARENA.r + 5 + pad || Math.hypot(x, z - 80) < 10 + pad || lavaD(x, z) < 5;
+    const occupied = (x, z, pad = 0) => pathDist(x, z) < 5 + pad || Math.hypot(x - ARENA.x, z - ARENA.z) < ARENA.r + 5 + pad || Math.hypot(x, z - 80) < 10 + pad || Math.hypot(x, z - PORTAL_NZ) < 9 + pad || lavaD(x, z) < 5;
     // basalt column clusters (instanced hex prisms)
     const hex = new THREE.CylinderGeometry(0.55, 0.6, 1, 6); hex.translate(0, 0.5, 0); setColor(hex, '#ffffff', 0.3); areaGeos.push(hex);
     const cols = [];
@@ -1895,7 +1897,7 @@ BUILDERS.floor3 = {
     const B = new Batch();
     floorCommon(group, cfg, B, mats);
     const inside = (x, z) => Math.hypot(x, (z + 3) * 0.92) < 92;
-    const occupied = (x, z, pad = 0) => pathDist(x, z) < 4.5 + pad || Math.hypot(x - ARENA.x, z - ARENA.z) < ARENA.r + 5 + pad || Math.hypot(x, z - 80) < 10 + pad || Math.hypot(x - lake.x, z - lake.z) < lake.r + 1;
+    const occupied = (x, z, pad = 0) => pathDist(x, z) < 4.5 + pad || Math.hypot(x - ARENA.x, z - ARENA.z) < ARENA.r + 5 + pad || Math.hypot(x, z - 80) < 10 + pad || Math.hypot(x, z - PORTAL_NZ) < 9 + pad || Math.hypot(x - lake.x, z - lake.z) < lake.r + 1;
     // snowy pines
     const veg = vegMaterial({ amp: 0.7 }), pine = pineGeo(31, { H: 12, snow: 0.9, leafCol: '#d8e4dc' }), pine2 = pineGeo(37, { H: 9, snow: 0.75, leafCol: '#d0dcd4' }); areaGeos.push(pine, pine2);
     const pines = scatter(220, 32, (r) => { const x = (r() - 0.5) * 230, z = (r() - 0.5) * 230; if (occupied(x, z)) return null; return { x, y: heightAt(x, z) - 0.3, z, s: 0.7 + r() * 0.8, ry: r() * 6 }; });
@@ -1958,6 +1960,122 @@ function crystalGeo(seed) {
   }
   return mergeParts(parts);
 }
+
+// ===================================================================================================== [u3]
+// PvP MODE ZONES (data + API). Everything outside the SAFE circles of an area is a PvP zone (only matters in PvP Mode).
+//   world.zoneAt(pos) -> 'safe' | 'pvp'      world.zones -> [{x, z, r, name}] safe circles of the current area
+//   world.nearestSafe(pos) -> {pos, yaw}     world.showZones(on) -> glowing border ribbon + "PvP ZONE"/"SAFE ZONE" signs
+// Every portal also gets a small safe circle automatically (so moved portals stay safe).
+const ZONE_DATA = {
+  hub: [{ x: 0, z: -1, r: 19, name: 'Emberhold plaza' }],                        // plaza, shops, forge, Rift Gate, spawn; outskirts (19..31 m) = PvP
+  floor: [{ x: 0, z: 80, r: 13, name: 'Arrival camp' },                            // spawn + exit portal
+    { x: 0, z: -66, r: 20, name: 'Boss arena' }],                                  // boss fights stay PvE (no griefing parties)
+};
+const PORTAL_SAFE_R = 6.5;
+world.zones = [];
+let zoneVis = null, zoneMats = null;
+function buildZones() {
+  const a = world.area || '';
+  const base = ZONE_DATA[a] || (a.startsWith('floor') ? ZONE_DATA.floor : [{ x: 0, z: 0, r: 1e5, name: 'Safe' }]);
+  world.zones = base.map((z) => ({ ...z }));
+  for (const p of world.portals) if (!world.zones.some((z) => Math.hypot(p.pos.x - z.x, p.pos.z - z.z) + PORTAL_SAFE_R <= z.r)) world.zones.push({ x: p.pos.x, z: p.pos.z, r: PORTAL_SAFE_R, name: (p.label || 'Portal') + ' portal' });
+  zoneVis = null;
+  if (G?.mode === 'pvp') showZones(true);
+}
+function zoneAt(pos) {
+  const zs = world.zones; if (!zs.length) return 'safe';
+  for (let i = 0; i < zs.length; i++) { const z = zs[i], dx = pos.x - z.x, dz = pos.z - z.z; if (dx * dx + dz * dz <= z.r * z.r) return 'safe'; }
+  return 'pvp';
+}
+function nearestSafe(pos) {
+  let best = null, bd = 1e18;
+  const sp = world.spawnPoints[world.area] || world.spawnPoints.default;
+  if (sp) { bd = (pos.x - sp.x) ** 2 + (pos.z - sp.z) ** 2; best = { x: sp.x, z: sp.z, yaw: sp.yaw || 0 }; }
+  for (const z of world.zones) {
+    if (z.r > 1e4) continue;
+    const d = (pos.x - z.x) ** 2 + (pos.z - z.z) ** 2;
+    if (d < bd) {   // a point inside the circle (a bit in from the centre towards the player), clear of colliders
+      const L = Math.sqrt(d) || 1, k = Math.min(z.r * 0.45, 4);
+      const p = new V3(z.x + (pos.x - z.x) / L * k, 0, z.z + (pos.z - z.z) / L * k); collide(p, 0.4);
+      if (zoneAt(p) === 'safe') { bd = d; best = { x: p.x, z: p.z, yaw: Math.atan2(-(z.x - p.x), -(z.z - p.z)) }; }
+    }
+  }
+  if (!best) return spawn();
+  return { pos: new V3(best.x, heightAt(best.x, best.z), best.z), yaw: best.yaw };
+}
+function zoneMaterials() {
+  if (zoneMats) return zoneMats;
+  // ribbon: soft red glow at the ground fading up, with faint diagonal hazard stripes
+  const c = document.createElement('canvas'); c.width = 64; c.height = 128; const x = c.getContext('2d');
+  const g = x.createLinearGradient(0, 128, 0, 0); g.addColorStop(0, 'rgba(255,70,40,0.95)'); g.addColorStop(0.08, 'rgba(255,90,50,0.55)'); g.addColorStop(0.45, 'rgba(255,60,40,0.16)'); g.addColorStop(1, 'rgba(255,40,30,0)');
+  x.fillStyle = g; x.fillRect(0, 0, 64, 128);
+  x.globalCompositeOperation = 'destination-out'; x.fillStyle = 'rgba(0,0,0,0.35)';
+  for (let i = -2; i < 4; i++) { x.beginPath(); x.moveTo(i * 32, 128); x.lineTo(i * 32 + 16, 128); x.lineTo(i * 32 + 16 + 64, 0); x.lineTo(i * 32 + 64, 0); x.fill(); }
+  const rt = new THREE.CanvasTexture(c); rt.colorSpace = THREE.SRGBColorSpace; rt.wrapS = THREE.RepeatWrapping;
+  const ribbon = new THREE.MeshBasicMaterial({ map: rt, transparent: true, depthWrite: false, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, toneMapped: false, fog: true });
+  // signs atlas: row 0 "PvP ZONE" (seen from the safe side), row 1 "SAFE ZONE" (seen from the PvP side), row 2 = dark pole
+  const s = document.createElement('canvas'); s.width = 512; s.height = 256; const y = s.getContext('2d');
+  const sign = (y0, bg, edge, title, sub) => {
+    y.fillStyle = bg; y.strokeStyle = edge; y.lineWidth = 6; y.beginPath(); y.roundRect ? y.roundRect(6, y0 + 6, 500, 100, 18) : y.rect(6, y0 + 6, 500, 100); y.fill(); y.stroke();
+    y.textAlign = 'center'; y.textBaseline = 'middle'; y.fillStyle = '#fff4e4'; y.font = '900 46px Georgia, serif'; y.fillText(title, 256, y0 + 44);
+    y.font = '700 24px "Segoe UI", Roboto, Arial, sans-serif'; y.fillStyle = edge; y.fillText(sub, 256, y0 + 86);
+  };
+  sign(0, 'rgba(70,10,10,0.92)', '#ff6a50', '⚔ PvP ZONE', 'Players can attack you past here');
+  sign(112, 'rgba(10,46,22,0.92)', '#6ee08a', '🛡 SAFE ZONE', 'No player combat');
+  y.fillStyle = '#2b2018'; y.fillRect(0, 226, 512, 30);
+  const st = new THREE.CanvasTexture(s); st.colorSpace = THREE.SRGBColorSpace; st.anisotropy = 4;
+  const signs = new THREE.MeshStandardMaterial({ map: st, transparent: true, alphaTest: 0.1, roughness: 0.85, metalness: 0, emissive: 0xffffff, emissiveMap: st, emissiveIntensity: 0.35 });
+  return (zoneMats = { ribbon, signs });
+}
+function buildZoneVisuals() {
+  const mats = zoneMats || zoneMaterials();
+  const rp = [], ru = [], ri = [], sp = [], su = [], si = [];
+  const H = 1.4, b = COL.bound;
+  const inOther = (px, pz, self) => world.zones.some((z) => z !== self && (px - z.x) ** 2 + (pz - z.z) ** 2 < z.r * z.r);
+  const outside = (px, pz) => b && Math.hypot(px - b.x, pz - b.z) > b.r + 1.5;
+  const quad = (P, U, I, a, bq, c, d, uv) => { const n = P.length / 3; P.push(...a, ...bq, ...c, ...d); U.push(...uv); I.push(n, n + 1, n + 2, n, n + 2, n + 3); };
+  for (const z of world.zones) {
+    if (z.r > 1e4) continue;
+    const N = Math.max(24, Math.ceil(2 * Math.PI * z.r / 0.8));
+    let u = 0, signAcc = 9, prev = null;
+    for (let i = 0; i <= N; i++) {
+      const a = i / N * Math.PI * 2, px = z.x + Math.cos(a) * z.r, pz = z.z + Math.sin(a) * z.r;
+      const ok = !inOther(px, pz, z) && !outside(px, pz);
+      const cur = ok ? { x: px, z: pz, y: heightAt(px, pz) + 0.03, a } : null;
+      if (cur && prev) {
+        const L = Math.hypot(cur.x - prev.x, cur.z - prev.z), u2 = u + L / 1.2;
+        quad(rp, ru, ri, [prev.x, prev.y, prev.z], [cur.x, cur.y, cur.z], [cur.x, cur.y + H, cur.z], [prev.x, prev.y + H, prev.z], [u, 0, u2, 0, u2, 1, u, 1]);
+        u = u2; signAcc += L;
+        if (signAcc > 16) {   // a sign on a pole every ~16 m of border
+          signAcc = 0; const ox = Math.cos(a), oz = Math.sin(a);   // outward normal
+          const tx = -oz, tz = ox, w = 0.9, h = 0.2, cx = cur.x, cz = cur.z, cy = cur.y + 1.75;
+          // face towards the centre (read from inside): PvP ZONE; face outward: SAFE ZONE. 1 cm apart, front faces only
+          const fp = (s, v0, v1) => { const dx = -ox * 0.01 * s, dz = -oz * 0.01 * s, k = s;   // s=+1 inward face
+            quad(sp, su, si, [cx + dx - tx * w * k, cy - h, cz + dz - tz * w * k], [cx + dx + tx * w * k, cy - h, cz + dz + tz * w * k], [cx + dx + tx * w * k, cy + h, cz + dz + tz * w * k], [cx + dx - tx * w * k, cy + h, cz + dz - tz * w * k], [0, v0, 1, v0, 1, v1, 0, v1]); };
+          fp(1, 1 - 112 / 256, 1); fp(-1, 1 - 224 / 256, 1 - 112 / 256);
+          // pole (4 thin quads)
+          const pr = 0.04, pv0 = 0.01, pv1 = 0.1, y0 = cur.y - 0.1, y1 = cy - h;
+          for (const [ax, az, bx, bz] of [[-1, -1, 1, -1], [1, -1, 1, 1], [1, 1, -1, 1], [-1, 1, -1, -1]])
+            quad(sp, su, si, [cx + ax * pr + ox * 0.03, y0, cz + az * pr + oz * 0.03], [cx + bx * pr + ox * 0.03, y0, cz + bz * pr + oz * 0.03], [cx + bx * pr + ox * 0.03, y1, cz + bz * pr + oz * 0.03], [cx + ax * pr + ox * 0.03, y1, cz + az * pr + oz * 0.03], [0, pv0, 1, pv0, 1, pv1, 0, pv1]);
+        }
+      }
+      prev = cur;
+    }
+  }
+  const grp = new THREE.Group(); grp.name = 'pvpZones';
+  const mk = (P, U, I, mat, order) => {
+    if (!P.length) return;
+    const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(P, 3)); g.setAttribute('uv', new THREE.Float32BufferAttribute(U, 2)); g.setIndex(I); g.computeVertexNormals(); g.computeBoundingSphere();
+    const m = new THREE.Mesh(g, mat); m.renderOrder = order; shadowHint(m, false, false); grp.add(m);
+  };
+  mk(rp, ru, ri, mats.ribbon, 3); mk(sp, su, si, mats.signs, 0);
+  return grp;
+}
+function showZones(on) {
+  if (on && !zoneVis && world.group) { zoneVis = buildZoneVisuals(); world.group.add(zoneVis); }
+  if (zoneVis) zoneVis.visible = !!on;
+}
+Object.assign(world, { zoneAt, nearestSafe, showZones, refreshZones: buildZones });
 
 // =====================================================================================================
 world._disposables = [];

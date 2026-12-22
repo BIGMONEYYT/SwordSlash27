@@ -37,7 +37,12 @@ function cooldowns() {
   const hand = game.combat?.mainHand || 'right';
   return list().map((s, i) => {
     const rem = Math.max(0, (cd[s.id] || 0) - game.time);
-    return { id: s.id, name: s.name, desc: s.desc, remaining: rem, cooldown: s.cooldown, ready: rem <= 0, key: i === 0 ? (hand === 'right' ? 'A' : 'X') : (hand === 'right' ? 'B' : 'Y') };
+    const key = i === 0 ? (hand === 'right' ? 'A' : 'X') : (hand === 'right' ? 'B' : 'Y');
+    // [u3] exact controls for the wrist panel: face button on the weapon hand (+ trigger-swing alt for skill 1)
+    const alt = i === 0 ? 'or hold Trigger + swing hard' : '';
+    const needsGrip = !!(game.combat?.twoHanded);
+    return { id: s.id, name: s.name, desc: s.desc, remaining: rem, cooldown: s.cooldown, ready: rem <= 0, key, alt, hand, needsGrip,
+      buttons: (hand === 'right' ? 'Right' : 'Left') + ' hand ' + key + (alt ? ' ' + alt : '') };
   });
 }
 function buffs() {
@@ -56,7 +61,7 @@ function base() { return game.combat?.baseDamage?.() || 10; }
 function addMat(color, op = 0.8) { return new THREE.MeshBasicMaterial({ color, transparent: true, opacity: op, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide, toneMapped: false, fog: false }); }
 function makeFx() {
   const cres = new THREE.TorusGeometry(1, 0.05, 4, 28, Math.PI * 0.85); cres.rotateZ(Math.PI * 0.075); cres.scale(1, 1, 0.4);
-  for (let i = 0; i < 3; i++) { const m = new THREE.Mesh(cres, addMat(0xffe0a0)); m.visible = false; m.frustumCulled = false; game.scene.add(m); waves.push({ mesh: m, active: false, t: 0, pos: new THREE.Vector3(), dir: new THREE.Vector3(), hit: new Set(), mult: 1 }); }
+  for (let i = 0; i < 3; i++) { const m = new THREE.Mesh(cres, addMat(0xffe0a0, 0.5)); m.material.blending = THREE.NormalBlending; m.visible = false; m.frustumCulled = false; game.scene.add(m); waves.push({ mesh: m, active: false, t: 0, pos: new THREE.Vector3(), dir: new THREE.Vector3(), hit: new Set(), mult: 1 }); }
   const rg = new THREE.RingGeometry(0.82, 1, 48); rg.rotateX(-Math.PI / 2);
   for (let i = 0; i < 5; i++) { const m = new THREE.Mesh(rg, addMat(0xffffff)); m.visible = false; m.frustumCulled = false; game.scene.add(m); rings.push({ mesh: m, active: false, t: 0, dur: 0.4, r0: 0.3, r1: 3 }); }
   bubble = new THREE.Mesh(new THREE.SphereGeometry(0.75, 20, 14), addMat(0xffc860, 0.18)); bubble.visible = false; bubble.frustumCulled = false; game.scene.add(bubble);
@@ -132,7 +137,7 @@ function use(index) {
       break;
     }
     case 'axe_berserk': buff.berserk = t + sk.dur; game.combat?.flashBlade?.(0xff3a2a, sk.dur); break;
-    case 'rapier_riposte': buff.riposte = t + sk.dur; game.combat?.flashBlade?.(0xffffff, sk.dur); break;
+    case 'rapier_riposte': buff.riposte = t + sk.dur; game.combat?.flashBlade?.(0xcfdcff, sk.dur); break;
     case 'rapier_flurry': {
       const near = enemiesNear(head, 3.5).sort((a, b) => a.pos.distanceTo(head) - b.pos.distanceTo(head))[0];
       if (!near) { game.emit('toast', { text: 'No enemy in reach.' }); return false; }
@@ -175,7 +180,7 @@ function update(dt) {
     if (!w.active) continue; w.t += dt;
     w.pos.addScaledVector(w.dir, dt * 15);
     w.mesh.position.copy(w.pos); w.mesh.rotation.set(0, Math.atan2(-w.dir.x, -w.dir.z), 0); w.mesh.rotateX(-Math.PI / 2 + 0.1);
-    const s = 0.9 + w.t * 1.4; w.mesh.scale.set(s, s, s); w.mesh.material.opacity = Math.max(0, 0.9 - w.t * 1.1);
+    const s = 0.9 + w.t * 1.4; w.mesh.scale.set(s, s, s); w.mesh.material.opacity = Math.max(0, 0.5 - w.t * 0.66);   // [u3] softer
     for (const e of [...(game.enemies?.hitTargets?.() || [])]) { if (w.hit.has(e.id)) continue; if (Math.hypot(e.pos.x - w.pos.x, e.pos.z - w.pos.z) < s + (e.radius || 0.5) * 0.6 && Math.abs((e.pos.y + 1) - w.pos.y) < 2) { w.hit.add(e.id); hit(e, w.mult); } }
     if (w.t > 0.75) { w.active = false; w.mesh.visible = false; }
   }

@@ -120,6 +120,7 @@ function die(source) {
 function respawn() {
   P.alive = true; recalc(); P.hp = P.maxHp; P.invuln = 2;
   if (deathDuel) { P.inDuel = null; deathDuel = null; game.fadeTo?.(0, 0.6); }
+  else if (game.net?.pvpDeath) { const sp = game.net.pvpRespawnSpot(true); if (sp) teleport(sp.pos, sp.yaw || 0); game.fadeTo?.(0, 0.6); }   // [u3] PvP death: nearest safe spot, same area
   else if (game.area !== 'hub' && game.loadArea) game.loadArea('hub', { force: true }).then(() => {}, () => {});
   else { const sp = game.world?.spawn?.('hub'); if (sp) teleport(sp.pos, sp.yaw || 0); game.fadeTo?.(0, 0.6); }
   game.emit('playerRespawn', {});
@@ -177,6 +178,7 @@ function refreshHands(armorId) {
 }
 function attachHands() {
   if (!hands) return;
+  if (game.body?.active) { if (hands.left) hands.left.visible = false; if (hands.right) hands.right.visible = false; return; }   // [u3] body.js draws real hands + arms
   for (const h of ['left', 'right']) { const grip = game.input[h].grip, m = hands[h]; if (grip && m && m.parent !== grip) grip.add(m); }
 }
 
