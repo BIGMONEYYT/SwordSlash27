@@ -1160,14 +1160,9 @@ BUILDERS.hub = {
       const st = monolith(41, 1.1, 2.3, 0.7); T(st, [0, 0.3, 0], [0, 0.4, 0]); B.add(mats.rock, st);
       for (const s of [1, -1]) B.add(mats.rune, T(box(0.06, 0.9, 0.02), [s * 0.18 * Math.cos(0.4) + 0.36 * Math.sin(0.4), 1.4, -s * 0.18 * Math.sin(0.4) + 0.36 * Math.cos(0.4) - 0.02], [0, 0.4, 0]));
       const base = T(cylUV(cyl(1.6, 1.8, 0.4, 24), 0.5), [0, 0.2, 0]); setColor(base, '#cfc6b8'); B.add(mats.rock, base);
-      // board on posts
-      const bx = 0, bz = 2.2;
-      for (const s of [-1, 1]) B.add(mats.timber, tbox(0.16, 2.4, 0.16, [bx + s * 1.0, 1.2, bz]));
-      B.add(mats.timber, tbox(2.4, 0.12, 0.5, [bx, 2.45, bz], [0.25, 0, 0]));
-      const board = new THREE.Mesh(new THREE.PlaneGeometry(1.9, 1.1), M('MeshLambertMaterial', { map: signTexture(['Barter Stone', 'Trades · Duels · Parties'], { bg: '#6b4a2c' }) }));
-      board.position.set(bx, 1.55, bz + 0.09); group.add(board);
-      B.add(mats.planks, tbox(2.0, 1.25, 0.1, [bx, 1.55, bz], [0, 0, 0], 0.75));
-      colAddCircle(0, 0, 1.6); colAddSeg(-1.1, bz, 1.1, bz, 0.12);
+      // [barter] just the stone: no sign stand in front of it
+      const board = new THREE.Object3D(); board.position.set(0, 1.5, 0.6); group.add(board);
+      colAddCircle(0, 0, 1.6);
       world.npcs.push({ id: 'barter', role: 'barter', name: 'Barter Stone', pos: new V3(0, 0, 0), obj: board, interactPos: new V3(0, 0, 3.2), model: null });
     }
     // lanterns (posts around the plaza) + braziers
