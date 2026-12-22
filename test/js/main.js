@@ -211,6 +211,7 @@ async function loadArea(areaId, opts = {}) {
 const _hp = new THREE.Vector3();
 function checkPortals(dt) {
   portalToastT -= dt;
+  if (game.ui?.interactTravel) return;   // [u4] travel only by pressing Y while standing on the pad (ui.js updateInteract)
   const portals = game.world?.portals; if (!portals || game.loading || !game.player?.alive) return;
   _hp.copy(input.head.pos);
   let inside = null;

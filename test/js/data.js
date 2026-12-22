@@ -6,7 +6,7 @@ export const RARITY_COLORS = { common: '#c9c9c9', uncommon: '#5fd35f', rare: '#4
 const RARITY_DMG = { common: 1, uncommon: 1.12, rare: 1.26, epic: 1.42, legendary: 1.62 };
 const RARITY_PRICE = { common: 1, uncommon: 1.6, rare: 2.6, epic: 4.2, legendary: 7 };
 
-export const MAX_LEVEL = 30;
+export const MAX_LEVEL = 50;   // [u4] floors 4-5 (lvl 30-50)
 export const UPGRADE_STEP = 0.08;   // +8% per upgrade
 export const MAX_UPGRADES = { common: 3, uncommon: 5, rare: 7, epic: 9, legendary: 12 };
 
@@ -98,6 +98,35 @@ weapon('rp_silverbell', 'Silverbell', 'rapier', 8, 'uncommon', { metal: 'silver'
 weapon('rp_cinderlace', 'Cinderlace', 'rapier', 14, 'rare', { metal: 'steel', fit: 'bronze', accent: '#c06030' });
 weapon('rp_queensthorn', "Starlit Thorn", 'rapier', 25, 'legendary', { metal: 'silver', fit: 'gold', gem: true });
 
+// [u4] ---------------- lvl 30-50 gear (Drowned Reach / Stormspire Bastion), every type and rarity
+// Drowned Reach (30-40): sea-green bronze, bog-iron, drowned silver.  Stormspire (40-50): storm-steel, silver + gold, blue-white glow.
+weapon('sw_marshiron', 'Marsh-iron Arming Sword', 'sword', 31, 'common', { metal: 'iron', fit: 'iron', gripColor: '#3a3a2a' });
+weapon('sw_bellwarden', "Bell-warden's Blade", 'sword', 36, 'rare', { metal: 'bronze', fit: 'bronze', guard: 'wing', accent: '#5fb8a0', gripColor: '#2a3a30' });
+weapon('sw_stormcaller', 'Stormcaller', 'sword', 44, 'epic', { metal: 'steel', fit: 'silver', guard: 'swept', accent: '#8fb8ff', glow: '#9fc8ff', blade: 'broad' });
+weapon('sw_caericsoath', "Caeric's Oath", 'sword', 50, 'legendary', { metal: 'silver', fit: 'gold', guard: 'wing', gem: true, glow: '#b8d8ff' });
+weapon('gs_sunkenbell', 'Sunken Bellcleaver', 'greatsword', 33, 'uncommon', { metal: 'bronze', fit: 'dark', blade: 'cleaver', gripColor: '#2a3428' });
+weapon('gs_drownedking', 'Drowned King', 'greatsword', 39, 'epic', { metal: 'dark', fit: 'bronze', accent: '#4ad0b0', glow: '#3ac8a8', blade: 'broad' });
+weapon('gs_thunderhead', 'Thunderhead', 'greatsword', 46, 'rare', { metal: 'steel', fit: 'silver', accent: '#8fb8ff' });
+weapon('gs_stormspire', 'Stormspire Zweihander', 'greatsword', 49, 'legendary', { metal: 'silver', fit: 'gold', accent: '#a8d0ff', glow: '#8fc0ff', gem: true });
+weapon('dg_reedknife', 'Reed-cutter Knife', 'dagger', 30, 'common', { metal: 'iron', fit: 'bronze', gripColor: '#5a5a3a' });
+weapon('dg_mirefang', 'Mirefang Tooth', 'dagger', 37, 'rare', { metal: 'bone', fit: 'bronze', blade: 'leaf', accent: '#7ac0a0' });
+weapon('dg_galewhisper', 'Galewhisper', 'dagger', 43, 'uncommon', { metal: 'steel', fit: 'silver', gripColor: '#2a3a5a' });
+weapon('dg_lastspark', 'Last Spark', 'dagger', 48, 'epic', { metal: 'obsidian', fit: 'silver', accent: '#9fc8ff', glow: '#8fb8ff' });
+weapon('sp_bogpike', 'Bog-iron Pike', 'spear', 32, 'uncommon', { metal: 'iron', spearHead: 'broad', gripColor: '#4a4a32' });
+weapon('sp_tidecaller', 'Tidecaller', 'spear', 38, 'epic', { metal: 'bronze', fit: 'silver', spearHead: 'winged', accent: '#4ad0b0', glow: '#3ac8a8' });
+weapon('sp_harpyspine', 'Harpyspine Lance', 'spear', 42, 'rare', { metal: 'steel', spearHead: 'leaf', gripColor: '#3a4a6a' });
+weapon('sp_skybreaker', 'Skybreaker', 'spear', 50, 'legendary', { metal: 'silver', fit: 'gold', spearHead: 'winged', glow: '#b8d8ff', gem: true });
+weapon('ax_willowbiter', 'Willowbiter', 'axe', 31, 'uncommon', { metal: 'iron', head: 'bearded', gripColor: '#4a3a2a' });
+weapon('ax_crocjaw', 'Crocjaw Reaver', 'axe', 35, 'rare', { metal: 'bone', head: 'crescent', fit: 'bronze' });
+weapon('ax_golemsplitter', 'Golemsplitter', 'axe', 45, 'epic', { metal: 'dark', head: 'double', fit: 'silver', accent: '#8fb8ff', glow: '#7aa8ff' });
+weapon('ax_tempest', 'Tempest Hewer', 'axe', 41, 'common', { metal: 'steel', head: 'bearded' });
+weapon('kt_mistwillow', 'Mistwillow', 'katana', 34, 'uncommon', { metal: 'steel', gripColor: '#2a3a32' });
+weapon('kt_drownedmoon', 'Drowned Moon', 'katana', 40, 'rare', { metal: 'silver', gripColor: '#1a3a3a', accent: '#5fb8a0' });
+weapon('kt_raijinsedge', 'Thunderline', 'katana', 47, 'legendary', { metal: 'silver', fit: 'gold', gripColor: '#1a2448', glow: '#a8c8ff' });
+weapon('rp_bellthorn', 'Bellthorn', 'rapier', 33, 'rare', { metal: 'bronze', fit: 'bronze', accent: '#5fb8a0' });
+weapon('rp_stormneedle', 'Storm Needle', 'rapier', 43, 'uncommon', { metal: 'steel', fit: 'silver' });
+weapon('rp_galesong', 'Galesong', 'rapier', 48, 'epic', { metal: 'silver', fit: 'gold', accent: '#9fc8ff', glow: '#8fb8ff', gem: true });
+
 // --- armor sets (12+)
 armor('ar_wayfarer', "Wayfarer's Tunic", 1, 'common', { style: 'cloth', primary: '#7a6650', secondary: '#4a3a2a' });
 armor('ar_hidejerkin', 'Boarhide Jerkin', 3, 'common', { style: 'leather', primary: '#6a4a30', secondary: '#3a2818' });
@@ -113,13 +142,27 @@ armor('ar_glacial', 'Glacial Sentinel Plate', 27, 'epic', { style: 'plate', prim
 armor('ar_palecrown', 'Raiment of the Pale Crown', 30, 'legendary', { style: 'plate', primary: '#f2f0ea', secondary: '#ffcf5a' });
 armor('ar_hearthguard', 'Hearthguard Vest', 5, 'common', { style: 'leather', primary: '#8a5a34', secondary: '#4a3020' });
 
+// [u4] lvl 30-50 armour
+armor('ar_marshwader', 'Marshwader Leathers', 31, 'common', { style: 'leather', primary: '#4a4a34', secondary: '#2a2a1e' });
+armor('ar_reedwoven', 'Reedwoven Mail', 33, 'uncommon', { style: 'mail', primary: '#5a6a4a', secondary: '#8a9088' });
+armor('ar_bellwarden', 'Bell-warden Scale', 36, 'rare', { style: 'scale', primary: '#3a5a50', secondary: '#c08848' });
+armor('ar_drownlord', 'Drownlord Plate', 40, 'epic', { style: 'plate', primary: '#2a4a48', secondary: '#7ad0b8' });
+armor('ar_galerunner', 'Gale-runner Coat', 42, 'uncommon', { style: 'leather', primary: '#3a4458', secondary: '#8a96a8' });
+armor('ar_stormguard', 'Stormguard Plate', 44, 'rare', { style: 'plate', primary: '#6a7488', secondary: '#c8d4e8' });
+armor('ar_thunderforged', 'Thunderforged Cuirass', 47, 'epic', { style: 'plate', primary: '#3a4258', secondary: '#9fc0ff' });
+armor('ar_stormbound', 'Raiment of the Stormbound', 50, 'legendary', { style: 'plate', primary: '#d8dce8', secondary: '#ffcf5a' });
+armor('ar_bastionmail', 'Bastion Sentinel Mail', 46, 'common', { style: 'mail', primary: '#7a7a80', secondary: '#4a4a52' });
+
 export const STARTER_WEAPONS = Object.values(ITEMS).filter((i) => i.kind === 'weapon' && i.level === 1 && i.rarity === 'common').map((i) => i.id);
 export const STARTER_ARMOR = 'ar_wayfarer';
 
 export const SHOPS = {
   beginner: ['sw_driftwood', 'dg_rustnail', 'sp_ashpole', 'ax_woodsplit', 'gs_millstone', 'rp_fencer', 'kt_reedcutter', 'ar_wayfarer', 'ar_hidejerkin', 'ar_hearthguard'],
-  weapons: ['sw_tinker', 'ax_hogtusk', 'dg_quickthorn', 'sp_bramble', 'rp_silverbell', 'gs_oathcleaver', 'sw_lanternguard', 'kt_mistveil', 'dg_emberfang', 'rp_cinderlace', 'gs_cinderfall', 'sp_magmaspire', 'ax_slagbiter'],
-  armor: ['ar_mossweave', 'ar_emberhold', 'ar_rootbark', 'ar_ashwalker', 'ar_slagforged', 'ar_furlined', 'ar_rimeguard'],
+  weapons: ['sw_tinker', 'ax_hogtusk', 'dg_quickthorn', 'sp_bramble', 'rp_silverbell', 'gs_oathcleaver', 'sw_lanternguard', 'kt_mistveil', 'dg_emberfang', 'rp_cinderlace', 'gs_cinderfall', 'sp_magmaspire', 'ax_slagbiter',
+    'sw_marshiron', 'dg_reedknife', 'ax_willowbiter', 'sp_bogpike', 'gs_sunkenbell', 'kt_mistwillow', 'rp_bellthorn', 'ax_crocjaw', 'sw_bellwarden', 'dg_mirefang', 'kt_drownedmoon',   // [u4] floor 4 range
+    'ax_tempest', 'sp_harpyspine', 'dg_galewhisper', 'rp_stormneedle', 'gs_thunderhead'],   // [u4] floor 5 range
+  armor: ['ar_mossweave', 'ar_emberhold', 'ar_rootbark', 'ar_ashwalker', 'ar_slagforged', 'ar_furlined', 'ar_rimeguard',
+    'ar_marshwader', 'ar_reedwoven', 'ar_bellwarden', 'ar_galerunner', 'ar_bastionmail', 'ar_stormguard'],   // [u4]
 };
 export const SHOP_INFO = {
   beginner: { name: 'Hearthstart Outfitters', npc: 'Tilla' },
@@ -141,6 +184,14 @@ export const ENEMIES = {
   frostfang:   { name: 'Frostfang',   floor: 3, level: 22, hp: 600,  dmg: 48,  xp: 260, money: 55,  speed: 4.4, reach: 1.6, windup: 0.55, aggro: 14, model: 'frostfang' },
   rimesentinel:{ name: 'Rime Sentinel',floor: 3,level: 25, hp: 880,  dmg: 60,  xp: 330, money: 70,  speed: 2.4, reach: 1.9, windup: 0.8,  aggro: 11, model: 'rimesentinel', blockable: true, blocks: 0.35 },
   snowhusk:    { name: 'Snowhusk Yeti',floor: 3,level: 27, hp: 1300, dmg: 75,  xp: 420, money: 90,  speed: 2.6, reach: 2.2, windup: 1.0,  aggro: 11, model: 'snowhusk' },
+  // [u4] floor 4 Drowned Reach (30-40)
+  boglurker:   { name: 'Bog Lurker',  floor: 4, level: 32, hp: 1300, dmg: 92,  xp: 520, money: 115, speed: 2.4, reach: 1.9, windup: 0.85, aggro: 10, model: 'boglurker' },
+  reedwraith:  { name: 'Reedwraith',  floor: 4, level: 35, hp: 1500, dmg: 104, xp: 620, money: 130, speed: 3.6, reach: 1.9, windup: 0.6,  aggro: 13, model: 'reedwraith', blockable: true },
+  mirefang:    { name: 'Mirefang Croc',floor: 4,level: 38, hp: 2100, dmg: 125, xp: 760, money: 160, speed: 3.2, reach: 1.9, windup: 0.7,  aggro: 11, model: 'mirefang', charge: true },
+  // [u4] floor 5 Stormspire Bastion (40-50)
+  galeharpy:   { name: 'Gale Harpy',  floor: 5, level: 42, hp: 2300, dmg: 132, xp: 900, money: 190, speed: 4.4, reach: 1.7, windup: 0.55, aggro: 15, model: 'galeharpy' },
+  stormknight: { name: 'Storm Knight',floor: 5, level: 45, hp: 2900, dmg: 150, xp: 1100,money: 230, speed: 2.6, reach: 2.0, windup: 0.75, aggro: 11, model: 'stormknight', blockable: true, blocks: 0.45 },
+  thundergolem:{ name: 'Thunder Golem',floor: 5,level: 48, hp: 4200, dmg: 185, xp: 1400,money: 300, speed: 2.0, reach: 2.4, windup: 1.05, aggro: 10, model: 'thundergolem', blockable: true },
   // bosses: patterns used by enemies.js (see there). summon = minion type for phase 2.
   gnarlroot:   { name: 'Gnarlroot, the Hollow Warden', floor: 1, level: 10, hp: 1400, dmg: 18, xp: 600, money: 150, speed: 1.6, reach: 3.0, windup: 1.2, aggro: 18, model: 'gnarlroot', boss: true, blockable: false,
                  patterns: ['melee', 'slam', 'spikes'], phase2: ['slam', 'spikes', 'summon', 'melee'], summon: 'mossling', radius: 1.6 },
@@ -148,6 +199,11 @@ export const ENEMIES = {
                  patterns: ['melee', 'breath', 'slam'], phase2: ['breath', 'melee', 'spikes', 'breath', 'summon'], summon: 'cinderimp', radius: 2.0 },
   isveld:      { name: 'Queen Isveld of the Pale Crown', floor: 3, level: 30, hp: 15000, dmg: 80, xp: 8000, money: 2500, speed: 3.2, reach: 2.4, windup: 0.75, aggro: 20, model: 'isveld', boss: true, blockable: true,
                  patterns: ['melee', 'melee', 'shards'], phase2: ['melee', 'shards', 'blink', 'melee', 'spikes'], summon: 'frostfang', radius: 0.6 },
+  // [u4] 'toll' = shockwave ring around the boss, 'lightning' = bolts on telegraphed circles around the target
+  oldsallow:   { name: 'Old Sallow, the Drowned Bell-Warden', floor: 4, level: 40, hp: 22000, dmg: 120, xp: 15000, money: 5000, speed: 1.8, reach: 3.2, windup: 1.1, aggro: 20, model: 'oldsallow', boss: true, blockable: false,
+                 patterns: ['melee', 'toll', 'spikes'], phase2: ['toll', 'spikes', 'melee', 'summon', 'shards'], summon: 'boglurker', radius: 1.5 },
+  caeric:      { name: 'Lord Caeric the Stormbound', floor: 5, level: 50, hp: 34000, dmg: 175, xp: 30000, money: 10000, speed: 3.4, reach: 2.4, windup: 0.7, aggro: 20, model: 'caeric', boss: true, blockable: true,
+                 patterns: ['melee', 'melee', 'lightning'], phase2: ['melee', 'lightning', 'blink', 'melee', 'spikes', 'lightning'], summon: 'stormknight', radius: 0.6 },
 };
 for (const k in ENEMIES) ENEMIES[k].id = k;
 export const BOSSES = Object.keys(ENEMIES).filter((k) => ENEMIES[k].boss);
@@ -156,8 +212,10 @@ export const FLOORS = [
   { id: 'floor1', n: 1, name: 'Mossfall Wilds', levelRange: [1, 10], enemies: ['mossling', 'bramblehog', 'thornwolf'], boss: 'gnarlroot', unlockedBy: null },
   { id: 'floor2', n: 2, name: 'Cindervale', levelRange: [10, 20], enemies: ['ashcrawler', 'cinderimp', 'slagbrute'], boss: 'vharka', unlockedBy: 'floor1' },
   { id: 'floor3', n: 3, name: 'Rimeholt Peaks', levelRange: [20, 30], enemies: ['frostfang', 'rimesentinel', 'snowhusk'], boss: 'isveld', unlockedBy: 'floor2' },
+  { id: 'floor4', n: 4, name: 'Drowned Reach', levelRange: [30, 40], enemies: ['boglurker', 'reedwraith', 'mirefang'], boss: 'oldsallow', unlockedBy: 'floor3' },        // [u4]
+  { id: 'floor5', n: 5, name: 'Stormspire Bastion', levelRange: [40, 50], enemies: ['galeharpy', 'stormknight', 'thundergolem'], boss: 'caeric', unlockedBy: 'floor4' },   // [u4]
 ];
-export const AREAS = { hub: { name: 'Emberhold' }, floor1: FLOORS[0], floor2: FLOORS[1], floor3: FLOORS[2] };
+export const AREAS = { hub: { name: 'Emberhold' }, floor1: FLOORS[0], floor2: FLOORS[1], floor3: FLOORS[2], floor4: FLOORS[3], floor5: FLOORS[4] };
 export function floorOf(areaId) { return FLOORS.find((f) => f.id === areaId) || null; }
 
 /* ------------------------------------------------------------------ progression */
@@ -190,6 +248,8 @@ export const DROP_RARITY_WEIGHTS = {
   1: { common: 70, uncommon: 25, rare: 5, epic: 0, legendary: 0 },
   2: { common: 35, uncommon: 40, rare: 20, epic: 5, legendary: 0 },
   3: { common: 10, uncommon: 35, rare: 35, epic: 17, legendary: 3 },
+  4: { common: 8, uncommon: 32, rare: 37, epic: 19, legendary: 4 },    // [u4]
+  5: { common: 5, uncommon: 28, rare: 40, epic: 22, legendary: 5 },    // [u4]
   boss: { common: 0, uncommon: 30, rare: 45, epic: 20, legendary: 5 },
 };
 function pickWeighted(w) { let s = 0; for (const k in w) s += w[k]; let r = Math.random() * s; for (const k in w) { r -= w[k]; if (r <= 0) return k; } return 'common'; }

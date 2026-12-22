@@ -4,31 +4,47 @@
 // (shoulders estimated from the head, elbow pole from wrist orientation), torso + hips + legs with a procedural
 // walk/run cycle driven by the real locomotion speed/direction, feet planted on world.heightAt, crouch when the
 // head goes low. Mesh/skeleton come from models.buildPlayerBody (ONE SkinnedMesh: 1 draw call + 1 shadow).
-// Public: game.body = { active, mesh, visible, handPose(hand) -> {pos, quat, state}, rebuild(), info() }
+// Public: game.body = { active, mesh, visible, handPose(hand) -> {pos, quat, state}, rebuild(), info(), createRemote(opts) }
+// [u4] Everything is per INSTANCE now: the local player is one instance (driven by game.input / game.combat / the rig),
+// and game.body.createRemote() makes the SAME body (same hands, grip solver, arms IK, legs gait) for other players,
+// driven by networked head + hands + finger curl + held-weapon pose (net.js), with a visible head.
 let game, THREE;
-let B = null, curArmor, dirty = true, inited = false;
+let LOCAL = null, inited = false, lastB = null;
 const api = { active: false, mesh: null, visible: true };
 let V, Q, GRIP_Q, HX_R = new Map(), solveCache = new Map();
-const st = {
-  yaw: 0, prevRigYaw: 0, hipsOff: null, prevCam: null, Hs: 1.62, phase: 0, amp: 0, vel: null, prevHips: null, speed: 0,
-  hand: { left: null, right: null }, reset: true,
-};
+let I = null, B = null, st = null;   // the instance being updated (set by runInstance)
+function newState() {
+  return {
+    yaw: 0, prevRigYaw: 0, hipsOff: V(), prevCam: V(), Hs: 1.62, phase: 0, amp: 0, vel: V(), prevHips: V(), speed: 0,
+    hand: { left: newHand(), right: newHand() }, reset: true,
+  };
+}
+function newHand() { return { pos: V(), quat: Q(), src: '', blendT: 0, ang: [[0.2, 0.25, 0.15], [0.22, 0.28, 0.15], [0.25, 0.3, 0.15], [0.3, 0.32, 0.15]], th: [0.1, 0.15, 0.15, 0.15], has: false }; }
 const clamp = (x, a, b) => (x < a ? a : x > b ? b : x);
 const smooth = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
 const wrapA = (a) => { while (a > Math.PI) a -= 2 * Math.PI; while (a < -Math.PI) a += 2 * Math.PI; return a; };
 
+/* ---------------- sources: where an instance reads its tracking from ---------------- */
+function localSource() {
+  return {
+    remote: false, head: () => game.input.head, inp: (h) => game.input[h], combat: () => game.combat, armor: armorNow,
+    rigYaw: () => game.rig.rotation.y, hopY: () => game.player?.hopY || 0,
+    gripMatrix(hand, out) { const g = game.input[hand].grip; g.updateWorldMatrix(true, false); return out.copy(g.matrixWorld); },
+    pointing(hand) { const ui = game.ui; return !!(ui && ((ui.wantsInput && ui.wantsInput(hand)) || (ui.isOpen && ui.isOpen()))); },
+  };
+}
 export function init(g) {
   game = g; THREE = g.THREE;
   V = () => new THREE.Vector3(); Q = () => new THREE.Quaternion();
   const BLADE = new THREE.Vector3(0, 0.34, -0.94).normalize(), UPP = new THREE.Vector3(1, 0, 0).cross(BLADE).normalize();
   GRIP_Q = new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().makeBasis(UPP, BLADE, new THREE.Vector3().crossVectors(UPP, BLADE)));
-  st.hipsOff = V(); st.prevCam = V(); st.vel = V(); st.prevHips = V();
-  for (const h of ['left', 'right']) st.hand[h] = { pos: V(), quat: Q(), src: '', blendT: 0, ang: [[0.2, 0.25, 0.15], [0.22, 0.28, 0.15], [0.25, 0.3, 0.15], [0.3, 0.32, 0.15]], th: [0.1, 0.15, 0.15, 0.15], has: false };
-  for (const ev of ['equip', 'itemsChanged', 'levelUp']) game.on(ev, () => { dirty = true; });
-  game.on('areaChanged', () => { st.reset = true; });
-  game.on('playerRespawn', () => { st.reset = true; });
-  Object.assign(api, { update, rebuild: () => { dirty = true; }, handPose, info, solveGrip });
-  Object.defineProperty(api, 'bodyData', { get: () => B });
+  LOCAL = { B: null, cur: undefined, dirty: true, st: newState(), src: localSource(), remote: false };
+  for (const ev of ['equip', 'itemsChanged', 'levelUp']) game.on(ev, () => { LOCAL.dirty = true; });
+  game.on('areaChanged', () => { LOCAL.st.reset = true; });
+  game.on('playerRespawn', () => { LOCAL.st.reset = true; });
+  Object.assign(api, { update, rebuild: () => { LOCAL.dirty = true; }, handPose, info, solveGrip, createRemote });
+  Object.defineProperty(api, 'bodyData', { get: () => LOCAL.B });
+  Object.defineProperty(api, 'yaw', { get: () => LOCAL.st.yaw });
   inited = true;
   return api;
 }
@@ -41,18 +57,19 @@ function armorNow() {
   if (game.player?.canEquip && !game.player.canEquip(d)) return null;
   return d.id;
 }
-function ensureBuilt() {
-  if (!dirty && B) return !!B; dirty = false;
-  const M = game.models; if (!M?.buildPlayerBody) { api.active = false; return false; }
-  const a = armorNow();
-  if (B && a === curArmor) return true;
+function ensureBuilt(inst) {
+  if (!inst.dirty && inst.B) return true; inst.dirty = false;
+  const M = game.models; if (!M?.buildPlayerBody) { if (!inst.remote) api.active = false; return false; }
+  const a = inst.src.armor();
+  if (inst.B && a === inst.cur) return true;
   try {
-    const nb = M.buildPlayerBody(a);
-    if (B) B.dispose();
-    B = nb; curArmor = a; api.mesh = B.mesh; game.scene.add(B.mesh); api.active = true;
-    B.mesh.visible = api.visible;
-  } catch (e) { console.error('[body] build failed', e); api.active = false; B = null; }
-  return !!B;
+    const nb = M.buildPlayerBody(a, inst.remote ? { head: true } : undefined);
+    if (inst.B) inst.B.dispose();
+    inst.B = nb; inst.cur = a; game.scene.add(nb.mesh); lastB = nb;
+    if (inst.remote) { nb.mesh.visible = inst.visible !== false; nb.mesh.name = 'remoteBody'; }
+    else { api.mesh = nb.mesh; api.active = true; nb.mesh.visible = api.visible; }
+  } catch (e) { console.error('[body] build failed', e); if (!inst.remote) api.active = false; inst.B = null; }
+  return !!inst.B;
 }
 
 /* ---------------- hand placement relative to a held handle ----------------
@@ -116,7 +133,7 @@ function solveGrip(r) {
   });
   // thumb: search the metacarpal swing (b: across the palm, al: flex) + 2 flexes so the thumb wraps the handle and
   // its pad lands on the index finger's middle phalanx (thumb over the index), without sinking into the handle.
-  const T = PH.thumb, tq = B?.thumbRest?.R || game.models.thumbRestQuat?.() || new THREE.Quaternion();
+  const T = PH.thumb, tq = lastB?.thumbRest?.R || game.models.thumbRestQuat?.() || new THREE.Quaternion();
   const tp = new THREE.Vector3(...T.p);
   const idx = fk(new THREE.Vector3(...PH.fingers[0].p), new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), PH.fingers[0].splay), PH.fingers[0].L, fingers[0], [V(), V(), V(), V()]);
   const mid = idx[2].clone().lerp(idx[3], 0.35); const out = mid.clone().sub(c); out.addScaledVector(a, -out.dot(a)).normalize();
@@ -189,7 +206,7 @@ function ik2(S, W, pole, L1, L2, out, end) {
 
 /* ---------------- hands ---------------- */
 function handTarget(hand, outPos, outQuat) {   // -> state: 'hold' | 'second' | 'empty' | 'point' | 'idle'
-  const inp = game.input[hand], C = game.combat, w = C?.weapon;
+  const S = I.src, inp = S.inp(hand), C = S.combat(), w = C?.weapon;
   const side = hand;
   if (w && C.holder?.visible && w.group) {
     const r = w.gripRadius || 0.016;
@@ -206,18 +223,16 @@ function handTarget(hand, outPos, outQuat) {   // -> state: 'hold' | 'second' | 
   }
   if (inp?.grip && inp.connected) {
     const x = handXform(side, 0.018);
-    inp.grip.updateWorldMatrix(true, false);
     T_.q.copy(GRIP_Q).multiply(x.quat); T_.p.copy(x.pos).applyQuaternion(GRIP_Q);
-    T_.m2.copy(inp.grip.matrixWorld).multiply(T_.m.compose(T_.p, T_.q, T_.one));
+    S.gripMatrix(hand, T_.m2).multiply(T_.m.compose(T_.p, T_.q, T_.one));
     T_.m2.decompose(outPos, outQuat, T_.p2);
-    const ui = game.ui; const pointing = !!(ui && ((ui.wantsInput && ui.wantsInput(hand)) || (ui.isOpen && ui.isOpen())));
-    return pointing ? 'point' : 'empty';
+    return S.pointing(hand) ? 'point' : 'empty';
   }
   return 'idle';
 }
-function handPose(hand) { const h = st.hand[hand]; return h ? { pos: h.pos, quat: h.quat, state: h.src } : null; }
+function handPose(hand) { const h = LOCAL?.st.hand[hand]; return h ? { pos: h.pos, quat: h.quat, state: h.src } : null; }
 function poseFingers(hand, state, dt) {
-  const h = st.hand[hand], inp = game.input[hand], C = game.combat, side = hand === 'left' ? 'L' : 'R';
+  const h = st.hand[hand], inp = I.src.inp(hand), C = I.src.combat(), side = hand === 'left' ? 'L' : 'R';
   let fT, tT;
   if (state === 'hold' || state === 'second') { const g = solveGrip(C.weapon.gripRadius || 0.016); fT = g.fingers; tT = g.thumb; }
   else {
@@ -251,22 +266,28 @@ function poseFingers(hand, state, dt) {
 
 /* ---------------- main update ---------------- */
 function update(dt) {
-  if (!inited || !ensureBuilt()) return;
+  if (!inited || !LOCAL || !ensureBuilt(LOCAL)) return;
+  LOCAL.B.mesh.visible = api.visible;
+  runInstance(LOCAL, dt);
+}
+function runInstance(inst, dt) {
+  I = inst; B = inst.B; st = inst.st;
   temps();
-  const t = T_, D = game.models.PLAYER_DIMS, bn = B.bones, inp = game.input, P = game.player, rig = game.rig;
-  B.mesh.visible = api.visible;
+  const t = T_, D = game.models.PLAYER_DIMS, bn = B.bones, S = inst.src, head = S.head();
   // ---- head + body yaw
-  t.head.copy(inp.head.pos); t.hq.copy(inp.head.quat);
+  t.head.copy(head.pos); t.hq.copy(head.quat);
   t.e.setFromQuaternion(t.hq, 'YXZ'); const headYaw = t.e.y;
-  const rigYaw = rig.rotation.y; const dRig = wrapA(rigYaw - st.prevRigYaw); st.prevRigYaw = rigYaw;
-  game.camera.updateMatrix(); t.cam.copy(game.camera.position);
+  const rigYaw = S.rigYaw(); const dRig = wrapA(rigYaw - st.prevRigYaw); st.prevRigYaw = rigYaw;
   const reset = st.reset; st.reset = false;
+  if (!S.remote) { game.camera.updateMatrix(); t.cam.copy(game.camera.position); }
   if (reset) { st.yaw = headYaw; st.hipsOff.set(0, 0, 0); st.prevCam.copy(t.cam); st.phase = 0; st.amp = 0; st.vel.set(0, 0, 0); }
   st.yaw += dRig;
   if (Math.abs(dRig) > 1e-6) st.hipsOff.applyAxisAngle(t.ay, dRig);
-  // physical head motion (room scale) doesn't drag the hips instantly
-  t.a.subVectors(t.cam, st.prevCam).applyQuaternion(rig.quaternion); st.prevCam.copy(t.cam);
-  if (t.a.lengthSq() < 0.09) { st.hipsOff.x -= t.a.x; st.hipsOff.z -= t.a.z; } else st.hipsOff.set(0, 0, 0);
+  // physical head motion (room scale) doesn't drag the hips instantly (local only: a remote's head motion is all locomotion)
+  if (!S.remote) {
+    t.a.subVectors(t.cam, st.prevCam).applyQuaternion(game.rig.quaternion); st.prevCam.copy(t.cam);
+    if (t.a.lengthSq() < 0.09) { st.hipsOff.x -= t.a.x; st.hipsOff.z -= t.a.z; } else st.hipsOff.set(0, 0, 0);
+  }
   const moving = st.speed > 0.4;
   let dy = wrapA(headYaw - st.yaw);
   st.yaw += dy * (1 - Math.exp(-dt * (moving ? 7 : 1.6)));
@@ -276,7 +297,7 @@ function update(dt) {
 
   // ---- scale from standing eye height, crouch
   const gHead = game.world?.heightAt?.(t.head.x, t.head.z) ?? 0;
-  const H = t.head.y - gHead, hop = P?.hopY || 0;
+  const H = t.head.y - gHead, hop = S.hopY();
   if (hop < 0.01 && H > 0.9 && H < 2.3) { if (H > st.Hs) st.Hs += (H - st.Hs) * (1 - Math.exp(-dt * 1.5)); else st.Hs -= 0.004 * dt; }
   const s = clamp(st.Hs / 1.62, 0.88, 1.15);
   const crouch = clamp((st.Hs - hop - H) / (0.55 * s), 0, 1);
@@ -408,7 +429,65 @@ function update(dt) {
   B.mesh.updateMatrixWorld(true);
 }
 
-function info() {
-  if (!B) return null;
-  return { tris: B.tris, armor: curArmor, style: B.style, yaw: st.yaw, speed: st.speed, amp: st.amp, phase: st.phase, Hs: st.Hs, hands: { left: st.hand.left.src, right: st.hand.right.src } };
+function info(inst = LOCAL) {
+  const B = inst?.B, st = inst?.st; if (!B) return null;
+  return { tris: B.tris, armor: inst.cur, style: B.style, yaw: st.yaw, speed: st.speed, amp: st.amp, phase: st.phase, Hs: st.Hs, hands: { left: st.hand.left.src, right: st.hand.right.src } };
+}
+
+/* ---------------- [u4] other players: the same body, driven by networked tracking ---------------- */
+// const rb = game.body.createRemote({ armorId });  then every frame write rb.state (head/hands/holding/...) and call rb.update(dt).
+// rb.state = { head:{pos,quat}, hands:{left|right:{connected, pos, quat, trigger, squeeze, point}}, holding, holderQuat, hasHolderQuat,
+//              gripped, visible }.  rb.setArmor(id), rb.setWeapon(itemDef|null, upg, mainHand), rb.reset(), rb.dispose()
+function createRemote(opts = {}) {
+  const ONE = new THREE.Vector3(1, 1, 1);
+  const hand = () => ({ connected: false, grip: true, pos: V(), quat: Q(), trigger: 0, squeeze: 0, a: 0, b: 0, point: false });
+  const R = { head: { pos: V(), quat: Q() }, hands: { left: hand(), right: hand() }, holding: false, holderQuat: Q(), hasHolderQuat: false, gripped: false, visible: true };
+  let armorId = opts.armorId ?? null, weapon = null, wKey = '', mainHand = 'right', offHand = 'left', twoHanded = false;
+  const holder = new THREE.Group(); holder.name = 'remoteWeapon'; holder.visible = false; game.scene.add(holder);
+  const C = { get weapon() { return weapon; }, holder, get mainHand() { return mainHand; }, get offHand() { return offHand; }, get twoHanded() { return twoHanded; }, get gripped() { return R.gripped && twoHanded; } };
+  const src = {
+    remote: true, head: () => R.head, inp: (h) => R.hands[h], combat: () => C, armor: () => armorId, rigYaw: () => 0, hopY: () => 0,
+    gripMatrix(h, out) { const x = R.hands[h]; return out.compose(x.pos, x.quat, ONE); }, pointing: (h) => !!R.hands[h].point,
+  };
+  const inst = { B: null, cur: undefined, dirty: true, st: newState(), src, remote: true, visible: true };
+  const tq = Q(), camP = V();
+  const self = {
+    state: R, holder,
+    get mesh() { return inst.B?.mesh || null; }, get weapon() { return weapon; }, get mainHand() { return mainHand; },
+    setArmor(id) { id = id ?? null; if (id !== armorId) { armorId = id; inst.dirty = true; } },
+    setWeapon(def, upg = 0, mh = 'right') {
+      mainHand = mh === 'left' ? 'left' : 'right'; offHand = mainHand === 'right' ? 'left' : 'right';
+      const key = def ? def.id + ':' + (upg | 0) : '';
+      if (key === wKey) return; wKey = key;
+      if (weapon) { holder.remove(weapon.group); try { weapon.dispose?.(); } catch (_) {} weapon = null; }
+      twoHanded = false; if (!def) return;
+      try { weapon = game.models?.buildWeapon?.(def, { upg: upg | 0 }) || null; } catch (e) { console.warn('[body] remote weapon', e); }
+      if (!weapon?.group) { weapon = null; return; }
+      const ti = game.data?.WEAPON_TYPES?.[def.type]; twoHanded = ti?.hands === 2;
+      if (twoHanded && !weapon.secondGrip) weapon.secondGrip = new THREE.Vector3(0, def.type === 'spear' ? -0.35 : -0.2, 0);
+      if (weapon.gripOffset) weapon.group.position.copy(weapon.gripOffset).negate();
+      weapon.group.traverse((o) => { if (o.isMesh) { o.castShadow = false; o.userData.castShadow = false; } });   // budget: no shadow pass for remote weapons
+      holder.add(weapon.group);
+    },
+    reset() { inst.st.reset = true; },
+    update(dt) {
+      if (!inited || !ensureBuilt(inst)) return;
+      // budget: far players aren't drawn (fog), only near ones cast a shadow
+      game.camera.getWorldPosition(camP); const dCam = camP.distanceTo(R.head.pos);
+      const vis = R.visible !== false && dCam < 70; inst.B.mesh.visible = vis;
+      const cast = dCam < 14; if (inst.B.mesh.castShadow !== cast) { inst.B.mesh.castShadow = cast; inst.B.mesh.userData.castShadow = cast; }
+      holder.visible = vis && !!weapon && R.holding;
+      if (!vis) return;
+      if (holder.visible) {
+        const mh = R.hands[mainHand];
+        holder.position.copy(mh.pos);
+        if (R.hasHolderQuat) holder.quaternion.copy(R.holderQuat); else holder.quaternion.copy(tq.copy(mh.quat).multiply(GRIP_Q));
+        holder.updateMatrixWorld(true);
+      }
+      runInstance(inst, dt);
+    },
+    info: () => info(inst),
+    dispose() { if (weapon) { try { weapon.dispose?.(); } catch (_) {} } holder.removeFromParent(); inst.B?.dispose(); inst.B = null; },
+  };
+  return self;
 }

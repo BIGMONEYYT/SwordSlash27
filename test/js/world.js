@@ -677,6 +677,27 @@ function sprite(text, sub, color = '#fff', scale = 0.5) {
   m.scale.set(aspect * scale, scale, 1); m.renderOrder = 20; return m;
 }
 
+// [u4] engraved, glowing inscription lying flat on the ground / a stone face (world-anchored, never follows the view)
+function inscription(text, color = '#ffd27a', width = 2.0) {
+  let asp = 4;
+  const t = canvasTexture(512, 128, (g, w, h) => {
+    g.font = 'bold 64px Georgia, serif'; const tw = g.measureText(text).width; const sc = Math.min(1, (w - 30) / tw);
+    g.translate(w / 2, h / 2 + 4); g.scale(sc, 1); g.textAlign = 'center'; g.textBaseline = 'middle';
+    g.shadowColor = color; g.shadowBlur = 18; g.fillStyle = color; g.fillText(text, 0, 0);
+    g.shadowBlur = 0; g.fillStyle = 'rgba(255,255,255,0.85)'; g.fillText(text, 0, 0);
+  });
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(width, width / asp), M('MeshBasicMaterial', { map: t, transparent: true, depthWrite: false, toneMapped: false, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 }));
+  m.material.userData.tex = t; m.material.userData.noShadow = true; m.renderOrder = 4; shadowHint(m, false, false);
+  return m;
+}
+function groundInscription(group, text, color, x, z, yaw, width = 2.0, lift = 0.03) {   // readable by someone standing at -yaw side looking along yaw
+  const m = inscription(text, color, width); m.rotation.order = 'YXZ'; m.rotation.set(-Math.PI / 2, yaw, 0);
+  m.position.set(x, heightAt(x, z) + lift, z); group.add(m); return m;
+}
+// floors: name, colour, numeral. [u4] 5 floors
+const FLOOR_INFO = [null, ['Mossfall Wilds', '#6fd36a', 'I'], ['Cindervale', '#ff7a2a', 'II'], ['Rimeholt Peaks', '#8fd8ff', 'III'], ['Drowned Reach', '#5fe0c0', 'IV'], ['Stormspire Bastion', '#a8c4ff', 'V']];
+const N_FLOORS = FLOOR_INFO.length - 1;
+
 // gate that opens upward. bars across width w, height h. returns Object3D with userData {open(), isOpen}
 function gateObject(w, h, mat, seg) {
   const grp = new THREE.Group(); const parts = [];
@@ -1044,6 +1065,7 @@ function refreshPortals() {
     p.locked = locked;
     p.visual?.setLocked?.(locked);
     if (p.labelObj) p.labelObj.material.opacity = locked ? 0.55 : 1;
+    if (p.inscription) p.inscription.material.opacity = locked ? 0.35 : 1;   // [u4]
   }
 }
 
@@ -1208,7 +1230,7 @@ BUILDERS.hub = {
     }
     // ---------- trees in stone planters on the plaza + hedges of grass
     {
-      const spots = [[-6.5, 11], [6.5, 11], [-17, -12], [17, -12]];
+      const spots = [[-6.5, 11], [6.5, 11], [-15.1, -10.7], [15.1, -10.7]];   // [u4] back planters were half inside the houses
       const tg = oakGeo(9, { H: 6.2, cards: 110, leafCol: '#f0f4d8', spread: 0.8, cardScale: 0.72 }); areaGeos.push(tg);
       const list = spots.map(([x, z], i) => ({ x, y: heightAt(x, z) + 0.5, z, s: 1, ry: i * 1.7 }));
       const im = instanced(tg, veg, list, (o, i) => ['#ffffff', '#f0f4e0', '#e8ecd0', '#fff8e8'][i]); shadowHint(im, true, true); im.userData.shadowAlways = true; group.add(im);
@@ -1218,7 +1240,7 @@ BUILDERS.hub = {
     grassField(group, { count: 6500, tile: 44, fade: 21, tint: '#e8f0d0' });
     // ---------- props: barrels, crates, carts, wall torches
     {
-      const P = [[-14.6, 8.2, 0], [-15.2, 7.1, 0], [-13.8, -9.1, 1], [14.8, -9.0, 1], [15.4, 8.6, 0], [-8.8, 14.6, 1], [8.6, 15.2, 0], [-20.5, 1.5, 0], [20.4, -2.6, 1]];
+      const P = [[-14.6, 8.2, 0], [-15.2, 7.1, 0], [-13.8, -9.1, 1], [13.6, -8.0, 1], [14.2, 7.6, 0], [-8.8, 14.6, 1], [8.6, 15.2, 0], [-18.6, 0.9, 0], [20.4, -2.6, 1]];   // [u4] barrels / crates that clipped into houses moved out
       const r = rng(77);
       for (const [x, z, kind] of P) {
         const y = heightAt(x, z);
@@ -1226,13 +1248,14 @@ BUILDERS.hub = {
         else { crate(B, mats, x, y, z, 0.8, r() * 0.6); crate(B, mats, x + 0.9, y, z + 0.2, 0.7, r()); crate(B, mats, x + 0.4, y + 0.8, z + 0.05, 0.6, r()); colAddCircle(x + 0.45, z + 0.1, 0.95); }
         aoStamp(x + 0.4, z + 0.1, 1.2, 0.5);
       }
-      cart(B, mats, -19.5, heightAt(-19.5, 9), 9, 0.9, r); cart(B, mats, 21, heightAt(21, 6.5), 6.5, -2.2, r);
+      // [u4] wagons were wedged between the houses left/right of spawn: parked in the open by the west and east road exits
+      cart(B, mats, -19.0, heightAt(-19.0, -6.0), -6.0, Math.PI / 2, r); cart(B, mats, 19.4, heightAt(19.4, -5.7), -5.7, -Math.PI / 2, r);
       for (const x of [-3.7, 3.7]) wallTorch(B, mats, x, heightAt(0, -13.5) + 0.6 + 2.5, -14.85, 0, glows);
     }
     // chimney smoke-ish glow + forge glow
     group.add(glowPoints(glows, 1.2));
     // banners on poles around the gate
-    banners(group, [[-6.5, -11.5, '#7a1f1f', 'flame'], [6.5, -11.5, '#7a1f1f', 'flame'], [-9.5, 14.3, '#1f3f6a', 'gate'], [9.5, 14.3, '#1f3f6a', 'gate']], B, mats);
+    banners(group, [[-8.4, -9.6, '#7a1f1f', 'flame'], [8.4, -9.6, '#7a1f1f', 'flame'],   /* [u4] moved off the enlarged dais */ [-9.5, 14.3, '#1f3f6a', 'gate'], [9.5, 14.3, '#1f3f6a', 'gate']], B, mats);
     B.build(group);
     // town boundary: keep players on the plateau
     COL.bound = { x: 0, z: -1, r: 31 };
@@ -1345,9 +1368,10 @@ function banners(group, list, B, mats) {
 }
 function riftGate(group, B, mats, x, z, glows) {
   const y = heightAt(x, z);
-  // dais steps
-  B.add(mats.stone, T(cylUV(cyl(6.2, 6.6, 0.3, 32), 0.5), [x, y + 0.15, z]));
-  B.add(mats.stone, T(cylUV(cyl(5.2, 5.6, 0.3, 32), 0.5), [x, y + 0.45, z]));
+  // dais steps   [u4] enlarged so all 5 floor pads sit fully on the top step (top r 6.0, pads on an r 4.2 arc, pad r 1.15)
+  B.add(mats.stone, T(cylUV(cyl(7.0, 7.4, 0.3, 40), 0.5), [x, y + 0.15, z]));
+  B.add(mats.stone, T(cylUV(cyl(6.0, 6.4, 0.3, 40), 0.5), [x, y + 0.45, z]));
+  aoStamp(x, z, 7.6, 0.25);
   const top = y + 0.6;
   // ring of wedge stones
   const R = 3.3, N = 18;
@@ -1372,16 +1396,20 @@ function riftGate(group, B, mats, x, z, glows) {
   const disc = new THREE.Mesh(new THREE.CircleGeometry(R - 0.45, 48), swirlMaterial('#ff7a2a', '#ffd27a'));
   disc.position.set(x, top + R, z - 2.2); disc.renderOrder = 5; group.add(disc);
   glows.push({ p: [x, top + R, z - 2.0], c: '#ff9a4a', s: 7 });
-  // portal pads (floor 1..3) in front of the gate
-  const floors = [['floor1', 'Mossfall Wilds', '#6fd36a', 'I'], ['floor2', 'Cindervale', '#ff7a2a', 'II'], ['floor3', 'Rimeholt Peaks', '#8fd8ff', 'III']];
-  floors.forEach(([id, name, col, num], i) => {
-    const px = x + (i - 1) * 2.9, pz = z + 2.3, py = top;   // [portal] keep every podium fully on the top step (r 5.2)
-    B.add(mats.stone, T(cylUV(cyl(1.25, 1.35, 0.2, 24), 0.5), [px, py + 0.1, pz]));
-    const pv = portalVisual(col, 1.0, { colH: 2.6 }); pv.group.position.set(px, py + 0.2, pz); group.add(pv.group);
-    const lab = sprite(`${num} · ${name}`, null, col, 0.32); lab.position.set(px, py + 2.9, pz); group.add(lab);
-    world.portals.push({ pos: new V3(px, py, pz), radius: 1.0, target: id, label: name, visual: pv, labelObj: lab });
+  // portal pads (floors 1..5) on an arc in front of the gate.   [u4] every podium fully on the top step (r 6.0): arc r 4.2, pad r 1.15
+  const PR = 4.2, PAD = 1.15;
+  for (let i = 1; i <= N_FLOORS; i++) {
+    const [name, col, num] = FLOOR_INFO[i], id = 'floor' + i;
+    const a = (i - (N_FLOORS + 1) / 2) * (Math.PI * 0.2);      // -72..+72 deg around the front (+z) of the dais
+    const px = x + Math.sin(a) * PR, pz = z + Math.cos(a) * PR, py = top;
+    B.add(mats.stone, T(cylUV(cyl(PAD, PAD + 0.08, 0.2, 28), 0.5), [px, py + 0.1, pz]));
+    const pv = portalVisual(col, 0.95, { colH: 2.6 }); pv.group.position.set(px, py + 0.2, pz); group.add(pv.group);
+    // name engraved into the dais in front of the pad (flat, world-anchored; read while walking up to it)
+    const ix = x + Math.sin(a) * (PR + PAD + 0.32), iz = z + Math.cos(a) * (PR + PAD + 0.32);
+    const lab = inscription(`${num} · ${name}`, col, 1.7); lab.rotation.order = 'YXZ'; lab.rotation.set(-Math.PI / 2, a, 0); lab.position.set(ix, py + 0.012, iz); group.add(lab);
+    world.portals.push({ pos: new V3(px, py, pz), radius: 1.0, target: id, label: name, visual: pv, inscription: lab });   // [u4] engraved (not a floating labelObj)
     animated.push({ update(dt) { pv.ring.rotation.y += dt * 0.25; } });
-  });
+  }
 }
 function lanternBrazier(B, mats, x, y, z) {
   B.add(mats.iron, T(cyl(0.06, 0.06, 1.8, 6), [x, y + 0.9, z]));
@@ -1504,22 +1532,22 @@ function floorCommon(group, cfg, B, mats) {
   const ex = 0, ez = 86, ey = heightAt(ex, ez);
   B.add(mats.stone, wuv(T(cyl(1.4, 1.55, 0.25, 24), [ex, ey + 0.1, ez]), 0.5));
   const pv = portalVisual('#ffb35a', 1.1); pv.group.position.set(ex, ey + 0.24, ez); group.add(pv.group);
-  const lab = sprite('Return to Emberhold', null, '#ffe2a8', 0.34); lab.position.set(ex, ey + 3.0, ez); group.add(lab);
-  world.portals.push({ pos: new V3(ex, ey, ez), radius: 1.1, target: 'hub', label: 'Emberhold', visual: pv, labelObj: lab });
+  const lab = groundInscription(group, 'Return to Emberhold', '#ffe2a8', ex, ez - 2.1, Math.PI, 2.2);   // [u4] engraved in the ground, not floating
+  world.portals.push({ pos: new V3(ex, ey, ez), radius: 1.1, target: 'hub', label: 'Emberhold', visual: pv, inscription: lab });
   animated.push({ update(dt) { pv.ring.rotation.y += dt * 0.25; } });
   // arch over the exit portal
   for (const s of [-1, 1]) B.add(mats.stone, wuv(T(box(0.8, 4.2, 0.8), [ex + s * 2.2, ey + 2.1, ez + 0.6]), 0.5));
   B.add(mats.stone, wuv(T(box(5.4, 0.8, 1.0), [ex, ey + 4.5, ez + 0.6]), 0.5));
   colAddCircle(ex - 2.2, ez + 0.6, 0.6); colAddCircle(ex + 2.2, ez + 0.6, 0.6);
-  // next-floor portal behind the boss gate (or back to hub after the last floor)
+  // next-floor portal behind the boss gate (or back to hub after the last floor)   [u4] floors 1..5 chain, 5 -> hub
   const nz = PORTAL_NZ, ny = heightAt(0, nz);
-  const next = f < 3 ? 'floor' + (f + 1) : 'hub';
-  const nname = f < 3 ? ['Mossfall Wilds', 'Cindervale', 'Rimeholt Peaks'][f] : 'Emberhold';
-  const ncol = f < 3 ? ['#6fd36a', '#ff7a2a', '#8fd8ff'][f] : '#ffb35a';
+  const last = f >= N_FLOORS, next = last ? 'hub' : 'floor' + (f + 1);
+  const nname = last ? 'Emberhold' : FLOOR_INFO[f + 1][0];
+  const ncol = last ? '#ffb35a' : FLOOR_INFO[f + 1][1];
   B.add(mats.stone, wuv(T(cyl(1.4, 1.55, 0.25, 24), [0, ny + 0.1, nz]), 0.5));
   const nv = portalVisual(ncol, 1.1); nv.group.position.set(0, ny + 0.24, nz); group.add(nv.group);
-  const nl = sprite(f < 3 ? `Floor ${f + 1} · ${nname}` : 'Return to Emberhold', null, ncol, 0.34); nl.position.set(0, ny + 3.0, nz); group.add(nl);
-  world.portals.push({ pos: new V3(0, ny, nz), radius: 1.1, target: next, label: nname, visual: nv, labelObj: nl });
+  const nl = groundInscription(group, last ? 'Return to Emberhold' : `${FLOOR_INFO[f + 1][2]} · ${nname}`, ncol, 0, nz + 2.1, 0, 2.2);
+  world.portals.push({ pos: new V3(0, ny, nz), radius: 1.1, target: next, label: nname, visual: nv, inscription: nl });
   animated.push({ update(dt) { nv.ring.rotation.y += dt * 0.25; } });
   world.enemySpawns = floorSpawns(cfg.enemies, 100 + f);
 }
@@ -1587,7 +1615,9 @@ BUILDERS.floor1 = {
     mats.rune.userData.noShadow = true; mats.timber = mats.wood;
     const B = new Batch();
     floorCommon(group, cfg, B, mats);
-    const occupied = (x, z, pad = 0) => pathDist(x, z) < 4.5 + pad || Math.hypot(x - ARENA.x, z - ARENA.z) < ARENA.r + 5 + pad || Math.hypot(x, z - 80) < 10 + pad || Math.hypot(x, z - PORTAL_NZ) < 9 + pad || Math.abs(x) < 6 && z < ARENA.z - ARENA.r && z > ARENA.z - ARENA.r - 14;
+    const RUINS1 = [[-30, 30, 0.4], [26, 18, -0.6], [-20, -12, 1.1], [32, -36, 0.2], [-38, 56, -0.3]], CAMP1 = [[-27, 26, 2.5]];   // [u4] reserved footprints (no tree through a ruin wall / cart)
+    const nearProp1 = (x, z, pad) => RUINS1.some(([rx, rz]) => Math.hypot(x - rx, z - rz) < 8.5 + pad) || CAMP1.some(([cx, cz, cr]) => Math.hypot(x - cx, z - cz) < cr + pad);
+    const occupied = (x, z, pad = 0) => pathDist(x, z) < 4.5 + pad || Math.hypot(x - ARENA.x, z - ARENA.z) < ARENA.r + 5 + pad || Math.hypot(x, z - 80) < 10 + pad || Math.hypot(x, z - PORTAL_NZ) < 9 + pad || Math.abs(x) < 6 && z < ARENA.z - ARENA.r && z > ARENA.z - ARENA.r - 14 || nearProp1(x, z, pad);
     // ---------- trees: broadleaf oaks + tall pines (atlas cards, wind)
     const inside = (x, z) => Math.hypot(x, (z + 3) * 0.92) < 92;
     const oaks = scatter(140, 5, (r) => { const x = (r() - 0.5) * 200, z = (r() - 0.5) * 200; if (!inside(x, z) || occupied(x, z)) return null; return { x, y: heightAt(x, z) - 0.15, z, s: 0.85 + r() * 0.55, ry: r() * 6 }; });
@@ -1610,8 +1640,7 @@ BUILDERS.floor1 = {
     instancedChunks(group, fern, veg, ferns, { cell: 64, maxDist: 55, colorFn: tint }).forEach(m => shadowHint(m, false, true));
     grassField(group, { count: 6200, tile: 46, fade: 22, tint: '#f0f4dc' });
     // ---------- ruins: broken walls + columns along the way
-    const ruinSpots = [[-30, 30, 0.4], [26, 18, -0.6], [-20, -12, 1.1], [32, -36, 0.2], [-38, 56, -0.3]];
-    for (const [x, z, rot] of ruinSpots) ruin(B, mats, x, z, rot, rng(x * 7 + z));
+    for (const [x, z, rot] of RUINS1) ruin(B, mats, x, z, rot, rng(x * 7 + z));
     // ---------- woodland camp near the entry: fences, crates, a broken cart, torches
     {
       const r = rng(17), glows = [];
@@ -1799,7 +1828,8 @@ BUILDERS.floor2 = {
       for (let i = 0; i < zs.length - 1; i++) { const z0 = zs[i], z1 = zs[i + 1]; const c0 = 26 + 6 * Math.sin(z0 * 0.05) - 10 * n(z0 * 0.02, 3.3), c1 = 26 + 6 * Math.sin(z1 * 0.05) - 10 * n(z1 * 0.02, 3.3); if (pathDist(c0, z0) > 6 && Math.hypot(c0 - ARENA.x, z0 - ARENA.z) > ARENA.r + 4) colAddSeg(c0, z0, c1, z1, 2.6); }
     }
     const inside = (x, z) => Math.hypot(x, (z + 3) * 0.92) < 92;
-    const occupied = (x, z, pad = 0) => pathDist(x, z) < 5 + pad || Math.hypot(x - ARENA.x, z - ARENA.z) < ARENA.r + 5 + pad || Math.hypot(x, z - 80) < 10 + pad || Math.hypot(x, z - PORTAL_NZ) < 9 + pad || lavaD(x, z) < 5;
+    const RES2 = [[-28, 34, 8.5], [-22, -20, 8.5], [36, -40, 8.5], [-24, 30, 2.6], [-19, -16, 2.6], [6, 74, 2.6], [-8, 72, 2.6]];   // [u4] ruins + crate camps reserved
+    const occupied = (x, z, pad = 0) => pathDist(x, z) < 5 + pad || Math.hypot(x - ARENA.x, z - ARENA.z) < ARENA.r + 5 + pad || Math.hypot(x, z - 80) < 10 + pad || Math.hypot(x, z - PORTAL_NZ) < 9 + pad || lavaD(x, z) < 5 || RES2.some(([rx, rz, rr]) => Math.hypot(x - rx, z - rz) < rr + pad);
     // basalt column clusters (instanced hex prisms)
     const hex = new THREE.CylinderGeometry(0.55, 0.6, 1, 6); hex.translate(0, 0.5, 0); setColor(hex, '#ffffff', 0.3); areaGeos.push(hex);
     const cols = [];
@@ -1892,7 +1922,8 @@ BUILDERS.floor3 = {
     const B = new Batch();
     floorCommon(group, cfg, B, mats);
     const inside = (x, z) => Math.hypot(x, (z + 3) * 0.92) < 92;
-    const occupied = (x, z, pad = 0) => pathDist(x, z) < 4.5 + pad || Math.hypot(x - ARENA.x, z - ARENA.z) < ARENA.r + 5 + pad || Math.hypot(x, z - 80) < 10 + pad || Math.hypot(x, z - PORTAL_NZ) < 9 + pad || Math.hypot(x - lake.x, z - lake.z) < lake.r + 1;
+    const RES3 = [[34, 36, 4.2], [-40, -30, 4.2], [42, -10, 4.2], [36, 31, 2.4], [-36, -26, 2.4], [8, 73, 2.4]];   // [u4] watchtowers + camp props reserved
+    const occupied = (x, z, pad = 0) => pathDist(x, z) < 4.5 + pad || Math.hypot(x - ARENA.x, z - ARENA.z) < ARENA.r + 5 + pad || Math.hypot(x, z - 80) < 10 + pad || Math.hypot(x, z - PORTAL_NZ) < 9 + pad || Math.hypot(x - lake.x, z - lake.z) < lake.r + 1 || RES3.some(([rx, rz, rr]) => Math.hypot(x - rx, z - rz) < rr + pad);
     // snowy pines
     const veg = vegMaterial({ amp: 0.7 }), pine = pineGeo(31, { H: 12, snow: 0.9, leafCol: '#d8e4dc' }), pine2 = pineGeo(37, { H: 9, snow: 0.75, leafCol: '#d0dcd4' }); areaGeos.push(pine, pine2);
     const pines = scatter(220, 32, (r) => { const x = (r() - 0.5) * 230, z = (r() - 0.5) * 230; if (occupied(x, z)) return null; return { x, y: heightAt(x, z) - 0.3, z, s: 0.7 + r() * 0.8, ry: r() * 6 }; });
@@ -1939,6 +1970,294 @@ BUILDERS.floor3 = {
     { const rc = new THREE.Mesh(new THREE.CircleGeometry(10, 48).rotateX(-Math.PI / 2), M('MeshBasicMaterial', { map: runeCircleTexture(), color: '#5ab8ff', transparent: true, opacity: 0.55, blending: THREE.AdditiveBlending, depthWrite: false })); rc.position.set(ARENA.x, heightAt(ARENA.x, ARENA.z) + 0.05, ARENA.z); rc.renderOrder = 3; group.add(rc); }
     // pale throne at the back of the arena
     { const tz = ARENA.z - ARENA.r + 3, ty = heightAt(0, tz); B.add(mats.stone, wuv(T(box(3.6, 0.6, 2.6), [0, ty + 0.3, tz]), 0.5)); const back = T(new THREE.CylinderGeometry(0.1, 0.9, 5, 6), [0, ty + 3.0, tz - 0.8]); setColor(back, '#ffffff'); B.add(mats.ice, back); for (const s of [-1, 1]) { const sp = T(new THREE.CylinderGeometry(0.05, 0.45, 3.4, 5), [s * 1.0, ty + 2.2, tz - 0.7], [0, 0, s * 0.2]); setColor(sp, '#e0f4ff'); B.add(mats.ice, sp); } colAddBox(0, tz, 3.6, 2.6, 0, 0.05); }
+    B.build(group, { cell: 64 });
+    COL.bound = { x: 0, z: -3, r: 92 };
+  },
+};
+// ----------------------------------------------------------------------------------- [u4] FLOOR 4: Drowned Reach
+// misty marsh + flooded ruins: shallow water everywhere off the raised causeway, reeds, dead willows, sunken bell towers.
+const WATER4 = -0.42;
+function mistTexture() {
+  return canvasTexture(256, 256, (g, w, h) => {
+    const r = rng(77); g.clearRect(0, 0, w, h);
+    for (let i = 0; i < 70; i++) { const x = r() * w, y = r() * h, rad = 30 + r() * 70; const gr = g.createRadialGradient(x, y, 0, x, y, rad); gr.addColorStop(0, 'rgba(255,255,255,0.20)'); gr.addColorStop(1, 'rgba(255,255,255,0)'); g.fillStyle = gr; g.fillRect(0, 0, w, h); }
+    const e = g.createRadialGradient(w / 2, h / 2, w * 0.2, w / 2, h / 2, w / 2); e.addColorStop(0, 'rgba(0,0,0,0)'); e.addColorStop(1, 'rgba(0,0,0,1)');
+    g.globalCompositeOperation = 'destination-out'; g.fillStyle = e; g.fillRect(0, 0, w, h);
+  });
+}
+function waterPlane(group, y, color, size = 260) {
+  const nt = tex('ice_n', { repeat: [size / 9, size / 9] });
+  const g = new THREE.PlaneGeometry(size, size, 1, 1).rotateX(-Math.PI / 2);
+  const m = isFast() ? M('MeshLambertMaterial', { color, transparent: true, opacity: 0.8 })
+    : M('MeshStandardMaterial', { color, roughness: 0.14, metalness: 0.0, transparent: true, opacity: 0.88, normalMap: nt, normalScale: new THREE.Vector2(0.22, 0.22), envMapIntensity: 0.42, depthWrite: false });
+  m.userData.noShadow = true;
+  const w = new THREE.Mesh(g, m); w.position.set(0, y, -3); w.renderOrder = 2; shadowHint(w, false, true); group.add(w);
+  animated.push({ update(dt) { nt.offset.x += dt * 0.006; nt.offset.y += dt * 0.004; } });
+  return w;
+}
+BUILDERS.floor4 = {
+  cfg: {
+    floor: 4, boss: 'oldsallow', enemies: ['boglurker', 'reedwraith', 'mirefang'],
+    sky: { top: '#56686a', mid: '#8a9a92', horizon: '#b4bcaa', bottom: '#4a5444', sunDir: [0.45, 0.22, -0.8], sunColor: '#efe8cc', sunSize: 0.9993, cloud: '#c4cabc', cloudAmt: 0.82, glow: 0.55 },
+    fog: { color: '#97a394', near: 12, far: 95 },
+    light: { hemiSky: '#d4ded2', hemiGround: '#5a6044', hemiInt: 1.9, sunLight: '#f0e8c8', sunInt: 2.0, sunDir: [0.45, 0.6, -0.6] },
+    exposure: 1.08,
+    particles: { count: 260, box: 30, h: 5, color: '#d8f0a8', size: 0.035, vel: [0.06, 0.03, 0.03], additive: true, wobble: 0.6 },   // marsh-lights / spores
+  },
+  async build(group) {
+    const cfg = this.cfg; const n = makeNoise(404);
+    const lay = floorLayout((x, z) => clamp(n.fbm(x * 0.022, z * 0.022, 4) * 4.6 - 1.25, -1.3, 3.2) + n(x * 0.09, z * 0.09) * 0.3);
+    const dryK = (x, z) => Math.max(1 - smooth(2.6, 6.5, pathDist(x, z)), 1 - smooth(10, 14, Math.hypot(x, z - 80)), 1 - smooth(ARENA.r + 1, ARENA.r + 6, Math.hypot(x - ARENA.x, z - ARENA.z)), 1 - smooth(7, 11, Math.hypot(x, z - PORTAL_NZ)), Math.abs(x) < 4.5 && z < ARENA.z - ARENA.r && z > PORTAL_NZ ? 1 : 0);
+    const hFn = (x, z) => { const h = lay(x, z); return lerp(h, Math.max(h, 0.12 + n(x * 0.3, z * 0.3) * 0.05), dryK(x, z)); };   // raised causeway: path, camp, arena, portals stay dry
+    const ter = buildTerrain({
+      size: 230, res: 128, cx: 0, cz: -3, heightFn: hFn,
+      splatFn: (x, z, y, s) => {
+        const pd = pathDist(x, z), rock = smooth(0.55, 1.05, s);
+        const wet = 1 - smooth(WATER4 - 0.05, WATER4 + 0.4, y);
+        const path = (1 - smooth(1.8, 3.6, pd + n(x * 0.3, z * 0.3) * 1.2)) * (1 - rock);
+        const moss = (1 - rock) * clamp(0.45 + n(x * 0.07 + 5, z * 0.07) * 1.3, 0, 1);
+        const yard = 1 - smooth(ARENA.r - 2, ARENA.r + 1, Math.hypot(x - ARENA.x, z - ARENA.z));   // drowned chapel floor: trampled mud + moss, no reeds
+        return [(1 - rock) * (1 - path) * (1 - wet) * (1 - moss * 0.6) * (1 - yard), path + wet * 1.4 + yard * 1.2, rock, moss * (1 - path) * (1 - wet) * 0.9 * (1 - yard * 0.5)];
+      },
+      layers: [['grass', 0.3], ['dirt', 0.4], ['rock', 0.4], ['moss', 0.35]], tints: ['#c4c094', '#b4a68c', '#b0b0a6', '#c8cca4'],
+      grassFn: (x, z, y, s, w) => (1 - smooth(0.5, 0.9, s)) * (pathDist(x, z) < 3.2 ? 0 : 1) * smooth(ARENA.r - 1, ARENA.r + 2, Math.hypot(x - ARENA.x, z - ARENA.z)) * Math.max(w[0] * 0.75, 1 - smooth(0.05, 0.75, y - WATER4)),
+    });
+    group.add(ter);
+    group.add(mountainRing({}, 51, 250, 25, 70, '#5e6a62', '#9aa69a'));
+    group.add(mountainRing({}, 52, 205, 8, 30, '#4a564c', '#8a9688'));
+    waterPlane(group, WATER4, '#26342c');
+    const mats = {
+      stone: pbr('stonewall', { vertexColors: true, color: '#a8b0a0', normalScale: 1.1 }),
+      moss: pbr('moss', { vertexColors: true, color: '#c8d0a8' }),
+      wood: pbr('planks', { vertexColors: true, color: '#8a8070' }),
+      iron: pbr(null, { color: '#3a3e3a', metalness: 0.8, roughness: 0.55, vertexColors: true }),
+      bronze: pbr(null, { color: '#6a7a58', metalness: 0.7, roughness: 0.5, vertexColors: true }),
+      rune: M('MeshBasicMaterial', { color: '#8affe0', toneMapped: false }),
+      mono: mossyRock('rock', '#a8aca0', '#5a6a32'),
+    };
+    mats.rune.userData.noShadow = true; mats.timber = mats.wood;
+    const B = new Batch();
+    floorCommon(group, cfg, B, mats);
+    const inside = (x, z) => Math.hypot(x, (z + 3) * 0.92) < 92;
+    const props = [];   // reserved footprints (ruins, towers, camp) so trees / rocks never grow through them
+    const nearProp = (x, z, pad = 0) => props.some(([px, pz, pr]) => Math.hypot(x - px, z - pz) < pr + pad);
+    const occupied = (x, z, pad = 0) => pathDist(x, z) < 4.5 + pad || Math.hypot(x - ARENA.x, z - ARENA.z) < ARENA.r + 5 + pad || Math.hypot(x, z - 80) < 10 + pad || Math.hypot(x, z - PORTAL_NZ) < 9 + pad || (Math.abs(x) < 6 && z < ARENA.z - ARENA.r && z > ARENA.z - ARENA.r - 14) || nearProp(x, z, pad);
+    const ruinSpots = [[-32, 32, 0.5], [30, 20, -0.7], [-24, -14, 1.0], [34, -38, 0.25], [-40, 58, -0.2]];
+    ruinSpots.forEach(([x, z]) => props.push([x, z, 9]));
+    const towers = [[-44, 18], [40, 50], [46, -14], [-34, -44]];
+    towers.forEach(([x, z]) => props.push([x, z, 5.5]));
+    props.push([-9, 73, 3], [9, 73, 3], [-28, 44, 3.5]);
+    for (let t = 0; t <= 1.001; t += 0.2) props.push([lerp(-6.5, -7.5, t), lerp(70, 58, t), 1.6], [lerp(6.5, 8.0, t), lerp(70, 60, t), 1.6]);   // fences
+    // ---------- dead willows (bare, grey) + a few living, drooping willows; reeds + sedge
+    const veg = vegMaterial({ amp: 0.5 });
+    const dead = deadTreeGeo2(44, { H: 8, col: '#9a9a88' }), willow = oakGeo(45, { H: 8.5, cards: 70, leafCol: '#c8cc98', spread: 1.3, cardScale: 1.05 });
+    areaGeos.push(dead, willow);
+    const deads = scatter(95, 46, (r) => { const x = (r() - 0.5) * 200, z = (r() - 0.5) * 200; if (!inside(x, z) || occupied(x, z)) return null; return { x, y: heightAt(x, z) - 0.25, z, s: 0.8 + r() * 0.7, ry: r() * 6, rx: (r() - 0.5) * 0.12, rz: (r() - 0.5) * 0.12 }; });
+    const wills = scatter(55, 47, (r) => { const x = (r() - 0.5) * 200, z = (r() - 0.5) * 200; if (!inside(x, z) || occupied(x, z, 1)) return null; return { x, y: heightAt(x, z) - 0.2, z, s: 0.85 + r() * 0.5, sy: 0.7 + r() * 0.2, ry: r() * 6 }; });
+    instancedChunks(group, dead, veg, deads, { cell: 96, maxDist: 110, colorFn: (o, i) => ['#a8a898', '#8e8e80', '#b4b0a0'][i % 3] });
+    instancedChunks(group, willow, veg, wills, { cell: 96, maxDist: 110, colorFn: (o, i) => ['#c8c8a0', '#b4bc8c', '#d0c898'][i % 3] });
+    deads.forEach(o => { colAddCircle(o.x, o.z, 0.35 * o.s); aoStamp(o.x, o.z, 1.8, 0.45); }); wills.forEach(o => { colAddCircle(o.x, o.z, 0.45 * o.s); aoStamp(o.x, o.z, 2.6, 0.5); });
+    grassField(group, { count: 4200, tile: 40, fade: 20, tint: '#c8c098', seed: 41 });                  // sedge
+    grassField(group, { count: 2600, tile: 36, fade: 18, tint: '#d8c890', h: 1.35, w: 0.45, seed: 42 });   // tall reeds (mostly in the shallows)
+    // ---------- mossy boulders (half sunk)
+    const rg = rockGeo(43, 2, 1, 0.7, 1); areaGeos.push(rg);
+    const rocks = scatter(80, 48, (r) => { const x = (r() - 0.5) * 190, z = (r() - 0.5) * 190; if (!inside(x, z) || occupied(x, z, -1.5)) return null; const s = 0.5 + r() * r() * 2.4; if (nearProp(x, z, s)) return null; return { x, y: heightAt(x, z) - 0.25 * s, z, s, sy: s * 0.6, ry: r() * 6 }; });
+    instancedChunks(group, rg, mossyRock('rock', '#a8aa9c', '#6a7a3a', 1.3), rocks, { cell: 96, maxDist: 110 });
+    rocks.forEach(o => { if (o.s > 0.8) colAddCircle(o.x, o.z, o.s * 0.85); aoStamp(o.x, o.z, o.s * 1.2, 0.5); });
+    // ---------- flooded ruins + sunken bell towers
+    for (const [x, z, rot] of ruinSpots) ruin(B, mats, x, z, rot, rng(x * 11 + z));
+    const gl = [];
+    for (const [x, z] of towers) {
+      const y = heightAt(x, z), r = rng(x * 5 + z * 3), lean = (r() - 0.5) * 0.12;
+      const h = 7 + r() * 4;
+      const tw = wuv(T(cyl(2.0, 2.3, h, 14), [0, h / 2 - 0.6, 0], [lean, 0, lean * 0.6]), 0.4); T(tw, [x, y, z]); setColor(tw, '#b0b4a4', 0.5); B.add(mats.stone, tw);
+      for (let k = 0; k < 7; k++) { const a = k / 7 * Math.PI * 2; if (k === 2 || k === 5) continue; const m = wuv(box(0.9, 0.8 + (k % 3) * 0.6, 0.6), 0.5); T(m, [Math.cos(a) * 2.0, h - 0.4, Math.sin(a) * 2.0], [lean, -a, 0]); T(m, [x, y, z]); B.add(mats.stone, m); }
+      // the green bronze bell hanging in the open belfry
+      const bell = lathe([[0.1, 0.9], [0.32, 0.8], [0.45, 0.45], [0.62, 0.05], [0.66, 0]], 14); T(bell, [x, y + h - 2.3, z]); setColor(bell, '#7a8a68'); B.add(mats.bronze, bell);
+      B.add(mats.iron, T(box(3.6, 0.18, 0.18), [x, y + h - 1.35, z]), '#3a3e3a');
+      colAddCircle(x, z, 2.3); aoStamp(x, z, 3.0, 0.5);
+      gl.push({ p: [x, y + h - 2.0, z], c: '#8affe0', s: 2.2 });
+    }
+    // ---------- boardwalk + camp at the arrival: planks over the shallows, lanterns
+    {
+      const r = rng(49);
+      for (const [ax, az, bx, bz] of [[-6.5, 70, -7.5, 58], [6.5, 70, 8.0, 60]]) fence(B, mats, ax, az, bx, bz, r);
+      for (const [x, z] of [[-9, 73], [9, 73]]) { const y = heightAt(x, z); barrel(B, mats, x, y, z, r); crate(B, mats, x + 0.9, y, z + 0.2, 0.75, r()); colAddCircle(x + 0.3, z, 1.0); aoStamp(x + 0.3, z, 1.3, 0.45); }
+      cart(B, mats, -28, heightAt(-28, 44), 44, 2.4, r);
+      // marsh-light lanterns on posts along the causeway
+      for (let i = 1; i < PATH.length - 1; i++) {
+        const [x0, z0] = PATH[i], [x1, z1] = PATH[i + 1], dx = x1 - x0, dz = z1 - z0, L = Math.hypot(dx, dz);
+        for (const t of [0.3, 0.75]) {
+          const x = x0 + dx * t + dz / L * 3.6, z = z0 + dz * t - dx / L * 3.6, y = heightAt(x, z);
+          B.add(mats.wood, T(cylUV(cyl(0.07, 0.09, 2.4, 6), 0.8, true), [x, y + 1.1, z]), '#6a5a48');
+          B.add(mats.iron, T(box(0.05, 0.05, 0.5), [x, y + 2.25, z + 0.2]));
+          B.add(mats.rune, T(cyl(0.09, 0.07, 0.2, 6), [x, y + 2.05, z + 0.42]));
+          gl.push({ p: [x, y + 2.05, z + 0.42], c: '#a8ffd8', s: 1.4 }); colAddCircle(x, z, 0.15);
+        }
+      }
+      const gz = ARENA.z - ARENA.r - 1.5;
+      for (const sx of [-1, 1]) wallTorch(B, mats, sx * 3.0, heightAt(0, gz) + 3.0, gz + 0.85, 0, gl);
+    }
+    group.add(glowPoints(gl, 1.6));
+    // ---------- boss arena: drowned chapel — mossy pillars, some still carrying lintels and chains
+    arenaRing(group, B, mats, (Bb, x, y, z, a, r) => {
+      const h = 4 + r() * 3; const g = monolith(Math.floor(r() * 1000), 1.3 + r() * 0.5, h, 1.0);
+      T(g, [0, 0, 0], [(r() - 0.5) * 0.08, -a + Math.PI / 2, (r() - 0.5) * 0.1]); T(g, [x, y - 0.4, z]); Bb.add(mats.mono, g);
+      if (r() < 0.4) { const m = monolith(9, 2.6, 0.55, 1.0); T(m, [0, 0, 0], [0, -a + Math.PI / 2, 0]); T(m, [x, y - 0.4 + h, z]); Bb.add(mats.mono, m); }
+      aoStamp(x, z, 1.6, 0.5);
+    }, mats.iron, 88);
+    { const rc = new THREE.Mesh(new THREE.CircleGeometry(10, 48).rotateX(-Math.PI / 2), M('MeshBasicMaterial', { map: runeCircleTexture(), color: '#3ab89a', transparent: true, opacity: 0.5, blending: THREE.AdditiveBlending, depthWrite: false })); rc.position.set(ARENA.x, heightAt(ARENA.x, ARENA.z) + 0.05, ARENA.z); rc.renderOrder = 3; group.add(rc); }
+    // ---------- ground mist: a few large soft layers hugging the water (one draw call)
+    if (!isFast()) {
+      const mt = mistTexture(); const mm = M('MeshBasicMaterial', { map: mt, color: '#c8d4c4', transparent: true, opacity: 0.32, depthWrite: false, side: THREE.DoubleSide });
+      mm.userData.noShadow = true; mm.userData.tex = mt;
+      const pg = new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2); areaGeos.push(pg);
+      const list = scatter(26, 50, (r) => { const x = (r() - 0.5) * 170, z = (r() - 0.5) * 170; if (!inside(x, z) || pathDist(x, z) < 6) return null; return { x, y: WATER4 + 0.35 + r() * 0.9, z, s: 16 + r() * 14, sy: 1, ry: r() * 6 }; });
+      const im = instanced(pg, mm, list); im.renderOrder = 6; shadowHint(im, false, false); group.add(im);
+    }
+    B.build(group, { cell: 64 });
+    COL.bound = { x: 0, z: -3, r: 92 };
+  },
+};
+
+// ----------------------------------------------------------------------------------- [u4] FLOOR 5: Stormspire Bastion
+// ruined fortress on wind-blasted crags under a storm sky; lightning flashes light up the clouds.
+BUILDERS.floor5 = {
+  cfg: {
+    floor: 5, boss: 'caeric', enemies: ['galeharpy', 'stormknight', 'thundergolem'],
+    sky: { top: '#1c2230', mid: '#3a4252', horizon: '#68707e', bottom: '#2a2e36', sunDir: [-0.3, 0.25, -0.9], sunColor: '#aab8d4', sunSize: 0.9997, cloud: '#4a5262', cloudAmt: 0.95, glow: 0.35 },
+    fog: { color: '#5c6472', near: 16, far: 125 },
+    light: { hemiSky: '#b4c0d6', hemiGround: '#4a4c52', hemiInt: 2.1, sunLight: '#d0dcf4', sunInt: 2.2, sunDir: [-0.35, 0.7, -0.6] },
+    exposure: 1.18,
+    particles: { count: 700, box: 26, h: 12, color: '#b8c8e0', size: 0.026, vel: [0.9, -8.5, 0.35], additive: false, wobble: 0.08 },   // driving rain
+  },
+  async build(group) {
+    const cfg = this.cfg; const n = makeNoise(505);
+    const hFn = floorLayout((x, z) => { const pd = pathDist(x, z); return (n.ridge(x * 0.014, z * 0.014, 5) * 22 - 3) * smooth(11, 34, pd) + n.fbm(x * 0.06, z * 0.06, 3) * 1.2 * smooth(4, 9, pd); });   // fortress plateau along the road, crags further out
+    const ter = buildTerrain({
+      size: 230, res: 128, cx: 0, cz: -3, heightFn: hFn,
+      splatFn: (x, z, y, s) => {
+        const pd = pathDist(x, z), rock = smooth(0.45, 0.95, s);
+        const road = (1 - smooth(1.8, 3.4, pd + n(x * 0.3, z * 0.3) * 0.8)) * (1 - rock);
+        const ad = Math.hypot(x - ARENA.x, z - ARENA.z), yard = (1 - smooth(ARENA.r - 1, ARENA.r + 1, ad));
+        const dirt = (1 - rock) * clamp(0.3 + n(x * 0.09 + 3, z * 0.09) * 1.2, 0, 1);
+        return [(1 - rock) * (1 - road) * (1 - dirt * 0.6) * (1 - yard), road * 1.3 + yard * 1.4, rock * 1.25, dirt * (1 - road) * 0.8];
+      },
+      layers: [['grass', 0.3], ['cobble', 0.42], ['rock', 0.4], ['dirt', 0.4]], tints: ['#8e9478', '#c8ccd0', '#a4a6ac', '#8e8a80'],
+      grassFn: (x, z, y, s, w) => (w[0] > 0.45 ? smooth(0.45, 0.8, w[0]) * 0.7 : 0) * (1 - smooth(0.4, 0.8, s)),
+    });
+    group.add(ter);
+    group.add(mountainRing({}, 61, 250, 60, 150, '#2e3440', '#5a6272'));
+    group.add(mountainRing({}, 62, 205, 22, 75, '#262a34', '#4e5664'));
+    const mats = {
+      stone: pbr('stonewall', { vertexColors: true, color: '#b4b6bc', normalScale: 1.15 }),
+      crag: mossyRock('rock', '#a8aab0', '#8a9070', 0.45, { top: 'moss', topTint: '#9aa088' }),
+      iron: pbr(null, { color: '#3a3e46', metalness: 0.8, roughness: 0.45, vertexColors: true }),
+      wood: pbr('planks', { vertexColors: true, color: '#8a8478' }),
+      roof: pbr('roof', { vertexColors: true, color: '#7a7c84' }),
+      rune: M('MeshBasicMaterial', { color: '#a8d0ff', toneMapped: false }),
+    };
+    mats.rune.userData.noShadow = true; mats.timber = mats.wood;
+    const B = new Batch();
+    floorCommon(group, cfg, B, mats);
+    const inside = (x, z) => Math.hypot(x, (z + 3) * 0.92) < 92;
+    const props = [];
+    const nearProp = (x, z, pad = 0) => props.some(([px, pz, pr]) => Math.hypot(x - px, z - pz) < pr + pad);
+    const occupied = (x, z, pad = 0) => pathDist(x, z) < 4.5 + pad || Math.hypot(x - ARENA.x, z - ARENA.z) < ARENA.r + 5 + pad || Math.hypot(x, z - 80) < 10 + pad || Math.hypot(x, z - PORTAL_NZ) < 9 + pad || (Math.abs(x) < 6 && z < ARENA.z - ARENA.r && z > ARENA.z - ARENA.r - 14) || nearProp(x, z, pad);
+    const gl = [];
+    // ---------- the bastion: broken curtain walls flanking the old road, towers with lightning rods
+    const wallSeg = (ax, az, bx, bz, r, hMax = 5) => {
+      const L = Math.hypot(bx - ax, bz - az), rot = Math.atan2(bx - ax, bz - az), nB = Math.max(2, Math.floor(L / 1.6));
+      for (let i = 0; i < nB; i++) {
+        const t = (i + 0.5) / nB, x = lerp(ax, bx, t), z = lerp(az, bz, t), y = heightAt(x, z);
+        const hgt = Math.max(0.6, hMax * (0.35 + 0.65 * Math.abs(Math.sin(i * 0.9 + r() * 2.5))));
+        const g = wuv(box(1.25, hgt, L / nB + 0.06), 0.5); T(g, [0, 0, 0], [0, rot, 0]); T(g, [x, y + hgt / 2 - 0.4, z]); setColor(g, '#c4c6cc', 0.4); B.add(mats.stone, g);
+        if (hgt > hMax * 0.8) { const c = wuv(box(1.45, 0.7, 0.7), 0.5); T(c, [0, 0, 0], [0, rot, 0]); T(c, [x, y + hgt - 0.05, z]); B.add(mats.stone, c); }
+        props.push([x, z, 1.6]);
+      }
+      colAddSeg(ax, az, bx, bz, 0.75);
+    };
+    const tower = (x, z, r, h = 10) => {
+      const y = heightAt(x, z);
+      B.add(mats.stone, setColor(wuv(T(cyl(2.6, 3.0, h, 16), [x, y + h / 2 - 0.6, z]), 0.4), '#c0c2c8', 0.45));
+      for (let k = 0; k < 8; k++) { const a = k / 8 * Math.PI * 2; if (r() < 0.3) continue; B.add(mats.stone, wuv(T(box(1.2, 1.0 + (k % 2) * 0.5, 0.7), [x + Math.cos(a) * 2.6, y + h - 0.2, z + Math.sin(a) * 2.6], [0, -a, 0]), 0.5)); }
+      B.add(mats.iron, T(cyl(0.06, 0.1, 4.5, 6), [x, y + h + 2.0, z]));
+      B.add(mats.rune, T(new THREE.SphereGeometry(0.16, 8, 6), [x, y + h + 4.3, z]));
+      gl.push({ p: [x, y + h + 4.3, z], c: '#a8d0ff', s: 3.2 });
+      colAddCircle(x, z, 3.0); aoStamp(x, z, 3.6, 0.55); props.push([x, z, 4.2]);
+    };
+    {
+      const r = rng(51);
+      for (let i = 1; i < PATH.length - 1; i++) {
+        const [x0, z0] = PATH[i], [x1, z1] = PATH[i + 1], dx = x1 - x0, dz = z1 - z0, L = Math.hypot(dx, dz), nx = dz / L, nz = -dx / L;
+        for (const s of [-1, 1]) {
+          if ((i + (s > 0 ? 1 : 0)) % 2) continue;   // alternate sides: ruined, not a corridor
+          const off = 8.5, t0 = 0.18 + r() * 0.1, t1 = 0.62 + r() * 0.2;
+          const ax = x0 + dx * t0 + nx * off * s, az = z0 + dz * t0 + nz * off * s, bx = x0 + dx * t1 + nx * off * s, bz = z0 + dz * t1 + nz * off * s;
+          if (Math.hypot(ax, az - 80) < 14 || Math.hypot(bx, bz - 80) < 14) continue;
+          wallSeg(ax, az, bx, bz, r);
+        }
+      }
+      for (const [x, z] of [[-34, 40], [30, 8], [-30, -18], [36, -40], [-16, 52]]) tower(x, z, r, 9 + r() * 4);
+      // gatehouse ruin over the road near the arrival
+      { const gy = Math.max(heightAt(-5.4, 64), heightAt(5.4, 64), heightAt(0, 64)), top = gy + 6.6;   // pillars reach down to the ground, lintel level on top
+        for (const s of [-1, 1]) { const x = s * 5.4, z = 64, y = heightAt(x, z) - 0.4, hh = top - y; B.add(mats.stone, setColor(wuv(T(box(2.4, hh, 2.4), [x, y + hh / 2, z]), 0.5), '#c0c2c8', 0.4)); colAddBox(x, z, 2.4, 2.4, 0, 0.05); props.push([x, z, 2.2]); aoBox(x, z, 2.4, 2.4, 0, 0.5); }
+        B.add(mats.stone, wuv(T(box(13.2, 1.4, 2.0), [0, top + 0.3, 64]), 0.5)); for (let k = 0; k < 6; k++) B.add(mats.stone, wuv(T(box(1.0, 0.8, 0.6), [-5.5 + k * 2.2, top + 1.4, 63.3]), 0.5)); }
+      // supply camp: barrels / crates under a torn awning frame
+      for (const [x, z] of [[-9, 74], [9, 72.5]]) { const y = heightAt(x, z); barrel(B, mats, x, y, z, r); barrel(B, mats, x + 0.7, y, z + 0.3, r); crate(B, mats, x - 0.9, y, z + 0.2, 0.75, r()); colAddCircle(x, z + 0.2, 1.1); aoStamp(x, z + 0.2, 1.4, 0.45); props.push([x, z, 2.0]); }
+      const gz = ARENA.z - ARENA.r - 1.5;
+      for (const sx of [-1, 1]) wallTorch(B, mats, sx * 3.0, heightAt(0, gz) + 3.0, gz + 0.85, 0, gl);
+    }
+    // ---------- wind-blasted dead trees + jagged crags
+    const veg = vegMaterial({ amp: 1.2 }), dead = deadTreeGeo2(52, { H: 6, col: '#8a8a88' }); areaGeos.push(dead);
+    const dts = scatter(60, 53, (r) => { const x = (r() - 0.5) * 190, z = (r() - 0.5) * 190; if (!inside(x, z) || occupied(x, z)) return null; return { x, y: heightAt(x, z) - 0.2, z, s: 0.7 + r() * 0.6, ry: r() * 6, rz: 0.12 + r() * 0.1 }; });
+    instancedChunks(group, dead, veg, dts, { cell: 96, maxDist: 130, colorFn: (o, i) => ['#a0a0a0', '#8a8a8a', '#b0aca4'][i % 3] }); dts.forEach(o => { colAddCircle(o.x, o.z, 0.3 * o.s); aoStamp(o.x, o.z, 1.5, 0.45); });
+    const rg = rockGeo(54, 2, 1, 1.0, 1, 0.34); areaGeos.push(rg);
+    const rocks = scatter(110, 55, (r) => { const x = (r() - 0.5) * 190, z = (r() - 0.5) * 190; if (!inside(x, z) || occupied(x, z, -1.0)) return null; const s = 0.6 + r() * r() * 3.2; if (nearProp(x, z, s)) return null; return { x, y: heightAt(x, z) - 0.2 * s, z, s, sy: s * (0.8 + r() * 0.9), ry: r() * 6, rx: (r() - 0.5) * 0.3 }; });
+    instancedChunks(group, rg, mats.crag, rocks, { cell: 96, maxDist: 135 }); rocks.forEach(o => { if (o.s > 0.8) colAddCircle(o.x, o.z, o.s * 0.9); aoStamp(o.x, o.z, o.s * 1.2, 0.55); });
+    grassField(group, { count: 3600, tile: 42, fade: 20, tint: '#a8ac8c', seed: 57 });
+    // ---------- boss arena: the keep's courtyard — crenellated wall blocks, blue storm braziers
+    const brz = [];
+    arenaRing(group, B, mats, (Bb, x, y, z, a, r) => {
+      const h = 5.5 + r() * 2.5; const g = wuv(box(1.7, h, 3.0), 0.5); T(g, [0, 0, 0], [0, -a, 0]); T(g, [x, y + h / 2 - 0.4, z]); setColor(g, '#c4c6cc', 0.45); Bb.add(mats.stone, g);
+      for (const o of [-0.9, 0.9]) { const c = wuv(box(1.9, 0.9, 0.9), 0.5); T(c, [0, 0, o], [0, 0, 0]); T(c, [0, 0, 0], [0, -a, 0]); T(c, [x, y + h - 0.4 + 0.45, z]); Bb.add(mats.stone, c); }
+      if (r() < 0.35) brz.push([x * 0.9 + ARENA.x * 0.1, z * 0.9 + ARENA.z * 0.1]);
+      aoStamp(x, z, 1.8, 0.5);
+    }, mats.iron, 99);
+    for (const [x, z] of brz) { const y = heightAt(x, z); B.add(mats.iron, T(cyl(0.5, 0.3, 0.6, 8, true), [x, y + 1.3, z])); B.add(mats.iron, T(cyl(0.08, 0.08, 1.1, 6), [x, y + 0.55, z])); B.add(mats.rune, T(new THREE.SphereGeometry(0.4, 10, 6).scale(1, 0.4, 1), [x, y + 1.45, z])); colAddCircle(x, z, 0.5); }
+    brz.forEach(([x, z]) => gl.push({ p: [x, heightAt(x, z) + 1.7, z], c: '#8fc0ff', s: 3 }));
+    { const rc = new THREE.Mesh(new THREE.CircleGeometry(10, 48).rotateX(-Math.PI / 2), M('MeshBasicMaterial', { map: runeCircleTexture(), color: '#5a8aff', transparent: true, opacity: 0.55, blending: THREE.AdditiveBlending, depthWrite: false })); rc.position.set(ARENA.x, heightAt(ARENA.x, ARENA.z) + 0.05, ARENA.z); rc.renderOrder = 3; group.add(rc); }
+    // ruined throne dais at the back of the courtyard
+    { const tz = ARENA.z - ARENA.r + 3.2, ty = heightAt(0, tz); B.add(mats.stone, wuv(T(box(5, 0.5, 3), [0, ty + 0.25, tz]), 0.5)); B.add(mats.stone, wuv(T(box(1.6, 3.2, 0.6), [0, ty + 2.1, tz - 0.9]), 0.5)); for (const s of [-1, 1]) B.add(mats.stone, wuv(T(box(0.5, 1.2, 1.4), [s * 0.9, ty + 1.1, tz - 0.3]), 0.5)); colAddBox(0, tz, 5, 3, 0, 0.05); }
+    group.add(glowPoints(gl, 2));
+    // ---------- storm: lightning flashes (ambient pulse + sky/fog flash + distant bolts) and thunder
+    {
+      const amb = new THREE.AmbientLight('#b8ccff', 0); group.add(amb);
+      const skyU = sky?.material?.uniforms, baseHor = skyU ? skyU.hor.value.clone() : null, baseMid = skyU ? skyU.mid.value.clone() : null, baseTop = skyU ? skyU.top.value.clone() : null;
+      const fogC = scene.fog.color.clone(), flashC = new THREE.Color('#c8d8ff');
+      const bp = [], bi = []; { let x = 0, z = 0; const N = 14; for (let i = 0; i <= N; i++) { const y = 95 * (1 - i / N); if (i) { x += (Math.random() - 0.5) * 9; z += (Math.random() - 0.5) * 3; } const w = 0.9 + 0.6 * (1 - i / N); bp.push(x - w, y, z, x + w, y, z); if (i < N) { const k = i * 2; bi.push(k, k + 2, k + 1, k + 1, k + 2, k + 3); } } }
+      const bg = new THREE.BufferGeometry(); bg.setAttribute('position', new THREE.Float32BufferAttribute(bp, 3)); bg.setIndex(bi);
+      const boltM = M('MeshBasicMaterial', { color: '#dfe8ff', transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending, fog: false, toneMapped: false, side: THREE.DoubleSide }); boltM.userData.noShadow = true;
+      const boltMesh = new THREE.Mesh(bg, boltM); boltMesh.visible = false; boltMesh.frustumCulled = false; boltMesh.renderOrder = 1; shadowHint(boltMesh, false, false); group.add(boltMesh);
+      let next = 4 + Math.random() * 6, t = -1, thunder = -1, k = 0;
+      animated.push({ update(dt, cam) {
+        next -= dt;
+        if (next <= 0) {   // new strike somewhere 110-170 m away, facing the camera
+          next = 7 + Math.random() * 12; t = 0; const a = Math.random() * Math.PI * 2, d = 110 + Math.random() * 60;
+          boltMesh.position.set(cam.x + Math.cos(a) * d, -8, cam.z + Math.sin(a) * d); boltMesh.rotation.y = Math.atan2(cam.x - boltMesh.position.x, cam.z - boltMesh.position.z); boltMesh.scale.x = Math.random() < 0.5 ? -1 : 1;
+          thunder = 0.6 + d / 120;
+        }
+        if (t >= 0) {
+          t += dt; const f = t < 0.08 ? 1 : t < 0.16 ? 0.25 : t < 0.24 ? 0.85 : Math.max(0, 1 - (t - 0.24) / 0.5);
+          k = f; if (t > 0.8) { t = -1; k = 0; }
+          boltMesh.visible = k > 0.05 && t < 0.5; boltM.opacity = k;
+          amb.intensity = k * 1.6;
+          if (skyU) { skyU.hor.value.copy(baseHor).lerp(flashC, k * 0.45); skyU.mid.value.copy(baseMid).lerp(flashC, k * 0.55); skyU.top.value.copy(baseTop).lerp(flashC, k * 0.35); }
+          if (scene.fog) scene.fog.color.copy(fogC).lerp(flashC, k * 0.3);
+        }
+        if (thunder > 0) { thunder -= dt; if (thunder <= 0) { G?.audio?.play?.('hit', { pitch: 0.22, vol: 0.9 }); G?.audio?.play?.('roar', { pitch: 0.3, vol: 0.35 }); } }
+      } });
+    }
     B.build(group, { cell: 64 });
     COL.bound = { x: 0, z: -3, r: 92 };
   },
@@ -2071,6 +2390,7 @@ function showZones(on) {
   if (zoneVis) zoneVis.visible = !!on;
 }
 Object.assign(world, { zoneAt, nearestSafe, showZones, refreshZones: buildZones });
+world._debugCol = () => COL;   // [u4] test hook (prop / tree overlap checks)
 
 // =====================================================================================================
 world._disposables = [];

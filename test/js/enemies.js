@@ -25,6 +25,9 @@ let _a, _b, _c, _d, _q, _up, _tmpCol;
 // shared visuals
 let barGeo, barBgMat, barFillMat, barBossMat;
 let ringGeo, discGeo, rectGeo, coneGeo, telegraphs = [], spikeMesh = null, spikes = [], fxRings = [], breathMesh = null;
+let bolts = [];   // [u4] lightning bolt pool (Caeric / storm floor)
+const SPIKE_COL = { gnarlroot: 0x5a3a22, isveld: 0xbfe8ff, oldsallow: 0x3a4a34, caeric: 0x9fb8e8 };   // [u4] spike-line colour per boss
+const SHARD_COL = { oldsallow: 0x6ad8c0, caeric: 0xa8d0ff };   // [u4]
 
 export function init(g) {
   game = g; THREE = g.THREE; D = g.data;
@@ -73,6 +76,18 @@ function makeShared() {
   const bg = new THREE.ConeGeometry(1, 1, 18, 1, true); bg.translate(0, -0.5, 0); bg.rotateX(-Math.PI / 2);   // apex at origin, opens toward -Z
   breathMesh = new THREE.Mesh(bg, new THREE.MeshBasicMaterial({ color: 0xff6a1a, transparent: true, opacity: 0.5, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide, toneMapped: false, fog: false }));
   breathMesh.visible = false; breathMesh.frustumCulled = false; game.scene.add(breathMesh);
+  // [u4] lightning bolts: a jagged vertical ribbon (two crossed quads strips), additive, preallocated
+  const bp = [], bi = []; const H = 14, N = 10; let x = 0, z = 0;
+  for (let i = 0; i <= N; i++) { const y = H * (1 - i / N); if (i && i < N) { x += (Math.random() - 0.5) * 0.9; z += (Math.random() - 0.5) * 0.9; } else if (i === N) { x *= 0.2; z *= 0.2; } const w = 0.09 + 0.05 * (1 - i / N); bp.push(x - w, y, z, x + w, y, z, x, y, z - w, x, y, z + w); if (i < N) { const k = i * 4; bi.push(k, k + 4, k + 1, k + 1, k + 4, k + 5, k + 2, k + 6, k + 3, k + 3, k + 6, k + 7); } }
+  const bg2 = new THREE.BufferGeometry(); bg2.setAttribute('position', new THREE.Float32BufferAttribute(bp, 3)); bg2.setIndex(bi);
+  for (let i = 0; i < 4; i++) {
+    const m = new THREE.Mesh(bg2, new THREE.MeshBasicMaterial({ color: 0xcfe4ff, transparent: true, opacity: 0, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide, toneMapped: false, fog: false }));
+    m.visible = false; m.frustumCulled = false; game.scene.add(m); bolts.push({ mesh: m, t: 0, active: false });
+  }
+}
+function bolt(pos) {   // [u4]
+  const b = bolts.find((x) => !x.active) || bolts[0]; if (!b) return;
+  b.active = true; b.t = 0; b.mesh.visible = true; b.mesh.position.set(pos.x, groundAt(pos.x, pos.z), pos.z); b.mesh.rotation.y = Math.random() * 6; b.mesh.scale.set(1, 1, 1);
 }
 function telegraph(kind, pos, yaw, size, dur, color = 0xff2a1a) {
   const t = telegraphs.find((x) => !x.active) || telegraphs[0];
@@ -104,6 +119,11 @@ function updateFx(dt) {
     t.mesh.material.opacity = k < 1 ? 0.12 + 0.4 * k + 0.12 * Math.sin(t.t * 22) * k : Math.max(0, 0.7 - (k - 1) * 6);
     if (k > 1.15) { t.active = false; t.mesh.visible = false; }
   }
+  for (const b of bolts) {   // [u4]
+    if (!b.active) continue; b.t += dt; const k = b.t / 0.28;
+    b.mesh.material.opacity = k < 1 ? (1 - k) * (0.7 + 0.3 * Math.sin(b.t * 90)) : 0; b.mesh.scale.x = b.mesh.scale.z = 1 + k * 0.6;
+    if (k >= 1) { b.active = false; b.mesh.visible = false; }
+  }
   for (const f of fxRings) {
     if (!f.active) continue; f.t += dt; const k = f.t / f.dur;
     const r = f.r0 + (f.r1 - f.r0) * Math.sqrt(Math.min(1, k)); f.mesh.scale.set(r, 1, r);
@@ -127,9 +147,10 @@ function groundAt(x, z) { return game.world?.heightAt?.(x, z) ?? 0; }
 
 /* ===================================================== models */
 const FALLBACK_COLORS = { mossling: 0x5a8a3a, bramblehog: 0x6a4a30, thornwolf: 0x4a4a40, ashcrawler: 0x3a2a24, cinderimp: 0xc04020, slagbrute: 0x4a3a34,
-  frostfang: 0xc8d8e8, rimesentinel: 0x8ab0d0, snowhusk: 0xe8e8ea, gnarlroot: 0x5a4028, vharka: 0x8a2010, isveld: 0xd8e8f8 };
+  frostfang: 0xc8d8e8, rimesentinel: 0x8ab0d0, snowhusk: 0xe8e8ea, gnarlroot: 0x5a4028, vharka: 0x8a2010, isveld: 0xd8e8f8,
+  boglurker: 0x4a4430, reedwraith: 0x3a4a3a, mirefang: 0x3a4028, galeharpy: 0x6a7080, stormknight: 0x5a6274, thundergolem: 0x6a6c72, oldsallow: 0x4a5a50, caeric: 0x4a5268 };   // [u4]
 function fallbackModel(def) {
-  const big = def.boss ? (def.id === 'isveld' ? 1.25 : 2.6) : ({ mossling: 0.8, bramblehog: 0.9, thornwolf: 1, slagbrute: 1.5, snowhusk: 1.6 }[def.id] || 1.1);
+  const big = def.boss ? (def.id === 'isveld' || def.id === 'caeric' ? 1.25 : 2.6) : ({ mossling: 0.8, bramblehog: 0.9, thornwolf: 1, slagbrute: 1.5, snowhusk: 1.6 }[def.id] || 1.1);
   const h = 1.6 * big, r = 0.32 * big;
   const root = new THREE.Group();
   const mat = new THREE.MeshStandardMaterial({ color: FALLBACK_COLORS[def.id] || 0x777777, roughness: 0.8 });
@@ -406,7 +427,10 @@ function startAttack(e, tg) {
   e.target = tg.t; e.aim.copy(tg.t.pos); e.aim.y = 0; e.tick = 0;
   if (p === 'melee') { e.t = wu; setAnim(e, 'attack'); if (!e.isBoss) telegraph('circle', e.pos, 0, e.radius + 0.4, wu, 0xff3a1a); else telegraph('cone', e.pos, Math.atan2(-(e.aim.x - e.pos.x), -(e.aim.z - e.pos.z)), e.def.reach + 1.2, wu); }
   else if (p === 'slam') { e.t = wu * 1.15; setAnim(e, 'slam'); telegraph('circle', e.aim, 0, 2.8, e.t); }
-  else if (p === 'shards') { e.t = wu * 1.3; setAnim(e, 'summon'); e.shards = []; for (let i = 0; i < 3; i++) { const v = new THREE.Vector3(e.aim.x + (i ? (Math.random() - 0.5) * 4 : 0), 0, e.aim.z + (i ? (Math.random() - 0.5) * 4 : 0)); e.shards.push(v); telegraph('circle', v, 0, 1.6, e.t, 0x6ac8ff); } }
+  else if (p === 'shards' || p === 'lightning') {   // [u4] 'lightning': 4 bolts on telegraphed circles (Caeric)
+    const n = p === 'lightning' ? (e.phase >= 2 ? 5 : 4) : 3, spread = p === 'lightning' ? 5 : 4;
+    e.t = wu * 1.3; setAnim(e, p === 'lightning' ? 'cast' : 'summon'); e.shards = []; for (let i = 0; i < n; i++) { const v = new THREE.Vector3(e.aim.x + (i ? (Math.random() - 0.5) * spread : 0), 0, e.aim.z + (i ? (Math.random() - 0.5) * spread : 0)); e.shards.push(v); telegraph('circle', v, 0, 1.6, e.t, SHARD_COL[e.typeId] || 0x6ac8ff); } }
+  else if (p === 'toll') { e.t = wu * 1.35; setAnim(e, 'slam'); e.aim.set(e.pos.x, 0, e.pos.z); telegraph('circle', e.aim, 0, 6.5, e.t, 0x6ad8c0); }   // [u4] Old Sallow: bell toll shockwave around himself
   else if (p === 'spikes') { e.t = wu * 1.1; setAnim(e, 'slam'); e.aimYaw = Math.atan2(-(e.aim.x - e.pos.x), -(e.aim.z - e.pos.z)); telegraph('line', e.pos, e.aimYaw, { w: 1.6, l: 15 }, e.t); }
   else if (p === 'breath') { e.t = wu; setAnim(e, 'breath'); e.aimYaw = Math.atan2(-(e.aim.x - e.pos.x), -(e.aim.z - e.pos.z)); telegraph('cone', e.pos, e.aimYaw, 9, e.t, 0xff7a1a); }
   else if (p === 'summon') { e.t = 1.0; setAnim(e, 'summon'); fxRing(e.pos, 0.5, 4, 1.0, 0xffa040); }
@@ -445,8 +469,10 @@ function resolveStrike(e) {
       }
     } else if (p === 'slam') {
       const dd = Math.hypot(tp.x - e.aim.x, tp.z - e.aim.z); if (dd < 2.8) hitTarget(e, tg, dmgBase * 1.3);
-    } else if (p === 'shards') {
-      for (const s of e.shards || []) if (Math.hypot(tp.x - s.x, tp.z - s.z) < 1.6) { hitTarget(e, tg, dmgBase * 0.9); break; }
+    } else if (p === 'shards' || p === 'lightning') {   // [u4] + lightning
+      for (const s of e.shards || []) if (Math.hypot(tp.x - s.x, tp.z - s.z) < 1.6) { hitTarget(e, tg, dmgBase * (p === 'lightning' ? 1.0 : 0.9)); break; }
+    } else if (p === 'toll') {   // [u4]
+      if (Math.hypot(tp.x - e.aim.x, tp.z - e.aim.z) < 6.5) hitTarget(e, tg, dmgBase * 1.1);
     } else if (p === 'spikes') {
       // inside the 1.6 x 15 rectangle?
       const fx = -Math.sin(e.aimYaw), fz = -Math.cos(e.aimYaw); const along = dx * fx + dz * fz, side = Math.abs(dx * fz - dz * fx);
@@ -454,8 +480,10 @@ function resolveStrike(e) {
     }
   }
   if (p === 'slam') { fxRing(e.aim, 0.4, 3.2, 0.45, 0xffc080); game.audio?.play?.('hit', { pos: e.aim, pitch: 0.5, vol: 1 }); game.input.haptic('left', 0.4, 120); game.input.haptic('right', 0.4, 120); }
-  if (p === 'shards') for (const s of e.shards || []) fxRing(s, 0.2, 1.8, 0.4, 0x9fd8ff);
-  if (p === 'spikes') { spikeLine(e.pos, e.aimYaw, 15, e.typeId === 'gnarlroot' ? 0x5a3a22 : e.typeId === 'isveld' ? 0xbfe8ff : 0x2a1a14); game.audio?.play?.('hit', { pos: e.pos, pitch: 0.6 }); }
+  if (p === 'shards') for (const s of e.shards || []) fxRing(s, 0.2, 1.8, 0.4, SHARD_COL[e.typeId] || 0x9fd8ff);
+  if (p === 'lightning') { for (const s of e.shards || []) { bolt(s); fxRing(s, 0.2, 2.0, 0.35, 0xbfd8ff); } game.audio?.play?.('hit', { pos: e.aim, pitch: 0.35, vol: 1 }); game.input.haptic('left', 0.5, 90); game.input.haptic('right', 0.5, 90); }   // [u4]
+  if (p === 'toll') { fxRing(e.aim, 1.0, 7.0, 0.7, 0x8affe0); fxRing(e.aim, 0.5, 5.0, 0.5, 0x6ad8c0); game.audio?.play?.('parry', { pos: e.pos, pitch: 0.3, vol: 1 }); game.input.haptic('left', 0.6, 160); game.input.haptic('right', 0.6, 160); }   // [u4]
+  if (p === 'spikes') { spikeLine(e.pos, e.aimYaw, 15, SPIKE_COL[e.typeId] ?? 0x2a1a14); game.audio?.play?.('hit', { pos: e.pos, pitch: 0.6 }); }
 }
 function breathOff(e) { if (e.typeId === 'vharka' || e.breathing) { breathMesh.visible = false; e.breathing = false; } }
 function updateBreath(e, dt) {
@@ -582,9 +610,11 @@ function apply(snap) {
     if (e.isBoss && (s.s !== 'dormant') && !e.engaged) { e.engaged = true; game.emit('bossEngaged', { floor: e.def.floor, name: e.def.name, id: e.id }); }
     if (s.s !== e.state) {
       if (s.s === 'windup' && e.state !== 'windup') {   // show telegraphs locally
-        if (s.p === 'slam') telegraph('circle', e.aim, 0, 2.8, e.def.windup); else if (s.p === 'spikes') telegraph('line', e.pos, e.aimYaw, { w: 1.6, l: 15 }, e.def.windup); else if (s.p === 'breath') telegraph('cone', e.pos, e.aimYaw, 9, e.def.windup, 0xff7a1a);
+        if (s.p === 'slam') telegraph('circle', e.aim, 0, 2.8, e.def.windup); else if (s.p === 'toll') telegraph('circle', e.aim, 0, 6.5, e.def.windup * 1.35, 0x6ad8c0); else if (s.p === 'spikes') telegraph('line', e.pos, e.aimYaw, { w: 1.6, l: 15 }, e.def.windup); else if (s.p === 'breath') telegraph('cone', e.pos, e.aimYaw, 9, e.def.windup, 0xff7a1a);
       }
-      if (s.s === 'strike' && s.p === 'spikes') spikeLine(e.pos, e.aimYaw, 15);
+      if (s.s === 'strike' && s.p === 'spikes') spikeLine(e.pos, e.aimYaw, 15, SPIKE_COL[e.typeId]);
+      if (s.s === 'strike' && s.p === 'toll') fxRing(e.aim, 1.0, 7.0, 0.7, 0x8affe0);   // [u4]
+      if (s.s === 'strike' && s.p === 'lightning') { bolt(e.aim); fxRing(e.aim, 0.2, 2.0, 0.35, 0xbfd8ff); }   // [u4] (peers only know the aim point)
       if (s.s === 'dead' && !e.dead) {
         // host killed it: reward me if I helped
         e.dead = true; e.deadT = 0; setAnim(e, 'die'); breathOff(e);

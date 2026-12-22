@@ -31,7 +31,7 @@ function toast(text, kind) { emit('toast', { text, kind }); }
 function me() { return game.state || {}; }
 function myInfo() {
   const eco = game.economy; const w = eco?.equipped?.('weapon'), a = eco?.equipped?.('armor');
-  return { t: 'info', name: me().name || 'Player', level: me().level || 1, weapon: w?.id || null, wupg: w?.upg || 0, armor: a?.id || null, area, partyId: party?.id || null, inDuel: !!duel, mode: gameMode };
+  return { t: 'info', name: me().name || 'Player', level: me().level || 1, weapon: w?.id || null, wupg: w?.upg || 0, armor: a?.id || null, area, partyId: party?.id || null, inDuel: !!duel, mode: gameMode, dom: me().settings?.dominant === 'left' ? 'left' : 'right' };
 }
 function setStatus(o) { Object.assign(status, o); status.peers = remotes.size; emit('net:status', status); }
 function areaName(a) { return AREA_NAMES[a] || game.data?.FLOORS?.find((f) => f.id === a)?.name || a; }
@@ -222,12 +222,13 @@ function nameSprite(text, sub, pvp) {
   x.font = '700 30px "Segoe UI", Roboto, Arial, sans-serif'; x.fillStyle = pvp ? '#ffb0a0' : '#f0c060'; x.fillText(sub, 256, 96);
   if (pvp) { x.strokeStyle = '#ff5a4a'; x.lineWidth = 5; x.beginPath(); x.roundRect ? x.roundRect(8, 8, 496, 112, 30) : x.rect(8, 8, 496, 112); x.stroke(); }
   const tex = new T.CanvasTexture(c); tex.colorSpace = T.SRGBColorSpace;
-  const s = new T.Sprite(new T.SpriteMaterial({ map: tex, transparent: true, depthWrite: false, toneMapped: false, fog: false })); s.scale.set(0.5, 0.125, 1); s.renderOrder = 15; return s;
+  const s = new T.Sprite(new T.SpriteMaterial({ map: tex, transparent: true, depthWrite: false, toneMapped: false, fog: false })); s.scale.set(0.28, 0.07, 1); s.renderOrder = 15; return s;   // [u4] tiny, world-anchored above the head
 }
 function ensureRemote(pid) {
   let r = remotes.get(pid); if (r) return r;
-  r = { pid, name: 'Player', level: 1, seen: now(), hp: 100, maxHp: 100, area: null, partyId: null, inDuel: false, weapon: null, armor: null, avatar: null, tag: null,
-    tgt: new Float32Array(27), cur: new Float32Array(27), hasPose: false, v: [new T.Vector3(), new T.Vector3(), new T.Vector3()], q: [new T.Quaternion(), new T.Quaternion(), new T.Quaternion()],
+  r = { pid, name: 'Player',   // [u4] buf/off/flags/ext: snapshot interpolation + body extras
+    level: 1, seen: now(), hp: 100, maxHp: 100, area: null, partyId: null, inDuel: false, weapon: null, armor: null, avatar: null, tag: null,
+    tgt: new Float32Array(27), cur: new Float32Array(SNAP_N), hasPose: false, buf: [], off: null, flags: 0, ext: false, v: [new T.Vector3(), new T.Vector3(), new T.Vector3()], q: [new T.Quaternion(), new T.Quaternion(), new T.Quaternion()],
     blade: { base: new T.Vector3(), tip: new T.Vector3(), has: false, ptip: new T.Vector3() }, head: new T.Vector3() };
   r.bladeObj = { peerId: pid, base: r.blade.base, tip: r.blade.tip };
   remotes.set(pid, r); return r;
@@ -235,13 +236,28 @@ function ensureRemote(pid) {
 function buildAvatarFor(r) {
   if (r.avatar) { r.avatar.root.parent?.remove(r.avatar.root); try { r.avatar.dispose?.(); } catch (_) {} }
   let av = null; const wdef = r.weapon ? game.economy?.def?.(r.weapon) : null;
-  try { av = game.models?.buildAvatar?.({ armorId: r.armor, weaponItem: wdef, upg: r.wupg }); } catch (err) { console.warn('[net] buildAvatar', err); }
+  try { av = bodyAvatar(r, wdef); } catch (err) { console.warn('[net] remote body', err); av = null; }   // [u4] same body as the local player
+  if (!av) try { av = game.models?.buildAvatar?.({ armorId: r.armor, weaponItem: wdef, upg: r.wupg }); } catch (err) { console.warn('[net] buildAvatar', err); }
   if (!av?.root) av = fallbackAvatar();
-  r.avatar = av; game.scene.add(av.root); av.root.visible = r.hasPose;
+  r.avatar = av; if (!av.root.parent) game.scene.add(av.root); av.root.visible = r.hasPose;
   r.builtArmor = r.armor; r.builtWeapon = r.weapon;
   if (r.tag) r.tag.parent?.remove(r.tag);
   r.tag = tagFor(r); game.scene.add(r.tag); r.tagKey = tagKeyOf(r);
   try { av.nameTag?.(null); } catch (_) {}   // [u3] one tag only: net.js draws it (name, level, red in PvP zones)
+}
+// [u4] other players use the SAME body as the local player (body.js instance: hands gripping the weapon, IK arms, walking legs)
+function bodyAvatar(r, wdef) {
+  const BD = game.body; if (!BD?.createRemote || !game.models?.buildPlayerBody) return null;
+  const rb = BD.createRemote({ armorId: r.armor ?? null });
+  rb.setWeapon(wdef, r.wupg | 0, r.dom);
+  const root = new T.Group(); root.name = 'remotePlayer:' + r.pid;
+  return {
+    root, rb, isBody: true,
+    setArmor(id) { rb.setArmor(id ?? null); },
+    setWeapon(def) { rb.setWeapon(def || null, r.wupg | 0, r.dom); },
+    setPose() {}, nameTag() {},
+    dispose() { rb.dispose(); root.removeFromParent(); },
+  };
 }
 function dropRemote(pid) {
   const r = remotes.get(pid); if (!r) return; log('drop', pid);
@@ -264,9 +280,11 @@ function onMsg(m) {
     case 'info': {
       if ((m.mode || 'normal') !== gameMode) { dropRemote(pid); return; }   // [u3] other game mode
       r.mode = m.mode || 'normal';
-      const changedLook = r.armor !== m.armor || r.weapon !== m.weapon || r.wupg !== m.wupg;
-      Object.assign(r, { name: String(m.name || 'Player').slice(0, 16), level: m.level | 0 || 1, weapon: m.weapon, wupg: m.wupg | 0, armor: m.armor, area: m.area, partyId: m.partyId || null, inDuel: !!m.inDuel });
+      const dom = m.dom === 'left' ? 'left' : 'right';
+      const changedLook = r.armor !== m.armor || r.weapon !== m.weapon || r.wupg !== (m.wupg | 0) || r.dom !== dom;
+      Object.assign(r, { name: String(m.name || 'Player').slice(0, 16), level: m.level | 0 || 1, weapon: m.weapon, wupg: m.wupg | 0, armor: m.armor, area: m.area, partyId: m.partyId || null, inDuel: !!m.inDuel, dom });
       if (!r.avatar) buildAvatarFor(r);
+      else if (changedLook && r.avatar.isBody) { r.avatar.setArmor(r.armor); r.avatar.setWeapon(r.weapon ? game.economy?.def?.(r.weapon) : null); r.builtArmor = r.armor; r.builtWeapon = r.weapon; }   // [u4]
       else if (changedLook) {
         if (r.avatar.setArmor && r.avatar.setWeapon && r.builtArmor !== undefined) { try { if (r.builtArmor !== r.armor) r.avatar.setArmor(r.armor); if (r.builtWeapon !== r.weapon) r.avatar.setWeapon(game.economy?.def?.(r.weapon)); r.builtArmor = r.armor; r.builtWeapon = r.weapon; } catch (_) { buildAvatarFor(r); } }
         else buildAvatarFor(r);
@@ -280,10 +298,11 @@ function onMsg(m) {
     }
     case 'p': {
       const d = m.d; if (!Array.isArray(d) || d.length < 21) break;
-      for (let i = 0; i < 21; i++) r.tgt[i] = d[i];
+      for (let i = 0; i < 21; i++) r.tgt[i] = +d[i] || 0;
       r.hp = d[21] ?? r.hp; r.maxHp = d[22] ?? r.maxHp;
       if (d.length >= 29) { for (let i = 0; i < 6; i++) r.tgt[21 + i] = d[23 + i]; r.blade.has = true; } else r.blade.has = false;
-      if (!r.hasPose) { r.cur.set(r.tgt); r.hasPose = true; if (r.avatar) r.avatar.root.visible = true; }
+      pushSnap(r, m);   // [u4]
+      if (!r.hasPose) { r.cur.set(r.buf[r.buf.length - 1].s); r.hasPose = true; if (r.avatar) r.avatar.root.visible = true; }
       if (isNew) sendTo(pid, { t: 'info', ask: true, ...myInfo() });
       break;
     }
@@ -467,6 +486,7 @@ function endDuel(winnerPid, reason) {
 }
 function onDuel(pid, m) {
   if (!duel || duel.opp !== pid) return;
+  if (m.op === 'hit' && duel.state === 'fight') tagCombat('duelHit');   // [u4]
   if (m.op === 'hit' && duel.state === 'fight' && ownDuelHits()) {
     duel.myHp = Math.max(0, duel.myHp - Math.min(60, Math.max(0, +m.dmg || 0)));
     game.input?.haptic?.('left', 0.6, 60); game.input?.haptic?.('right', 0.6, 60); game.audio?.play?.('hurt');
@@ -529,7 +549,7 @@ function updateDuel(dt) {
   const isHead = dh < 0.14; if (!isHead && dt2 > 0.2) return;
   const f = Math.min(1, (speed - 2.5) / 6); const w = game.economy?.weaponDamage?.() || 10;
   const dmg = Math.round((8 + 16 * f) * (1 + Math.min(0.5, Math.sqrt(w) / 40)) * (isHead ? 1.4 : 1));
-  duel.hitCd = 0.45; sendTo(duel.opp, { t: 'du', op: 'hit', dmg, head: isHead });
+  duel.hitCd = 0.45; sendTo(duel.opp, { t: 'du', op: 'hit', dmg, head: isHead }); tagCombat('duelAttack');   // [u4]
   game.audio?.play?.('hit', { pos: isHead ? head : _seg.q }); game.input?.haptic?.(domHand(), 0.8, 40);
 }
 
@@ -590,14 +610,14 @@ function hookEnemies() {}
 // can't hurt each other; 5 s spawn protection after a PvP death (ends early if you attack); PvP death = respawn at the
 // nearest safe spot in the same area, no item loss. Duels keep their own rules everywhere. Normal mode: unchanged (duels only).
 const PVP_PROT = 5, PVP_MAX_HIT = 400;
-let myZone = null, zoneT = 0, pvpProt = 0, pvpDeath = null, badge = null;
+let myZone = null, zoneT = 0, pvpProt = 0, pvpDeath = null;
 const _zp = { x: 0, z: 0 };
 function zoneOf(pos) { if (gameMode !== 'pvp' || !pos) return 'safe'; try { return game.world?.zoneAt?.(pos) || 'safe'; } catch (_) { return 'safe'; } }
 function myHeadPos() { return game.input?.head?.pos || game.player?.headPos || null; }
 function retag(r) {
   if (!r.tag) return; r.tag.parent?.remove(r.tag); try { r.tag.material.map.dispose(); r.tag.material.dispose(); } catch (_) {}
   r.tag = tagFor(r); game.scene.add(r.tag); r.tagKey = tagKeyOf(r);
-  if (r.hasPose) r.tag.position.set(r.head.x, r.head.y + 0.38, r.head.z);
+  if (r.hasPose) r.tag.position.set(r.head.x, r.head.y + 0.3, r.head.z);
 }
 function loadMode() {
   const q = new URLSearchParams(location.search).get('mode');
@@ -619,36 +639,10 @@ function setMode(m) {
   game.audio?.play?.('click');
   return true;
 }
-// ---- wrist badge (child of the wrist HUD panel; no ui.js change needed) ----
-function makeBadge() {
-  const c = document.createElement('canvas'); c.width = 256; c.height = 64;
-  const tex = new T.CanvasTexture(c); tex.colorSpace = T.SRGBColorSpace;
-  const mat = new T.MeshBasicMaterial({ map: tex, transparent: true, depthWrite: false, toneMapped: false, fog: false });
-  const mesh = new T.Mesh(new T.PlaneGeometry(1, 0.25), mat); mesh.name = 'ui:pvpBadge'; mesh.renderOrder = 26; mesh.frustumCulled = false; mesh.visible = false;
-  return { mesh, c, tex, state: '' };
-}
-function drawBadge(z) {
-  if (!badge) badge = makeBadge();
-  const key = z + (pvpProt > 0 ? 'p' : ''); if (badge.state === key) return; badge.state = key;
-  const x = badge.c.getContext('2d'); x.clearRect(0, 0, 256, 64);
-  const pvp = z === 'pvp';
-  x.fillStyle = pvp ? 'rgba(130,16,16,0.95)' : 'rgba(16,70,34,0.95)'; x.strokeStyle = pvp ? '#ff6a50' : '#6ee08a'; x.lineWidth = 5;
-  x.beginPath(); x.roundRect ? x.roundRect(4, 4, 248, 56, 26) : x.rect(4, 4, 248, 56); x.fill(); x.stroke();
-  x.fillStyle = '#fff4e4'; x.textAlign = 'center'; x.textBaseline = 'middle'; x.font = '800 30px "Segoe UI", Roboto, Arial, sans-serif';
-  x.fillText(pvp ? (pvpProt > 0 ? '⚔ PvP · protected' : '⚔ PvP ZONE') : '🛡 SAFE ZONE', 128, 34);
-  badge.tex.needsUpdate = true;
-}
-function updateBadge() {
-  const hud = game.ui?.panels?.hud;
-  const show = gameMode === 'pvp' && !!hud?.mesh?.parent && hud.visible;
-  if (!show) { if (badge) badge.mesh.visible = false; return; }
-  drawBadge(myZone || 'safe');
-  if (badge.mesh.parent !== hud.mesh) hud.mesh.add(badge.mesh);
-  const w = hud.mw * 0.5; badge.mesh.scale.set(w, w, 1); badge.mesh.position.set(0, -(hud.mh / 2 + w * 0.14), 0.001);   // under the wrist HUD (the attacks list sits above it)
-  badge.mesh.visible = true;
-}
+// [u4] the wrist PvP badge is gone (no wrist UI); zone changes are felt (haptic + sound) and seen on the world border.
+function updateBadge() {}
 function updateZones(dt) {
-  if (pvpProt > 0) { pvpProt -= dt; if (pvpProt <= 0 && myZone === 'pvp') { badge && (badge.state = ''); } }
+  if (pvpProt > 0) pvpProt -= dt;
   zoneT -= dt; if (zoneT > 0) { updateBadge(); return; } zoneT = 0.2;
   const z = gameMode === 'pvp' && !game.loading && game.world?.area ? zoneOf(myHeadPos()) : null;
   if (z !== myZone) {
@@ -680,8 +674,9 @@ function pvpTargets() {   // for combat.js: remote players this client may hit r
 const _pt = [];
 function sendPvpHit(peerId, amount, opts = {}) {
   const r = remotes.get(peerId); if (!r || gameMode !== 'pvp' || myZone !== 'pvp') return false;
-  if (pvpProt > 0) { pvpProt = 0; if (badge) badge.state = ''; }   // attacking ends your spawn protection
+  if (pvpProt > 0) pvpProt = 0;   // attacking ends your spawn protection
   sendTo(peerId, { t: 'pvp', dmg: Math.round(Math.max(0, amount)), head: !!opts.head });
+  tagCombat('attack');   // [u4]
   return true;
 }
 function onPvpHit(pid, r, m) {
@@ -695,6 +690,7 @@ function onPvpHit(pid, r, m) {
   const t = now(); if (t - (r.lastPvpHit || 0) < 250) return; r.lastPvpHit = t;
   const dmg = Math.min(PVP_MAX_HIT, Math.max(0, +m.dmg || 0)); if (!(dmg > 0)) return;
   pvpLastHitBy = { pid, name: r.name, t };
+  tagCombat('hit');   // [u4]
   applyLocalDamage(dmg, 'pvp:' + pid);
   log('pvp hit from', pid, dmg);
 }
@@ -716,8 +712,91 @@ function pvpRespawnSpot(consume) {   // player.js respawn hook: nearest safe spo
   if (!pvpDeath || gameMode !== 'pvp') return null;
   const at = pvpDeath.at || myHeadPos(); let sp = null;
   try { sp = game.world?.nearestSafe?.(at) || null; } catch (_) {}
-  if (consume) { pvpDeath = null; pvpProt = PVP_PROT; if (badge) badge.state = ''; toast('Spawn protection: 5 s', 'uncommon'); }
+  if (consume) { pvpDeath = null; pvpProt = PVP_PROT; toast('Spawn protection: 5 s', 'uncommon'); }
   return sp;
+}
+
+/* ======================= [u4] combat tag (Donut-SMP style) ======================= */
+// Any PvP hit (open-world PvP or duel) tags BOTH the attacker and the victim "in combat" for 3 s; every new hit resets it.
+// While tagged, the border of a SAFE zone is a wall for you (PvP Mode): you're pushed back out, the controllers buzz and
+// the border glows red where you are. No text: a heartbeat haptic while tagged. Each client tags itself (attacker when it
+// sends a hit, victim when it accepts one), so no extra network traffic.
+const COMBAT_TAG = 3, GLOW_NEAR = 3.5;
+let combatT = 0, wasOut = false, beatT = 0, beat2 = -1, buzzT = 0, glow = null, glowA = 0, flash = 0;
+const _lastOut = { x: 0, z: 0 }, _cp = { x: 0, z: 0 };
+function tagCombat(why) {
+  const was = combatT > 0; combatT = COMBAT_TAG;
+  if (!was) { beatT = 0; emit('pvp:combat', { inCombat: true, why }); log('combat tag', why); }
+}
+function clearCombat() { if (combatT > 0) { combatT = 0; emit('pvp:combat', { inCombat: false }); } }
+function makeGlow() {
+  const c = document.createElement('canvas'); c.width = 128; c.height = 128; const x = c.getContext('2d');
+  const img = x.createImageData(128, 128);
+  for (let j = 0; j < 128; j++) for (let i = 0; i < 128; i++) {
+    const u = i / 127 * 2 - 1, v = 1 - j / 127;                                 // v = 0 ground .. 1 top
+    const side = Math.max(0, 1 - u * u) ** 1.5, up = (0.35 + 0.65 * Math.pow(1 - v, 0.85)) * Math.min(1, (1 - v) / 0.18) * (0.75 + 0.25 * Math.sin(v * 40 + u * 6) ** 2);
+    const k = side * up, o = (j * 128 + i) * 4;
+    img.data[o] = 255; img.data[o + 1] = 40 + 50 * k; img.data[o + 2] = 30; img.data[o + 3] = Math.round(255 * Math.min(1, k * 1.2));
+  }
+  x.putImageData(img, 0, 0);
+  const tex = new T.CanvasTexture(c); tex.colorSpace = T.SRGBColorSpace;
+  const m = new T.Mesh(new T.PlaneGeometry(4, 2.2).translate(0, 1.1, 0), new T.MeshBasicMaterial({ map: tex, transparent: true, depthWrite: false, side: T.DoubleSide, blending: T.AdditiveBlending, toneMapped: false, opacity: 0 }));
+  m.name = 'combatWallGlow'; m.renderOrder = 4; m.frustumCulled = false; m.visible = false;
+  return m;
+}
+function safeCircles() { const zs = game.world?.zones; return gameMode === 'pvp' && Array.isArray(zs) ? zs : null; }
+function updateCombat(dt) {
+  if (combatT > 0) {
+    combatT -= dt;
+    if (combatT <= 0) { combatT = 0; emit('pvp:combat', { inCombat: false }); game.input?.haptic?.('left', 0.15, 25); game.input?.haptic?.('right', 0.15, 25); }
+    else {   // heartbeat: lub-dub every 0.8 s
+      beatT -= dt; if (beatT <= 0) { beatT = 0.8; beat2 = 0.16; game.input?.haptic?.('left', 0.3, 35); game.input?.haptic?.('right', 0.3, 35); }
+      if (beat2 > 0) { beat2 -= dt; if (beat2 <= 0) { beat2 = -1; game.input?.haptic?.('left', 0.18, 30); game.input?.haptic?.('right', 0.18, 30); } }
+    }
+  }
+  if (buzzT > 0) buzzT -= dt;
+  const zs = safeCircles(), hp = myHeadPos(), alive = game.player?.alive !== false;
+  if (!zs || !hp || game.loading || !alive) { wasOut = false; setGlow(0, dt); return; }
+  let inside = null;
+  for (const z of zs) { if (z.r > 1e4) continue; const dx = hp.x - z.x, dz = hp.z - z.z; if (dx * dx + dz * dz <= z.r * z.r) { inside = z; break; } }
+  if (inside && combatT > 0 && wasOut) {
+    // the border is a wall while tagged: push the rig back out, toward the side you came from
+    let px = hp.x, pz = hp.z;
+    for (let it = 0; it < 4; it++) {
+      let moved = false;
+      for (const z of zs) {
+        if (z.r > 1e4) continue; let dx = px - z.x, dz = pz - z.z; const d2 = dx * dx + dz * dz; if (d2 > z.r * z.r) continue;
+        let ax = _lastOut.x - z.x, az = _lastOut.z - z.z; let L = Math.hypot(ax, az);
+        if (L < 1e-3) { ax = dx; az = dz; L = Math.hypot(ax, az) || 1; if (L < 1e-3) { ax = 1; az = 0; L = 1; } }
+        px = z.x + ax / L * (z.r + 0.06); pz = z.z + az / L * (z.r + 0.06); moved = true;
+      }
+      if (!moved) break;
+    }
+    const rig = game.rig; if (rig) { rig.position.x += px - hp.x; rig.position.z += pz - hp.z; rig.updateMatrixWorld?.(true); }
+    hp.x = px; hp.z = pz; inside = null;
+    if (buzzT <= 0) { buzzT = 0.18; game.input?.haptic?.('left', 0.8, 80); game.input?.haptic?.('right', 0.8, 80); game.audio?.play?.('error', { vol: 0.4 }); }
+    flash = 1; emit('pvp:blocked', {});
+  }
+  wasOut = !inside; if (wasOut) { _lastOut.x = hp.x; _lastOut.z = hp.z; }
+  // red glow on the nearest safe-zone border while tagged
+  let best = null, bd = 1e9;
+  if (combatT > 0 && !inside) for (const z of zs) {
+    if (z.r > 1e4) continue; const dx = hp.x - z.x, dz = hp.z - z.z, L = Math.hypot(dx, dz) || 1, d = L - z.r;
+    if (d < bd) { bd = d; best = z; _cp.x = dx / L; _cp.z = dz / L; }
+  }
+  if (best && bd < GLOW_NEAR) {
+    if (!glow) glow = makeGlow();
+    if (glow.parent !== game.scene) game.scene.add(glow);
+    const gx = best.x + _cp.x * best.r, gz = best.z + _cp.z * best.r;
+    glow.position.set(gx, game.world?.heightAt?.(gx, gz) ?? 0, gz); glow.rotation.set(0, Math.atan2(_cp.x, _cp.z), 0);
+    const pulse = 0.6 + 0.4 * Math.sin(performance.now() / 1000 * 7.5);
+    flash = Math.max(0, flash - dt * 2.5);
+    setGlow(Math.max(flash, (1 - Math.max(0, bd) / GLOW_NEAR) * pulse), dt);
+  } else setGlow(0, dt);
+}
+function setGlow(a, dt) {
+  if (!glow) return; glowA += (a - glowA) * Math.min(1, dt * 12 || 1);
+  glow.material.opacity = glowA; glow.visible = glowA > 0.01;
 }
 
 /* ======================= update ======================= */
@@ -733,26 +812,83 @@ function packPose() {
   { const b = myBlade(); if (b) { pv(b.base); pv(b.tip); } }
   return _poseArr.slice(0, i);
 }
+// [u4] body extras for other players' bodies: finger curl (trigger/grip per hand), flags, held-weapon orientation.
+// x = [lTrig, lGrip, rTrig, rGrip, flags, (hqx, hqy, hqz, hqw if holding)]   flags: 1 L tracked, 2 R tracked, 4 L pointing,
+// 8 R pointing, 16 holding the weapon, 32 two-hand grip, 64 left-handed
+const r2 = (x) => Math.round((x || 0) * 100) / 100;
+function packExtra() {
+  const inp = game.input || {}, l = inp.left, rr = inp.right, C = game.combat, ui = game.ui;
+  const pt = (hd) => !!(ui && ((ui.wantsInput && ui.wantsInput(hd)) || (ui.isOpen && ui.isOpen())));
+  const holding = !!(C?.weapon && C.holder?.visible);
+  let f = 0; if (l?.connected && l.grip) f |= 1; if (rr?.connected && rr.grip) f |= 2;
+  try { if (pt('left')) f |= 4; if (pt('right')) f |= 8; } catch (_) {}
+  if (holding) f |= 16; if (C?.twoHanded && C.gripped) f |= 32; if (me().settings?.dominant === 'left') f |= 64;
+  const x = [r2(l?.trigger), r2(l?.squeeze), r2(rr?.trigger), r2(rr?.squeeze), f];
+  if (holding) { const q = C.holder.quaternion; x.push(r3(q.x), r3(q.y), r3(q.z), r3(q.w)); }
+  return x;
+}
+// ---- [u4] snapshot interpolation: render other players ~100 ms in the past between two received poses (smooth at 15 Hz)
+const SNAP_N = 35, SNAP_MAX = 10, INTERP_DELAY = 100, QOFF = [3, 10, 17, 31];
+function pushSnap(r, m) {
+  const t = now(), ts = typeof m.ts === 'number' && isFinite(m.ts) ? m.ts : t;
+  const off = t - ts; r.off = r.off === null ? off : Math.min(off, r.off + 3);   // min one-way offset, relaxes slowly
+  const last = r.buf[r.buf.length - 1];
+  if (last && ts <= last.ts) { if (ts < last.ts - 2000) { r.buf.length = 0; r.off = off; } else return; }   // stale / their page reloaded
+  const sn = r.buf.length >= SNAP_MAX ? r.buf.shift() : { ts: 0, s: new Float32Array(SNAP_N) };
+  const s = sn.s; sn.ts = ts;
+  for (let i = 0; i < 27; i++) s[i] = r.tgt[i];
+  const x = Array.isArray(m.x) ? m.x : null; r.ext = !!x;
+  if (x) { for (let i = 0; i < 4; i++) s[27 + i] = Math.min(1, Math.max(0, +x[i] || 0)); r.flags = x[4] | 0; }
+  else { s.fill(0, 27, 31); r.flags = 3 | (r.weapon ? 16 : 0); }
+  if (x && x.length >= 9) { for (let i = 0; i < 4; i++) s[31 + i] = +x[5 + i] || 0; r.hasHQ = true; } else { r.hasHQ = false; if (last) for (let i = 31; i < 35; i++) s[i] = last.s[i]; }
+  if (last) for (const o of QOFF) {   // keep quaternions on the same hemisphere as the previous snapshot (no flips while blending)
+    if (s[o] * last.s[o] + s[o + 1] * last.s[o + 1] + s[o + 2] * last.s[o + 2] + s[o + 3] * last.s[o + 3] < 0) for (let k = 0; k < 4; k++) s[o + k] = -s[o + k];
+  }
+  r.buf.push(sn);
+}
+function sampleSnaps(r, out) {
+  const B = r.buf, n = B.length; if (!n) return;
+  const rt = now() - (r.off || 0) - INTERP_DELAY;
+  let a = B[0], b = B[0];
+  if (rt >= B[n - 1].ts) a = b = B[n - 1];
+  else if (rt > B[0].ts) for (let i = 0; i < n - 1; i++) if (B[i + 1].ts > rt) { a = B[i]; b = B[i + 1]; break; }
+  const k = a === b ? 0 : (rt - a.ts) / (b.ts - a.ts);
+  const A = a.s, C = b.s;
+  for (let i = 0; i < SNAP_N; i++) out[i] = A[i] + (C[i] - A[i]) * k;
+  for (const o of QOFF) { const L = Math.hypot(out[o], out[o + 1], out[o + 2], out[o + 3]) || 1; for (let j = 0; j < 4; j++) out[o + j] /= L; }
+}
 function updateRemotes(dt) {
-  const k = 1 - Math.exp(-dt * 14);
   for (const r of remotes.values()) {
     if (!r.hasPose || !r.avatar) continue;
-    const c = r.cur, t = r.tgt;
-    for (let i = 0; i < 27; i++) c[i] += (t[i] - c[i]) * k;
-    for (let j = 0; j < 3; j++) { const o = j * 7; r.v[j].set(c[o], c[o + 1], c[o + 2]); r.q[j].set(c[o + 3], c[o + 4], c[o + 5], c[o + 6]).normalize(); }
+    const c = r.cur; sampleSnaps(r, c);
+    for (let j = 0; j < 3; j++) { const o = j * 7; r.v[j].set(c[o], c[o + 1], c[o + 2]); r.q[j].set(c[o + 3], c[o + 4], c[o + 5], c[o + 6]); }
     r.head.copy(r.v[0]);
     if (r.blade.has) { r.blade.base.set(c[21], c[22], c[23]); r.blade.tip.set(c[24], c[25], c[26]); }
-    try { r.avatar.setPose(r.v[0], r.q[0], r.v[1], r.q[1], r.v[2], r.q[2]); } catch (_) {}
-    if (r.tag) r.tag.position.set(r.v[0].x, r.v[0].y + 0.38, r.v[0].z);
+    const av = r.avatar;
+    if (av.isBody) {   // [u4]
+      const S = av.rb.state, f = r.flags;
+      S.visible = av.root.visible !== false;
+      S.head.pos.copy(r.v[0]); S.head.quat.copy(r.q[0]);
+      const L = S.hands.left, R = S.hands.right;
+      L.pos.copy(r.v[1]); L.quat.copy(r.q[1]); R.pos.copy(r.v[2]); R.quat.copy(r.q[2]);
+      L.connected = !!(f & 1); R.connected = !!(f & 2); L.point = !!(f & 4); R.point = !!(f & 8);
+      L.trigger = c[27]; L.squeeze = c[28]; R.trigger = c[29]; R.squeeze = c[30];
+      S.holding = !!(f & 16); S.gripped = !!(f & 32); S.hasHolderQuat = !!r.hasHQ;
+      if (r.hasHQ) S.holderQuat.set(c[31], c[32], c[33], c[34]);
+      const dom = f & 64 ? 'left' : 'right'; if (r.ext && dom !== r.dom) { r.dom = dom; av.setWeapon(r.weapon ? game.economy?.def?.(r.weapon) : null); }
+      try { av.rb.update(dt); } catch (err) { if (!r.bodyErr) { r.bodyErr = 1; console.warn('[net] remote body', err); } }
+    } else { try { av.setPose(r.v[0], r.q[0], r.v[1], r.q[1], r.v[2], r.q[2]); } catch (_) {} }
+    if (r.tag) r.tag.position.set(r.v[0].x, r.v[0].y + 0.3, r.v[0].z);
   }
 }
 export function update(dt) {
+  try { updateCombat(dt); } catch (err) { console.warn('[net] combat tag', err); }   // [u4] before zones: the wall push happens first
   updateZones(dt);   // [u3]
   if (mode === 'off') return;
   updateRemotes(dt); updateDuel(dt);
   if (!room || room.closed) return;
   const others = remotes.size > 0 || (room.count?.() || 0) > 0;
-  poseT -= dt; if (poseT <= 0 && others) { poseT = 1 / POSE_HZ; const d = packPose(); if (d) send({ t: 'p', d }); }
+  poseT -= dt; if (poseT <= 0 && others) { poseT = 1 / POSE_HZ; const d = packPose(); if (d) { let x = null; try { x = packExtra(); } catch (_) {} send({ t: 'p', d, x, ts: Math.round(now()) }); } }   // [u4] + body extras + sender time
   snapT -= dt;
   if (room.isHost && snapT <= 0 && remotes.size > 0) { snapT = 1 / SNAP_HZ; try { const s = game.enemies?.serialize?.(); if (s) send({ t: 'es', d: s }); } catch (err) { console.warn('[net] serialize', err); } }
   infoT -= dt; if (infoT <= 0) { infoT = 5; send(myInfo()); }
@@ -796,12 +932,14 @@ const api = {
   remoteBlades() { const out = _rb; out.length = 0; for (const r of remotes.values()) if (r.blade.has) { r.bladeObj.peerId = r.pid; out.push(r.bladeObj); } return out; },
   remoteTargets() { const out = []; for (const r of remotes.values()) if (r.hasPose) out.push(targetOf(r)); return out; },
   duelTarget() { if (!duel || duel.state !== 'fight') return null; const r = remotes.get(duel.opp); return r?.hasPose ? targetOf(r) : null; },
-  sendHit(peerId, amount, opts = {}) { if (!duel || duel.opp !== peerId || duel.state !== 'fight') return; sendTo(peerId, { t: 'du', op: 'hit', dmg: Math.round(amount), head: !!opts.head }); },
+  sendHit(peerId, amount, opts = {}) { if (!duel || duel.opp !== peerId || duel.state !== 'fight') return; sendTo(peerId, { t: 'du', op: 'hit', dmg: Math.round(amount), head: !!opts.head }); tagCombat('duelAttack'); },   // [u4] tag
   sendClash(peerId, pt) { sendTo(peerId, { t: 'clash', p: pt ? { x: r3(pt.x), y: r3(pt.y), z: r3(pt.z) } : null }); },
   invite, leaveParty, requestTrade: (pid) => request('trade', pid), requestDuel: (pid) => request('duel', pid), respond,
   tradeOffer, tradeReady, tradeConfirm, tradeCancel, yieldDuel() { if (duel) { sendTo(duel.opp, { t: 'du', op: 'yield' }); endDuel(duel.opp); } },
   // [u3] PvP Mode
-  get gameMode() { return gameMode; }, setMode, get zone() { return myZone || 'safe'; }, get spawnProtected() { return pvpProt > 0; },
+  get gameMode() { return gameMode; }, setMode,
+  get inCombat() { return combatT > 0; }, get combatTime() { return combatT; }, tagCombat, clearCombat,   // [u4] combat tag
+  get zone() { return myZone || 'safe'; }, get spawnProtected() { return pvpProt > 0; },
   pvpTargets, sendPvpHit, pvpRespawnSpot, get pvpDeath() { return !!pvpDeath; }, zoneOf,
   refreshMe() { send(myInfo()); }, rejoin() { if (area) joinArea(area); }, leave: leaveRoom,
   send: (msg) => send(msg), sendTo,
@@ -811,7 +949,9 @@ export function init(g) {
   game = g; T = g.THREE; g.net = api;
   loadMode(); status.gameMode = gameMode;   // [u3]
   g.on?.('playerDied', onLocalDeath);       // [u3]
-  g.on?.('areaChanged', () => { myZone = null; zoneT = 0; try { g.world?.showZones?.(gameMode === 'pvp'); } catch (_) {} });   // [u3]
+  g.on?.('playerDied', () => { clearCombat(); wasOut = false; });   // [u4]
+  g.on?.('playerRespawn', () => { wasOut = false; });
+  g.on?.('areaChanged', () => { myZone = null; zoneT = 0; wasOut = false; try { g.world?.showZones?.(gameMode === 'pvp'); } catch (_) {} });   // [u3]
   try { g.world?.showZones?.(gameMode === 'pvp'); } catch (_) {}
   _b.base = new T.Vector3(); _b.tip = new T.Vector3();
   Object.assign(_seg, { c2: new T.Vector3(), a: new T.Vector3(), b: new T.Vector3(), c: new T.Vector3(), d: new T.Vector3(), p: new T.Vector3(), q: new T.Vector3(), v: new T.Vector3(), t1: new T.Vector3(), t2: new T.Vector3() });

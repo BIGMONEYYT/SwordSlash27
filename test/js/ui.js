@@ -1,6 +1,7 @@
 // ui.js — VR UI toolkit + all game panels.  (Helper 3)
 // World-space panels drawn on CanvasTexture; laser pointer from either hand (trigger = click, stick = scroll);
-// wrist HUD, backpack (reach behind your head + grip), shops, forge, Rift Gate, social / party / trade / duel, toasts, banners.
+// [u4] backpack (☰ menu button only), shops/forge/social opened with Y near them, portals used with Y on the pad; no wrist UI,
+// no text that floats in the view (toasts/banners are only logged in ui.log); death + request popups are world-locked.
 // Public: ui.open(screen, opts) / ui.close() / ui.isOpen / ui.toast(text, kind) / ui.wantsInput(hand) / ui.inBackpackZone(hand)
 //         ui.openShop(role|npc) / ui.openForge() / ui.openGate() / ui.openSocial() / ui.openTrade() / ui.panels / ui._click(id) (tests)
 let game = null, T = null;
@@ -35,6 +36,14 @@ class Panel {
   get visible() { return this.mesh.visible; }
   show(v = true) { if (this.mesh.visible !== v) { this.mesh.visible = v; if (v) this.dirty = true; } }
   setScreen(fn) { this.screen = fn; this.dirty = true; }
+  resize(pxW, meters) {   // [u4] wider canvas for the backpack Items page (stats + items on one page); keeps the centre in place
+    if (pxW === this.W) return;
+    this.W = pxW; this.mw = meters; this.mh = meters * this.H / pxW; this.canvas.width = pxW;
+    const old = this.tex; this.tex = new T.CanvasTexture(this.canvas); this.tex.colorSpace = T.SRGBColorSpace;
+    this.tex.generateMipmaps = true; this.tex.minFilter = T.LinearMipmapLinearFilter; this.tex.magFilter = T.LinearFilter; this.tex.anisotropy = old.anisotropy;
+    this.mat.map = this.tex; this.mat.needsUpdate = true; old.dispose();
+    this.mesh.geometry.dispose(); this.mesh.geometry = new T.PlaneGeometry(this.mw, this.mh); this.dirty = true;
+  }
   redraw() {
     const c = this.ctx; c.setTransform(1, 0, 0, 1, 0, 0); c.clearRect(0, 0, this.W, this.H);
     this.widgets.length = 0; this.onScroll = null;
@@ -176,10 +185,8 @@ const st = {
 const panels = {}; const panelList = [];
 const pointers = {};
 const toasts = [];
-let main = null, hud = null, toastP = null, banner = null, bossP = null, deathP = null, popup = null, prompt = null;
-let followers = [];      // lazily-follow-the-head panels {panel, dist, dy, dx}
-let bannerT = 0, hudSig = '', hudT = 0, bossT = 0, bossInfo = null, promptT = 0, promptTarget = null, deathShown = false;
-let zoneIn = { left: false, right: false };
+let main = null, deathP = null, popup = null;   // [u4] wrist HUD / toast / banner / boss / prompt panels removed
+let deathShown = false;
 let mouse = null;
 const _v = new Array(8), _o = {}, _q = {}, _m = {};
 const ui = {};
@@ -207,11 +214,15 @@ function placeInFront(mesh, dist, dy = 0, pitch = 0) {
 }
 
 /* ================= screens ================= */
+// [u4] the Items page is wider (stats column + item grid + details); other tabs keep their own 1200-px pages
+const WIDE_W = 1610, WIDE_M = 1.288, BASE_W = 1200, BASE_M = 0.96;
+function fitMain() { if (!main) return; const wide = st.screen === 'backpack' && st.tab === 'items'; main.resize(wide ? WIDE_W : BASE_W, wide ? WIDE_M : BASE_M); }
 function scr_backpack(P) {
+  if (st.tab === 'stats') st.tab = 'items';   // [u4] stats now live on the Items page
   P.panelBg('Backpack', { titleW: 260 });
-  P.tabs([{ id: 'items', label: 'Items', icon: 'bag' }, { id: 'crystals', label: 'Crystals', icon: 'crystal' }, { id: 'stats', label: 'Stats', icon: 'stats' }, { id: 'social', label: 'Party', icon: 'party' }, { id: 'settings', label: '', icon: 'gear', w: 70 }],
-    st.tab, (t) => { st.tab = t; st.page = 0; }, 300, 18);
-  if (st.tab === 'items') drawItems(P);
+  P.tabs([{ id: 'items', label: 'Items', icon: 'bag' }, { id: 'crystals', label: 'Crystals', icon: 'crystal' }, { id: 'social', label: 'Party', icon: 'party' }, { id: 'settings', label: '', icon: 'gear', w: 70 }],
+    st.tab, (t) => { st.tab = t; st.page = 0; fitMain(); }, 300, 18);
+  if (st.tab === 'items') { if (P.W >= WIDE_W) { drawStatsColumn(P, 24, 100, 372, 680); drawItems(P, 410); } else drawItems(P, 0); }
   else if (st.tab === 'crystals') drawCrystals(P);
   else if (st.tab === 'stats') drawStats(P);
   else if (st.tab === 'social') drawSocial(P, 100);
@@ -234,11 +245,11 @@ function itemCell(P, id, x, y, s, e, d, o = {}) {
   return hov;
 }
 
-function drawItems(P) {
-  const eco = E(); if (!eco) { P.text('Economy not loaded', 40, 200); return; }
-  P.tabs([{ id: 'all', label: 'All', w: 110 }, { id: 'weapon', label: 'Weapons', w: 170 }, { id: 'armor', label: 'Armor', w: 140 }], st.filter, (f) => { st.filter = f; st.page = 0; }, 24, 100, 50);
+function drawItems(P, ox = 0) {   // [u4] ox = x offset (stats column on the left of the wide Items page)
+  const eco = E(); if (!eco) { P.text('Economy not loaded', ox + 40, 200); return; }
+  P.tabs([{ id: 'all', label: 'All', w: 110 }, { id: 'weapon', label: 'Weapons', w: 170 }, { id: 'armor', label: 'Armor', w: 140 }], st.filter, (f) => { st.filter = f; st.page = 0; }, ox + 24, 100, 50);
   const list = eco.inventoryList(st.filter === 'all' ? null : (d) => d.kind === st.filter);
-  const cols = 4, rows = 4, s = 132, gap = 10, x0 = 24, y0 = 162, per = cols * rows;
+  const cols = 4, rows = 4, s = 132, gap = 10, x0 = ox + 24, y0 = 162, per = cols * rows;
   const pages = Math.max(1, Math.ceil(list.length / per)); st.page = Math.min(st.page, pages - 1);
   if (!st.sel || !eco.entry(st.sel)) st.sel = list[0]?.entry.uid || null;
   for (let i = 0; i < per; i++) {
@@ -247,9 +258,56 @@ function drawItems(P) {
     itemCell(P, 'cell:' + it.entry.uid, x, y, s, it.entry, it.def, { selected: st.sel === it.entry.uid, equipped: eco.isEquipped(it.entry.uid), onClick: () => { st.sel = it.entry.uid; sfx('click'); } });
   }
   P.text(`${list.length} item${list.length === 1 ? '' : 's'}`, x0, 742, { size: 26, color: C.dim });
-  P.scrollArrows('inv', 330, 714, st.page, pages, (p) => { st.page = p; });
+  P.scrollArrows('inv', ox + 330, 714, st.page, pages, (p) => { st.page = p; });
   // details
-  const e = eco.entry(st.sel); detailsCard(P, 598, 100, 578, 680, e, 'inv');
+  const e = eco.entry(st.sel); detailsCard(P, ox + 598, 100, 578, 680, e, 'inv');
+}
+
+// [u4] character stats, shown on the Items page next to the item grid
+function drawStatsColumn(P, x, y, w, h) {
+  const s = S(), eco = E(), c = P.ctx; const { hp, max } = playerHp(); const lvl = s.level || 1; const need = xpToNext(lvl);
+  const cap50 = data().MAX_LEVEL || data().LEVEL_CAP || 0;
+  P.rect(x, y, w, h, 20, C.bg2, 'rgba(240,192,96,0.35)', 2);
+  // level medallion + name
+  P.rect(x + 20, y + 20, 104, 104, 52, '#3a2c14', C.gold, 5);
+  P.text(String(lvl), x + 72, y + 74, { size: lvl >= 100 ? 44 : 58, align: 'center', color: C.gold, weight: 900, serif: true });
+  P.text(s.name || 'Adventurer', x + 140, y + 56, { size: 36, weight: 800, serif: true, maxW: w - 156 });
+  P.text(`Level ${lvl}${cap50 && lvl >= cap50 ? ' (max)' : ''}`, x + 140, y + 98, { size: 26, color: C.dim, maxW: w - 156 });
+  let yy = y + 146;
+  // health
+  const duel = game.net?.duel; const dueling = duel && duel.state === 'fight';
+  drawIcon(c, 'heart', x + 34, yy + 20, 34, C.hp); P.text(dueling ? 'Duel health' : 'Health', x + 60, yy + 20, { size: 26, color: C.dim });
+  P.bar(x + 20, yy + 42, w - 40, 38, dueling ? duel.myHp / duel.maxHp : hp / Math.max(1, max), dueling ? '#ff9a3c' : C.hp, C.hpBg, dueling ? `${Math.ceil(duel.myHp)} / ${Math.round(duel.maxHp)}` : `${Math.ceil(hp)} / ${Math.round(max)}`);
+  yy += 96;
+  // xp
+  drawIcon(c, 'star', x + 34, yy + 20, 34, C.xp); P.text('Experience', x + 60, yy + 20, { size: 26, color: C.dim });
+  P.bar(x + 20, yy + 42, w - 40, 30, (s.xp || 0) / need, C.xp, C.xpBg, `${fmt(s.xp || 0)} / ${fmt(need)}`);
+  yy += 92;
+  // number rows
+  const rows = [
+    ['coin', 'Gold', fmt(s.money || 0), C.gold], ['sword', 'Weapon damage', String(eco?.weaponDamage?.() ?? '-'), '#ff8a7a'],
+    ['armor', 'Armor health', '+' + (eco?.armorHp?.() ?? 0), C.green],
+    ['portal', 'Floors unlocked', `${s.unlockedFloor || 1} / ${(data().FLOORS || [1, 2, 3]).length}`, '#c9a2ff'],
+  ];
+  for (const r of rows) {
+    P.rect(x + 14, yy, w - 28, 52, 12, C.card);
+    drawIcon(c, r[0], x + 42, yy + 26, 34, r[3]);
+    P.text(r[1], x + 70, yy + 27, { size: 24, color: C.dim, maxW: w - 200 });
+    P.text(r[2], x + w - 30, yy + 27, { size: 30, align: 'right', weight: 800, color: r[3] });
+    yy += 58;
+  }
+  // crystals summary
+  yy += 6; P.text('Crystals', x + 20, yy + 14, { size: 26, color: C.gold, weight: 800 }); yy += 34;
+  const cr = s.crystals || {}; const tiers = ['common', 'uncommon', 'rare', 'legendary'];
+  ['weapon', 'armor'].forEach((kind, r) => {
+    const ry = yy + r * 44;
+    drawIcon(c, kind === 'weapon' ? 'sword' : 'armor', x + 32, ry + 18, 28, C.dim);
+    tiers.forEach((t, i) => {
+      const cx = x + 56 + i * ((w - 76) / 4), n = cr[kind + '_' + t] || 0;
+      drawIcon(c, 'crystal', cx + 12, ry + 18, 30, CRYSTAL_COL[t]);
+      P.text(String(n), cx + 30, ry + 19, { size: 24, weight: 800, color: n ? C.text : C.faint });
+    });
+  });
 }
 
 function statLines(e, d) {
@@ -310,7 +368,7 @@ function drawStats(P) {
   const rows = [
     ['heart', 'Health', `${Math.round(hp)} / ${Math.round(max)}`, C.hp], ['sword', 'Weapon damage', String(eco?.weaponDamage?.() ?? '-'), '#ff8a7a'],
     ['armor', 'Armor health', '+' + (eco?.armorHp?.() ?? 0), C.green], ['coin', 'Gold', fmt(s.money || 0), C.gold],
-    ['skull', 'Enemies defeated', String(s.kills || 0), C.text], ['portal', 'Floors unlocked', `${s.unlockedFloor || 1} / ${(data().FLOORS || [1, 2, 3]).length}`, '#c9a2ff'],
+    ['portal', 'Floors unlocked', `${s.unlockedFloor || 1} / ${(data().FLOORS || [1, 2, 3]).length}`, '#c9a2ff'],
   ];
   rows.forEach((r, i) => {
     const x = 70 + (i % 2) * 545, y = 360 + Math.floor(i / 2) * 120;
@@ -520,12 +578,12 @@ function scr_forge(P) {
 function scr_gate(P) {
   P.panelBg('The Rift Gate', { titleW: 420 }); const s = S(); const floors = data().FLOORS || [{ id: 'floor1', name: 'Floor 1', levelRange: [1, 10] }];
   P.text('Choose a floor. Defeat its boss to open the next one.', 600, 128, { size: 30, align: 'center', color: C.dim });
-  const n = Math.min(4, floors.length), w = (1152 - (n - 1) * 20) / n;
-  const themes = ['#3f7a3a', '#a8461e', '#6fa8d8', '#9a6fd8'];
-  floors.slice(0, 4).forEach((f, i) => {
+  const n = Math.min(5, floors.length), w = (1152 - (n - 1) * 20) / n;   // [u4] 5 floors
+  const themes = ['#3f7a3a', '#a8461e', '#6fa8d8', '#2f8a78', '#5a6aa8'];   // [u4]
+  floors.slice(0, 5).forEach((f, i) => {   // [u4]
     const x = 24 + i * (w + 20), y = 170, h = 560; const num = i + 1; const open = num <= (s.unlockedFloor || 1); const beaten = (s.bossesBeaten || []).includes(num);
-    const c = P.ctx; const g = c.createLinearGradient(0, y, 0, y + h); g.addColorStop(0, shade(themes[i % 4], -20)); g.addColorStop(1, '#16121c');
-    P.rect(x, y, w, h, 22, g, open ? themes[i % 4] : '#444', 4);
+    const c = P.ctx; const g = c.createLinearGradient(0, y, 0, y + h); g.addColorStop(0, shade(themes[i % 5], -20)); g.addColorStop(1, '#16121c');
+    P.rect(x, y, w, h, 22, g, open ? themes[i % 5] : '#444', 4);
     P.text('FLOOR ' + num, x + w / 2, y + 50, { size: 28, align: 'center', color: C.dim, weight: 800 });
     P.text(f.name || f.id, x + w / 2, y + 100, { size: 40, align: 'center', weight: 800, serif: true, maxW: w - 30 });
     const lr = f.levelRange || [1, 10]; P.text(`Levels ${lr[0]}–${lr[1]}`, x + w / 2, y + 150, { size: 28, align: 'center', color: C.gold, weight: 700 });
@@ -585,66 +643,6 @@ function pushOffer() {
 }
 
 /* ---------- small panels ---------- */
-function skillList() {
-  let cd = null; try { cd = game.skills?.cooldowns?.(); } catch (_) {}
-  if (!cd) return [];
-  const arr = Array.isArray(cd) ? cd : Object.entries(cd).map(([id, v]) => (typeof v === 'number' ? { id, remaining: v } : { id, ...v }));
-  return arr.slice(0, 4).map((s) => {
-    const def = data().SKILLS?.[s.id] || {}; const total = s.cooldown || def.cooldown || 1; const rem = Math.max(0, s.remaining ?? s.left ?? s.cd ?? 0);
-    return { name: s.name || def.name || s.id || '?', frac: rem / total, rem, ready: rem <= 0.01, key: s.key || s.button || '', alt: s.alt || '', hand: s.hand || 'right', desc: s.desc || def.desc || '' };   // [u3] alt/hand/desc
-  });
-}
-function scr_hud(P) {
-  const s = S(); const { hp, max } = playerHp(); const need = xpToNext(s.level || 1); const c = P.ctx;
-  P.rect(4, 4, P.W - 8, P.H - 8, 26, 'rgba(14,12,20,0.86)', 'rgba(240,192,96,0.6)', 3);
-  P.rect(18, 18, 92, 92, 46, '#3a2c14', C.gold, 4); P.text(String(s.level || 1), 64, 66, { size: 50, align: 'center', color: C.gold, weight: 900, serif: true });
-  P.text(s.name || '', 124, 44, { size: 30, weight: 800, maxW: 230 });
-  drawIcon(c, 'coin', 400, 44, 34); P.text(fmt(s.money || 0), 424, 45, { size: 32, color: C.gold, weight: 800, maxW: 120 });
-  const duel = game.net?.duel; const dueling = duel && duel.state === 'fight';
-  P.bar(124, 70, 418, 44, (dueling ? duel.myHp / duel.maxHp : hp / max), dueling ? '#ff9a3c' : C.hp, C.hpBg, dueling ? `DUEL ${Math.ceil(duel.myHp)} / ${Math.round(duel.maxHp)}` : `${Math.ceil(hp)} / ${Math.round(max)}`);
-  P.bar(18, 128, 524, 22, (s.xp || 0) / need, C.xp, C.xpBg); P.text(`XP ${fmt(s.xp || 0)} / ${fmt(need)}`, 280, 140, { size: 18, align: 'center', weight: 700 });
-  const sk = skillList();
-  if (!sk.length) P.text('Skills ready when you hold a weapon', 280, 196, { size: 22, align: 'center', color: C.faint });
-  sk.forEach((k, i) => {
-    const w = 524 / Math.max(2, sk.length) - 8, x = 18 + i * (w + 8), y = 166;
-    P.rect(x, y, w, 60, 14, k.ready ? '#2f4a2a' : '#2a2434', k.ready ? C.green : 'rgba(255,255,255,0.2)', 2);
-    if (!k.ready) P.rect(x, y, w * (1 - k.frac), 60, 14, 'rgba(95,220,122,0.25)');
-    if (k.key) { btnBadge(P, x + 22, y + 30, 15, k.key); P.text(k.name, x + 42, y + 22, { size: 20, weight: 800, maxW: w - 48 }); } else P.text(k.name, x + w / 2, y + 22, { size: 20, align: 'center', weight: 800, maxW: w - 10 });   // [u3] button badge
-    P.text(k.ready ? 'READY' : k.rem.toFixed(1) + 's', k.key ? x + 42 : x + w / 2, y + 46, { size: 20, align: k.key ? 'left' : 'center', color: k.ready ? C.green : C.dim, weight: 700 });
-  });
-  const party = game.net?.party; if (party) {
-    const others = party.members.filter((m) => !m.me).slice(0, 3);
-    others.forEach((m, i) => { const w = 168, x = 18 + i * (w + 10); P.text(m.name, x, 252, { size: 18, color: C.dim, maxW: w }); P.bar(x, 264, w, 14, m.present ? m.hp / Math.max(1, m.maxHp) : 0, C.green, '#0008'); });
-  }
-}
-function hudSignature() {
-  const s = S(); const { hp, max } = playerHp(); const sk = skillList(); const d = game.net?.duel; const p = game.net?.party;
-  return [s.level, s.money, Math.ceil(hp), max, s.xp, s.name, sk.map((k) => k.name + (k.ready ? 'r' : k.rem.toFixed(1))).join(), d ? d.state + d.myHp : '', p ? p.members.map((m) => m.name + Math.round(m.hp) + m.present).join() : ''].join('|');
-}
-function scr_toast(P) {
-  const now = performance.now(); const live = toasts.filter((t) => now - t.t < 4200).slice(-3);
-  live.forEach((t, i) => {
-    const y = P.H - (live.length - i) * 86;
-    const col = t.kind === 'error' ? C.red : RARITY_COLORS[t.kind] || C.gold;
-    P.ctx.font = `700 42px ${SANS}`; const w = Math.min(P.W - 20, P.ctx.measureText(t.text).width + 90);
-    P.rect((P.W - w) / 2, y + 4, w, 76, 38, 'rgba(14,12,20,0.92)', col, 4);
-    P.text(t.text, P.W / 2, y + 43, { size: 42, align: 'center', color: t.kind === 'error' ? '#ffb0b0' : C.text, weight: 700, maxW: w - 50 });
-  });
-}
-let bannerData = { title: '', sub: '', color: C.gold };
-function scr_banner(P) {
-  const c = P.ctx; const g = c.createLinearGradient(0, 0, P.W, 0); g.addColorStop(0, 'rgba(20,14,6,0)'); g.addColorStop(0.2, 'rgba(20,14,6,0.88)'); g.addColorStop(0.8, 'rgba(20,14,6,0.88)'); g.addColorStop(1, 'rgba(20,14,6,0)');
-  c.fillStyle = g; c.fillRect(0, 20, P.W, P.H - 40);
-  c.fillStyle = bannerData.color; c.fillRect(P.W * 0.15, 22, P.W * 0.7, 4); c.fillRect(P.W * 0.15, P.H - 26, P.W * 0.7, 4);
-  P.text(bannerData.title, P.W / 2, P.H / 2 - 22, { size: 84, align: 'center', color: bannerData.color, weight: 900, serif: true });
-  P.text(bannerData.sub, P.W / 2, P.H / 2 + 56, { size: 38, align: 'center', weight: 700 });
-}
-function scr_boss(P) {
-  const b = bossInfo; if (!b) return;
-  P.rect(0, 0, P.W, P.H, 20, 'rgba(14,10,14,0.82)', b.duel ? '#ff9a3c' : '#c0392b', 3);
-  P.text(b.name, P.W / 2, 34, { size: 36, align: 'center', weight: 800, serif: true, color: b.duel ? '#ffd0a0' : '#ffd6d0', maxW: P.W - 40 });
-  P.bar(24, 62, P.W - 48, 40, b.hp / Math.max(1, b.maxHp), b.duel ? '#ff9a3c' : '#d8323c', '#2a0d10', b.label || `${Math.ceil(b.hp)} / ${Math.round(b.maxHp)}`);
-}
 function scr_death(P) {
   P.rect(4, 4, P.W - 8, P.H - 8, 26, 'rgba(20,6,8,0.92)', '#a33', 4);
   drawIcon(P.ctx, 'skull', P.W / 2, 92, 110, '#e8d8d0');
@@ -670,27 +668,17 @@ function scr_popup(P) {
 }
 const requests = [];
 function respond(ok) { const r = popupReq; if (!r) return; requests.splice(requests.indexOf(r), 1); popupReq = null; game.net?.respond?.(r.id, ok); nextPopup(); }
-function nextPopup() { popupReq = requests[0] || null; if (popupReq) { popup.show(true); popup.dirty = true; placeFollower(popup, true); sfx('toast'); } else popup.show(false); }
-let promptData = null;
-function scr_prompt(P) {
-  const p = promptData; if (!p) return;
-  P.rect(4, 4, P.W - 8, P.H - 8, 24, 'rgba(18,15,24,0.9)', C.gold, 3);
-  drawIcon(P.ctx, p.icon, 64, P.H / 2, 72, C.gold);
-  P.text(p.name, 120, 46, { size: 34, weight: 800, color: C.gold, serif: true, maxW: 330 });
-  P.text(p.sub, 120, 92, { size: 24, color: C.dim, maxW: 330 });
-  P.btn('open', 470, 26, 150, 88, p.button || 'Open', p.action, { primary: true, size: 32 });
-}
-
+function nextPopup() { popupReq = requests[0] || null; if (popupReq) { if (!popup.visible) placeInFront(popup.mesh, 0.9, -0.2, -0.15); popup.show(true); popup.dirty = true; sfx('toast'); haptic('left', 0.3, 40); haptic('right', 0.3, 40); } else popup.show(false); }   // [u4] world-locked once
 /* ================= open / close ================= */
 const SCREENS = { backpack: scr_backpack, shop: scr_shop, forge: scr_forge, gate: scr_gate, social: scr_social, trade: scr_trade };
 ui.open = (screen, opts = {}) => {
   if (!SCREENS[screen]) return;
   const wasOpen = main.visible;
-  st.screen = screen; st.page = 0; prompt.show(false); promptTarget = null;
+  st.screen = screen; st.page = 0;
   if (opts.tab) st.tab = opts.tab;
   if (screen === 'shop') { st.shop = opts.role || st.shop || 'beginnerShop'; st.shopTab = 'buy'; }
   if (screen === 'trade') { st.tradeSel = new Set(); st.tradeMoney = 0; st.tradePage = 0; }
-  main.setScreen(SCREENS[screen]); main.confirm = null;
+  main.setScreen(SCREENS[screen]); main.confirm = null; fitMain();   // [u4]
   if (!wasOpen || opts.reposition !== false) {
     if (opts.near) {   // between player and an NPC
       headPose(_o.hp, _q.hq); const dx = opts.near.x - _o.hp.x, dz = opts.near.z - _o.hp.z; const yaw = Math.atan2(-dx, -dz);
@@ -705,8 +693,10 @@ ui.openShop = (roleOrNpc) => { const role = typeof roleOrNpc === 'string' ? role
 ui.openForge = (npc) => ui.open('forge', { near: npc?.pos }); ui.openGate = () => ui.open('gate'); ui.openSocial = () => ui.open('social');
 ui.openTrade = () => ui.open('trade');
 ui.toggleBackpack = () => { if (main.visible && st.screen === 'backpack') ui.close(); else ui.open('backpack'); };
-ui.toast = (text, kind) => { if (!text) return; toasts.push({ text: String(text), kind, t: performance.now() }); if (toasts.length > 12) toasts.shift(); toastP.show(true); toastP.dirty = true; if (kind === 'legendary') sfx('toast', { vol: 0.6 }); };
-ui.banner = (title, sub, color = C.gold, secs = 3.5) => { bannerData = { title, sub, color }; banner.dirty = true; banner.show(true); bannerT = secs; placeFollower(banner, true); };
+// [u4] no floating text in the view any more: toasts/banners are only logged (ui.log, for tests) + a soft non-text cue
+ui.log = toasts;
+ui.toast = (text, kind) => { if (!text) return; toasts.push({ text: String(text), kind, t: performance.now() }); if (toasts.length > 12) toasts.shift(); if (kind === 'legendary') sfx('toast', { vol: 0.5 }); };
+ui.banner = (title, sub) => { toasts.push({ text: String(title) + (sub ? ' — ' + sub : ''), kind: 'banner', t: performance.now() }); if (toasts.length > 12) toasts.shift(); };
 ui.travel = (areaId) => {
   const s = S(); const m = /^floor(\d+)/.exec(areaId); if (m && +m[1] > (s.unlockedFloor || 1)) { toast('That floor is still sealed', 'error'); return; }
   ui.close(); sfx('portal'); game.emit?.('travel', { area: areaId });
@@ -721,35 +711,12 @@ ui.wantsInput = (hand) => !!pointers[hand]?.hit;
 ui.isOpen = () => !!main?.visible;
 Object.defineProperty(ui, 'menuOpen', { get: () => !!main?.visible });
 Object.defineProperty(ui, 'pointerActive', { get: () => !!(pointers.left?.hit || pointers.right?.hit) });
-ui.inBackpackZone = (hand) => zoneIn[hand];
+ui.inBackpackZone = () => false;   // [u4] shoulder-reach gesture removed (menu button only)
 ui._click = (id) => { for (const P of Object.values(panels)) { if (!P.visible) continue; if (P.dirty) P.redraw(); const w = P.widgets.find((w) => w.id === id); if (w) { w.onClick?.(); P.dirty = true; if (main.visible) main.dirty = true; return true; } } return false; };
 ui._widgets = (name) => { const P = panels[name]; if (P?.dirty) P.redraw(); return P ? P.widgets.map((w) => w.id) : []; };
 ui._redrawAll = () => { for (const P of Object.values(panels)) if (P.visible) P.redraw(); };
 ui.state = st;
 ui.panels = panels;
-
-/* ================= followers ================= */
-function placeFollower(P, snap) {
-  const f = followers.find((x) => x.panel === P); if (!f) return;
-  headPose(_o.hp, _q.hq); const yaw = yawOf(_q.hq);
-  const tx = _o.hp.x - Math.sin(yaw) * f.dist + Math.cos(yaw) * (f.dx || 0), ty = _o.hp.y + f.dy, tz = _o.hp.z - Math.cos(yaw) * f.dist - Math.sin(yaw) * (f.dx || 0);
-  if (snap) { P.mesh.position.set(tx, ty, tz); f.yaw = yaw; }
-  f.tx = tx; f.ty = ty; f.tz = tz; f.tyaw = yaw;
-}
-function updateFollowers(dt) {
-  headPose(_o.hp, _q.hq); const yaw = yawOf(_q.hq); const k = 1 - Math.exp(-dt * 4);
-  for (const f of followers) {
-    if (!f.panel.visible) continue;
-    // only re-center when the panel drifts out of a comfortable cone (no constant swimming)
-    const dyaw = Math.atan2(Math.sin(yaw - (f.yaw ?? yaw)), Math.cos(yaw - (f.yaw ?? yaw)));
-    if (Math.abs(dyaw) > (f.cone ?? 0.35) || f.moving) { f.moving = Math.abs(dyaw) > 0.03; f.yaw = (f.yaw ?? yaw) + dyaw * k * 1.5; }
-    const y = f.yaw ?? yaw; const open = f.dyOpen != null && main.visible;
-    const tx = _o.hp.x - Math.sin(y) * f.dist + Math.cos(y) * (f.dx || 0), ty = _o.hp.y + (open ? f.dyOpen : f.dy), tz = _o.hp.z - Math.cos(y) * f.dist - Math.sin(y) * (f.dx || 0);
-    const m = f.panel.mesh; const kk = 1 - Math.exp(-dt * 10);
-    m.position.x += (tx - m.position.x) * kk; m.position.y += (ty - m.position.y) * kk; m.position.z += (tz - m.position.z) * kk;
-    m.rotation.set((open ? f.pitchOpen : f.pitch) || 0, y, 0, 'YXZ');
-  }
-}
 
 /* ================= pointer / interaction ================= */
 function makePointer(hand) {
@@ -790,15 +757,14 @@ function click(ptr) {
   const w = P.widgets.find((x) => x.id === ptr.hoverW); if (!w?.onClick) return false;
   if (ptr.hand !== 'mouse') haptic(ptr.hand, 0.45, 22);
   sfx('click'); try { w.onClick(); } catch (err) { console.warn('[ui] click', err); }
-  P.dirty = true; if (main.visible) main.dirty = true; hudSig = ''; return true;
+  P.dirty = true; if (main.visible) main.dirty = true; return true;
 }
 function updatePointer(ptr, dt) {
   const src = input()[ptr.hand];
   if (!src?.connected || !src.pos || !src.quat) { ptr.line.visible = ptr.dot.visible = false; ptr.hit = null; setHover(ptr, null, null); return; }
   ptr.origin.copy(src.pos); ptr.dir.set(LASER_DIR[0], LASER_DIR[1], LASER_DIR[2]).applyQuaternion(src.quat).normalize();
-  // the wrist HUD on this same hand can't be pointed at by it
   const hit = rayHit(ptr.origin, ptr.dir, 4, ptr.hand === 'left' ? _hitA : _hitB);
-  const valid = hit && !(hit.P === hud && hudHand() === ptr.hand);
+  const valid = !!hit;
   ptr.hit = valid ? hit : null;
   if (valid) {
     const w = hit.P.widgetAt(hit.x, hit.y); setHover(ptr, hit.P, w);
@@ -815,80 +781,125 @@ function updatePointer(ptr, dt) {
     else ptr.line.visible = ptr.dot.visible = false;
   }
 }
-function hudHand() { return (S().settings?.dominant || 'right') === 'right' ? 'left' : 'right'; }
-function attachHud() {
-  const hand = hudHand(); const grip = input()[hand]?.grip;
-  if (grip && hud.mesh.parent !== grip) {
-    grip.add(hud.mesh);
-    hud.mesh.position.set(0.0, 0.06, 0.17); hud.mesh.rotation.set(-1.0, 0, 0);
+/* ================= [u4] interaction: Y (left) — or B (right) when left-handed ================= */
+// Skills live on the WEAPON hand (A/X = skill 1, B/Y = skill 2). Interact uses the top face button of the OTHER hand:
+// right-handed -> Y on the left controller; left-handed -> B on the right controller. No text anywhere: coming into range
+// gives a haptic tick + soft sound, and a warm glow column rises around the thing you can use (world-anchored).
+function interactHand() { return (S().settings?.dominant || 'right') === 'left' ? 'right' : 'left'; }
+let target = null, targetKey = null, interactT = 0, glow = null, glowK = 0;
+const _gp = {};
+function makeGlow() {
+  const c = document.createElement('canvas'); c.width = 4; c.height = 64; const x = c.getContext('2d');
+  const g = x.createLinearGradient(0, 64, 0, 0); g.addColorStop(0, 'rgba(255,255,255,1)'); g.addColorStop(0.25, 'rgba(255,255,255,0.45)'); g.addColorStop(1, 'rgba(255,255,255,0)');
+  x.fillStyle = g; x.fillRect(0, 0, 4, 64);
+  const tex = new T.CanvasTexture(c);
+  const mat = new T.MeshBasicMaterial({ map: tex, color: 0xffb453, transparent: true, opacity: 0, blending: T.AdditiveBlending, depthWrite: false, side: T.DoubleSide, toneMapped: false, fog: false });
+  const geo = new T.CylinderGeometry(1, 1, 1, 40, 1, true); geo.translate(0, 0.5, 0);
+  const m = new T.Mesh(geo, mat); m.name = 'ui:interactGlow'; m.renderOrder = 8; m.visible = false; m.frustumCulled = false;
+  m.userData.castShadow = false; m.userData.receiveShadow = false;
+  game.scene.add(m); return m;
+}
+function groundY(x, z, fallback = 0) { const h = game.world?.heightAt?.(x, z); return Number.isFinite(h) ? h : fallback; }
+function findTarget() {
+  const w = game.world; if (!w || game.loading || game.player?.alive === false || deathShown) return null;
+  headPose(_o.hp, _q.hq);
+  // 1) standing on a portal / Rift Gate pad
+  for (const p of w.portals || []) {
+    if (!p?.pos) continue; const dx = _o.hp.x - p.pos.x, dz = _o.hp.z - p.pos.z; const r = (p.radius || 1) + 0.1;
+    if (dx * dx + dz * dz < r * r) return { kind: 'portal', key: p, p };
   }
-  hud.show(!!grip && input()[hand]?.connected !== false);
+  // 2) the nearest NPC / interactable in reach
+  let best = null, bd = 2.4;
+  for (const n of w.npcs || []) {
+    const a = n.interactPos, b = n.pos; let d = Infinity;
+    if (a) d = Math.min(d, Math.hypot(a.x - _o.hp.x, a.z - _o.hp.z));
+    if (b) d = Math.min(d, Math.hypot(b.x - _o.hp.x, b.z - _o.hp.z) - 0.3);
+    if (d < bd) { bd = d; best = { kind: 'npc', key: n, n }; }
+  }
+  return best;
+}
+function glowPlace(t) {
+  if (t.kind === 'portal') { const p = t.p; _gp.x = p.pos.x; _gp.z = p.pos.z; _gp.y = Math.max(groundY(p.pos.x, p.pos.z, p.pos.y), p.pos.y || 0); _gp.r = (p.radius || 1) * 1.02; _gp.h = 1.5; _gp.col = 0x9fc4ff; return; }
+  const n = t.n; let x = n.pos?.x ?? 0, z = n.pos?.z ?? 0;
+  if (n.obj?.getWorldPosition) { n.obj.getWorldPosition(_v[5]); x = _v[5].x; z = _v[5].z; }
+  _gp.x = x; _gp.z = z; _gp.y = groundY(x, z, n.interactPos?.y ?? 0); _gp.r = n.role === 'barter' ? 0.9 : 0.6; _gp.h = n.role === 'barter' ? 1.6 : 2.0; _gp.col = 0xffb453;
+}
+function interactWith(t) {
+  const hand = interactHand();
+  if (t.kind === 'portal') {
+    const p = t.p;
+    if (game.loading) return;
+    if (game.isFloorUnlocked && !game.isFloorUnlocked(p.target)) { sfx('error'); haptic(hand, 0.9, 120); setTimeout(() => haptic(hand, 0.9, 120), 180); return; }
+    ui.close(); haptic(hand, 0.7, 60); sfx('portal');
+    if (game.loadArea) game.loadArea(p.target); else ui.travel(p.target);
+    return;
+  }
+  const n = t.n, role = n.role;
+  // same thing again while its panel is open -> close it
+  const scr = role === 'forge' ? 'forge' : role === 'barter' ? 'social' : role === 'gate' ? 'gate' : 'shop';
+  if (main.visible && st.screen === scr && (scr !== 'shop' || st.shop === role)) { ui.close(); haptic(hand, 0.3, 25); return; }
+  haptic(hand, 0.5, 35);
+  if (role === 'forge') ui.openForge(n);
+  else if (role === 'barter') ui.open('social', { near: n.pos });
+  else if (role === 'gate') ui.openGate();
+  else if (SHOP_INFO[role]) ui.openShop(n);
+  else if (typeof n.interact === 'function') n.interact();
+  else if (typeof n.onInteract === 'function') n.onInteract();
+}
+function updateInteract(dt) {
+  interactT -= dt;
+  if (interactT <= 0) {
+    interactT = 0.1; const t = findTarget(); const key = t?.key || null;
+    if (key !== targetKey) {
+      targetKey = key; target = t;
+      if (t) { haptic(interactHand(), 0.22, 18); sfx('hover', { vol: 0.55 }); glowPlace(t); glowK = 0; }
+    } else if (t) { target = t; glowPlace(t); }
+  }
+  // press Y (or B when left-handed)
+  const inp = input(); const hand = interactHand(); const h = inp[hand];
+  let pressed = !!(h?.connected && h.pressed?.b);
+  if (keyInteract) { pressed = true; keyInteract = false; }
+  if (pressed && target && !deathShown) interactWith(target);
+  // glow column (one additive draw, world-anchored)
+  if (!glow) glow = makeGlow();
+  const want = !!target && !game.loading; glowK = Math.max(0, Math.min(1, glowK + (want ? dt * 4 : -dt * 5)));
+  glow.visible = glowK > 0.01;
+  if (glow.visible) {
+    if (want) { glow.position.set(_gp.x, _gp.y + 0.02, _gp.z); glow.scale.set(_gp.r, _gp.h, _gp.r); glow.material.color.setHex(_gp.col); }
+    const pulse = 0.75 + 0.25 * Math.sin((game.time || 0) * 3.2);
+    glow.material.opacity = 0.42 * glowK * pulse;
+  }
+}
+let keyInteract = false;
+
+/* [u4] hide billboard text labels in the world (portal / shopkeeper name sprites); player name tags (net.js) stay */
+let labelsDirty = 0;
+function hideWorldLabels() {
+  const w = game.world; for (const p of w?.portals || []) if (p.labelObj) p.labelObj.visible = false;
+  game.scene.traverse((o) => { if (o.isSprite && o.material?.userData?.tex) o.visible = false; });
 }
 
-/* backpack gesture: hand behind/over the shoulder + grip press */
-function updateBackpackGesture() {
-  const inp = input(); headPose(_o.hp, _q.hq); const yaw = yawOf(_q.hq);
+/* ================= [u4] backpack: ONLY the ☰ menu button ================= */
+// WebXR 'xr-standard' gamepads: 0 trigger, 1 squeeze, 2 touchpad, 3 stick, 4 X/A, 5 Y/B. Anything above that (Quest: the left ☰
+// menu button when the browser exposes it) toggles the backpack. A button that stays "pressed" for > 2 s (e.g. a thumbrest
+// sensor) is ignored from then on. Y / B / the shoulder reach no longer open it.
+const menuPrev = { left: [], right: [] }, menuHeld = { left: [], right: [] }, menuBad = new Set();
+let menuLogged = new Set(), keyMenu = false;
+function updateMenuButtons(dt) {
+  const inp = input(); let toggle = false, who = 'left';
   for (const hand of ['left', 'right']) {
-    const h = inp[hand]; if (!h?.connected || !h.pos) { zoneIn[hand] = false; continue; }
-    const dx = h.pos.x - _o.hp.x, dy = h.pos.y - _o.hp.y, dz = h.pos.z - _o.hp.z;
-    const back = dx * Math.sin(yaw) + dz * Math.cos(yaw);   // + = behind the head
-    const horiz = Math.hypot(dx, dz);
-    const inZone = back > -0.02 && dy > -0.32 && dy < 0.4 && horiz < 0.55;
-    if (inZone && !zoneIn[hand]) haptic(hand, 0.3, 30);
-    zoneIn[hand] = inZone;
-    if (inZone && h.pressed?.squeeze) { ui.toggleBackpack(); haptic(hand, 0.8, 60); }
-  }
-}
-
-/* NPC / portal proximity prompts */
-function updatePrompt(dt) {
-  promptT -= dt; if (promptT > 0) return; promptT = 0.2;
-  const w = game.world; headPose(_o.hp, _q.hq);
-  let best = null, bd = 2.6;
-  for (const n of w?.npcs || []) {
-    const p = n.interactPos || n.pos; if (!p) continue; const d = Math.hypot(p.x - _o.hp.x, p.z - _o.hp.z); if (d < bd) { bd = d; best = { type: 'npc', n, p: n.pos || p }; }
-  }
-  if (w?.area === 'hub') for (const pt of w?.portals || []) {
-    if (!pt.pos) continue; const d = Math.hypot(pt.pos.x - _o.hp.x, pt.pos.z - _o.hp.z); if (d < Math.max(3.2, (pt.radius || 1) + 2) && d < bd + 1) { bd = d; best = { type: 'gate', n: pt, p: pt.pos }; }
-  }
-  if (main.visible) best = null;
-  if (!best) { if (prompt.visible) prompt.show(false); promptTarget = null; return; }
-  if (promptTarget !== best.n) {
-    promptTarget = best.n; const n = best.n;
-    if (best.type === 'gate') promptData = { icon: 'portal', name: 'The Rift Gate', sub: 'Travel to the floors', button: 'Travel', action: () => ui.openGate() };
-    else {
-      const info = SHOP_INFO[n.role];
-      const role = n.role;
-      promptData = role === 'forge' ? { icon: 'hammer', name: n.name || 'Brannoc', sub: 'The Crucible · forge', button: 'Forge', action: () => ui.openForge(n) }
-        : role === 'barter' ? { icon: 'trade', name: n.name || 'Barter Stone', sub: 'Party · trade · duel', button: 'Open', action: () => ui.openSocial() }
-        : role === 'gate' ? { icon: 'portal', name: 'The Rift Gate', sub: 'Travel to the floors', button: 'Travel', action: () => ui.openGate() }
-        : { icon: role === 'armorShop' ? 'armor' : role === 'weaponShop' ? 'sword' : 'bag', name: n.name || info?.npc || 'Merchant', sub: info?.title || 'Shop', button: 'Shop', action: () => ui.openShop(n) };
+    const B = inp[hand]?.src?.gamepad?.buttons; const prev = menuPrev[hand], held = menuHeld[hand];
+    let fake = null; if (game.debug?.fake) fake = game.debug.buttons?.[hand]?.menu;
+    if (B) for (let i = 6; i < B.length && i < 24; i++) {
+      const k = hand + i; const p = !!B[i]?.pressed;
+      held[i] = p ? (held[i] || 0) + dt : 0; if (held[i] > 2) menuBad.add(k);
+      if (p && !prev[i] && !menuBad.has(k)) { toggle = true; who = hand; if (!menuLogged.has(k)) { menuLogged.add(k); console.log(`[ui] menu button: ${hand} controller, gamepad button index ${i}`); } }
+      prev[i] = p;
     }
-    prompt.dirty = true;
+    if (fake != null) { const p = !!fake; if (p && !prev.fake) { toggle = true; who = hand; } prev.fake = p; }
   }
-  // float above the NPC, turned toward the player
-  const p = best.p; const yaw = Math.atan2(_o.hp.x - p.x, _o.hp.z - p.z);
-  const px = p.x + (_o.hp.x - p.x) * 0.45, pz = p.z + (_o.hp.z - p.z) * 0.45;   // between you and the NPC, a bit below eye level
-  prompt.mesh.position.set(px, _o.hp.y - 0.22, pz); prompt.mesh.rotation.set(-0.2, yaw, 0, 'YXZ');
-  prompt.show(true);
-}
-
-function updateBoss(dt) {
-  bossT -= dt; if (bossT > 0) return; bossT = 0.12;
-  let info = null; const duel = game.net?.duel;
-  if (duel && (duel.state === 'fight' || duel.state === 'countdown')) info = { name: `Duel vs ${duel.oppName}`, hp: duel.oppHp, maxHp: duel.oppMax || duel.maxHp, duel: true, label: `${Math.ceil(duel.oppHp)} / ${Math.round(duel.oppMax || duel.maxHp)}` };
-  else {
-    const en = game.enemies; let b = null;
-    try { b = typeof en?.boss === 'function' ? en.boss() : typeof en?.activeBoss === 'function' ? en.activeBoss() : null; } catch (_) {}
-    if (b && b.engaged === false) b = null;
-    if (!b && en?.list && typeof en.boss !== 'function') { headPose(_o.hp, _q.hq); for (const e of (typeof en.list === 'function' ? en.list() : en.list)) if ((e.isBoss || e.boss || e.def?.boss) && (e.alive ?? e.hp > 0) && e.pos && e.pos.distanceTo?.(_o.hp) < 45) { b = e; break; } }
-    if (b && (b.alive ?? b.hp > 0)) info = { name: b.name || b.def?.name || data().ENEMIES?.[b.typeId]?.name || 'Boss', hp: b.hp, maxHp: b.maxHp || b.def?.hp || data().ENEMIES?.[b.typeId]?.hp || b.hp };
-  }
-  const sig = info ? info.name + Math.ceil(info.hp) + info.maxHp : '';
-  if (sig !== (bossInfo ? bossInfo.name + Math.ceil(bossInfo.hp) + bossInfo.maxHp : '')) bossP.dirty = true;
-  if (info && !bossP.visible) { bossP.show(true); placeFollower(bossP, true); }
-  if (!info && bossP.visible) bossP.show(false);
-  bossInfo = info;
+  if (keyMenu) { keyMenu = false; toggle = true; }
+  if (toggle && !deathShown) { ui.toggleBackpack(); haptic(who, 0.6, 40); }
 }
 
 /* desktop mouse (for testing outside VR) */
@@ -906,104 +917,7 @@ function setupMouse() {
     setHover(mouse, hit?.P || null, hit ? hit.P.widgetAt(hit.x, hit.y) : null);
     if (mouse.pending) { mouse.pending = false; click(mouse); }
   };
-  addEventListener('keydown', (e) => { if (e.key === 'i' || e.key === 'b') ui.toggleBackpack(); if (e.key === 'Escape') ui.close(); });
-}
-
-/* ================= [u3] wrist attacks card (shows when you turn the wrist toward your face) ================= */
-// Pops up ~10 cm above the off-hand wrist HUD, facing your eyes: every skill with its exact button(s) + cooldown.
-let skillsP = null, skillsVis = 0, skillsWant = false, skillsSig = '', skillsT = 0, skillsHas = false;
-const _sk = {};
-function btnBadge(P, x, y, r, label, kind) {   // controller face button / trigger badge
-  const c = P.ctx;
-  if (kind === 'trigger') {
-    const w = r * 4.4, h = r * 1.5;
-    P.rect(x - w / 2, y - h / 2, w, h, h / 2, '#3b3446', '#d8cfe6', 3);
-    P.text('TRIGGER', x, y + 1, { size: r * 0.78, align: 'center', weight: 900, color: '#f4ecdc', shadow: false });
-    return w;
-  }
-  const g = c.createRadialGradient(x - r * 0.3, y - r * 0.35, r * 0.1, x, y, r);
-  g.addColorStop(0, '#5a5266'); g.addColorStop(1, '#221d2b');
-  c.beginPath(); c.arc(x, y, r, 0, Math.PI * 2); c.fillStyle = g; c.fill();
-  c.lineWidth = 4; c.strokeStyle = '#f0c060'; c.stroke();
-  P.text(label, x, y + 2, { size: r * 1.15, align: 'center', weight: 900, color: '#ffffff', shadow: false });
-  return r * 2;
-}
-function offHandMenuKey() { return hudHand() === 'left' ? 'Y' : 'B'; }
-function scr_skills(P) {
-  const sk = skillList(); const def = game.combat?.def; const c = P.ctx;
-  P.rect(4, 4, P.W - 8, P.H - 8, 30, 'rgba(14,12,20,0.93)', 'rgba(240,192,96,0.75)', 4);
-  P.text('ATTACKS', 34, 50, { size: 40, weight: 900, serif: true, color: C.gold });
-  if (def) P.text(def.name || '', P.W - 34, 50, { size: 32, align: 'right', weight: 800, color: rc(def.rarity), maxW: P.W - 300 });
-  c.fillStyle = 'rgba(240,192,96,0.35)'; c.fillRect(30, 88, P.W - 60, 3);
-  if (!sk.length) {
-    P.text('Hold a weapon to see its attacks', P.W / 2, 200, { size: 36, align: 'center', color: C.dim });
-  }
-  const twoNoGrip = !!(game.combat?.twoHanded && !game.combat?.gripped);
-  sk.slice(0, 2).forEach((k, i) => {
-    const y = 104 + i * 176, x = 24, w = P.W - 48, h = 164;
-    P.rect(x, y, w, h, 20, k.ready ? 'rgba(47,74,42,0.9)' : 'rgba(42,36,52,0.95)', k.ready ? C.green : 'rgba(255,255,255,0.18)', 3);
-    if (!k.ready) P.rect(x, y + h - 12, w * (1 - k.frac), 12, 6, 'rgba(95,220,122,0.55)');
-    btnBadge(P, x + 66, y + 62, 44, k.key || '?');
-    P.text(k.name, x + 132, y + 44, { size: 42, weight: 800, maxW: w - 340 });
-    P.text(k.ready ? 'READY' : k.rem.toFixed(1) + 's', x + w - 24, y + 44, { size: 38, align: 'right', weight: 900, color: k.ready ? C.green : '#ffd27a' });
-    P.text(`Press ${k.key} on your ${k.hand === 'left' ? 'left' : 'right'} (weapon) hand`, x + 132, y + 94, { size: 28, color: C.text, weight: 600, maxW: w - 160 });
-    if (k.alt) {
-      const bw = btnBadge(P, x + 132 + 24 * 2.2, y + 134, 24, '', 'trigger');
-      P.text('hold + swing hard', x + 132 + bw + 16, y + 137, { size: 27, color: C.dim, weight: 600, maxW: w - bw - 170 });
-    } else if (k.desc) P.text(k.desc, x + 132, y + 136, { size: 25, color: C.faint, weight: 500, maxW: w - 160 });
-  });
-  const fy = P.H - 46;
-  if (twoNoGrip && sk.length) P.text('Two-handed: grip the handle with both hands to use attacks', P.W / 2, fy - 44, { size: 26, align: 'center', color: '#ffb36b', weight: 700, maxW: P.W - 60 });
-  const mk = offHandMenuKey();
-  const bx = 60; btnBadge(P, bx, fy, 24, mk);
-  P.text(`Backpack (or ☰ menu)`, bx + 38, fy + 1, { size: 27, color: C.dim, weight: 600 });
-  P.text('Faster swings hit harder', P.W - 34, fy + 1, { size: 27, align: 'right', color: C.dim, weight: 600 });
-}
-function skillsSignature() {
-  const sk = skillList();
-  return [game.combat?.def?.id, game.combat?.twoHanded && !game.combat?.gripped, hudHand(), sk.map((k) => k.key + k.name + (k.ready ? 'r' : k.rem.toFixed(1))).join()].join('|');
-}
-function updateSkillsCard(dt) {
-  if (!skillsP) return;
-  const hm = hud.mesh;
-  let want = false;
-  if (hud.visible && hm.parent) {
-    hm.updateWorldMatrix(true, false);
-    hm.matrixWorld.decompose(_sk.p, _sk.q, _sk.s);
-    headPose(_o.hp, _q.hq);
-    _sk.n.set(0, 0, 1).applyQuaternion(_sk.q);
-    _sk.d.subVectors(_o.hp, _sk.p); const dist = _sk.d.length(); _sk.d.divideScalar(dist || 1);
-    const facing = _sk.n.dot(_sk.d);
-    want = dist < 0.8 && facing > (skillsWant ? 0.35 : 0.55);   // hysteresis
-  }
-  skillsWant = want;
-  skillsVis = Math.max(0, Math.min(1, skillsVis + (want ? dt * 7 : -dt * 9)));
-  if (skillsVis <= 0) { skillsP.show(false); return; }
-  // float above the wrist, toward the eyes, facing the head
-  _sk.t.copy(_sk.p).addScaledVector(_sk.d, 0.02); _sk.t.y += 0.11;
-  const m = skillsP.mesh;
-  if (!skillsP.visible || !skillsHas) { m.position.copy(_sk.t); skillsHas = true; } else m.position.lerp(_sk.t, 1 - Math.exp(-dt * 16));
-  m.lookAt(_o.hp);
-  const s = 0.86 + 0.14 * skillsVis; m.scale.setScalar(s);
-  skillsP.mat.opacity = skillsVis;
-  skillsP.show(true);
-  skillsT -= dt; if (skillsT <= 0) { skillsT = 0.15; const sig = skillsSignature(); if (sig !== skillsSig) { skillsSig = sig; skillsP.dirty = true; } }
-}
-
-/* ================= [u3] backpack buttons: ☰ menu button (if the browser exposes it) + off-hand top face button ================= */
-// Quest Browser usually reserves the left ☰ button for the system and does not put it in gamepad.buttons; if a browser does
-// expose it (any button index >= 7, or the 'standard' mapping's centre buttons), we use it. Always available: the off-hand's
-// upper face button (Y on the left hand when you're right-handed, B on the right hand when left-handed), and the shoulder reach.
-const menuPrev = { left: [], right: [] };
-function updateMenuButtons() {
-  const inp = input(); let toggle = false;
-  for (const hand of ['left', 'right']) {
-    const B = inp[hand]?.src?.gamepad?.buttons; const prev = menuPrev[hand];
-    if (B) for (let i = 7; i < B.length && i < 20; i++) { const p = !!B[i]?.pressed; if (p && !prev[i]) toggle = true; prev[i] = p; }
-  }
-  const off = inp[hudHand()];
-  if (off?.connected && off.pressed?.b) toggle = true;
-  if (toggle && !deathShown) { ui.toggleBackpack(); haptic(hudHand(), 0.6, 40); }
+  addEventListener('keydown', (e) => { if (e.key === 'i' || e.key === 'm') keyMenu = true; if (e.key === 'y' || e.key === 'e') keyInteract = true; if (e.key === 'Escape') ui.close(); });   // [u4] desktop: M/I = menu, Y/E = interact
 }
 
 /* ================= [u3] start screen: Normal / PvP Mode ================= */
@@ -1038,77 +952,62 @@ export function init(g) {
   _o.hp = new T.Vector3(); _o.anchor = new T.Vector3(); _q.hq = new T.Quaternion(); _m.inv = new T.Matrix4();
   _q.tilt = new T.Quaternion().setFromUnitVectors(new T.Vector3(0, 0, -1), new T.Vector3(...LASER_DIR).normalize());
   const mk = (name, w, h, m, o) => (panels[name] = new Panel(name, w, h, m, o));
+  // [u4] only world-locked panels: the main menu (backpack / shops / forge / social / trade), the death screen and request popups.
+  // No wrist HUD, no wrist attacks card, no toasts/banners/prompts/boss bar in the view (bosses keep their bar above them, enemies.js).
   main = mk('main', 1200, 800, 0.96);
-  hud = mk('hud', 560, 290, 0.15, { renderOrder: 25 }); hud.interactive = false; hud.setScreen(scr_hud);
-  toastP = mk('toast', 1200, 270, 0.85, { interactive: false, onTop: true }); toastP.setScreen(scr_toast);
-  banner = mk('banner', 1100, 260, 0.9, { interactive: false, onTop: true }); banner.setScreen(scr_banner);
-  bossP = mk('boss', 1000, 120, 1.0, { interactive: false }); bossP.setScreen(scr_boss);
   deathP = mk('death', 800, 420, 0.8, { onTop: true }); deathP.setScreen(scr_death);
   popup = mk('popup', 800, 320, 0.62, { onTop: true }); popup.setScreen(scr_popup);
-  prompt = mk('prompt', 640, 140, 0.72); prompt.setScreen(scr_prompt);
-  skillsP = mk('skills', 900, 560, 0.21, { renderOrder: 26, interactive: false }); skillsP.interactive = false; skillsP.setScreen(scr_skills);   // [u3]
-  for (const k of ['p', 's', 'n', 'd', 't']) _sk[k] = new T.Vector3(); _sk.q = new T.Quaternion();   // [u3]
   for (const P of Object.values(panels)) { g.scene.add(P.mesh); panelList.push(P); }
-  deathP.mesh.renderOrder = 10001; banner.mesh.renderOrder = 10001;   // above main.js's fade sphere
-  followers = [
-    { panel: toastP, dist: 1.3, dy: -0.34, pitch: 0.2, cone: 0.5, dyOpen: 0.42, pitchOpen: -0.15 },
-    { panel: banner, dist: 1.5, dy: 0.12, cone: 0.25 },
-    { panel: bossP, dist: 1.6, dy: 0.44, pitch: -0.2, cone: 0.45 },
-    { panel: deathP, dist: 1.2, dy: -0.05, cone: 0.3 },
-    { panel: popup, dist: 0.9, dy: -0.2, pitch: 0.15, cone: 0.4 },
-  ];
+  deathP.mesh.renderOrder = 10001;   // above main.js's fade sphere
+  ui.interactTravel = true;   // [u4] main.js: portals only by pressing Y on the pad (no walk-in travel)
   pointers.left = makePointer('left'); pointers.right = makePointer('right');
   setupMouse();
   setupModeSelect();   // [u3] start-screen mode choice
 
   g.on?.('toast', (e) => ui.toast(e?.text, e?.kind));
-  g.on?.('itemsChanged', () => { if (main.visible) main.dirty = true; hudSig = ''; });
+  g.on?.('itemsChanged', () => { if (main.visible) main.dirty = true; });
   g.on?.('equip', () => { if (main.visible) main.dirty = true; });
-  g.on?.('money', () => { hudSig = ''; if (main.visible) main.dirty = true; });
-  g.on?.('xp', () => { hudSig = ''; });
-  g.on?.('levelUp', (e) => { ui.banner('LEVEL UP!', `You reached level ${e?.level ?? S().level}`, C.gold, 3.5); hudSig = ''; });
-  g.on?.('bossDefeated', (e) => ui.banner('VICTORY', `The boss of floor ${String(e?.floor ?? '').replace(/\D/g, '') || '?'} has fallen`, '#ffb52e', 4.5));
-  g.on?.('playerDied', (e) => { if (e?.duel) return; deathShown = true; deathP.dirty = true; deathP.show(true); placeFollower(deathP, true); ui.close(); });
+  g.on?.('money', () => { if (main.visible) main.dirty = true; });
+  g.on?.('xp', () => { if (main.visible) main.dirty = true; });
+  g.on?.('levelUp', (e) => { ui.banner('LEVEL UP!', `level ${e?.level ?? S().level}`); haptic('left', 0.6, 120); haptic('right', 0.6, 120); if (main.visible) main.dirty = true; });
+  g.on?.('playerHit', () => { if (main.visible && st.screen === 'backpack') main.dirty = true; });
+  g.on?.('bossDefeated', (e) => ui.banner('VICTORY', `floor ${String(e?.floor ?? '').replace(/\D/g, '') || '?'}`));
+  g.on?.('playerDied', (e) => { if (e?.duel) return; deathShown = true; deathP.dirty = true; ui.close(); placeInFront(deathP.mesh, 1.2, -0.05, 0); deathP.show(true); });   // [u4] world-locked once
   g.on?.('playerRespawn', () => { deathShown = false; deathP.show(false); });
-  g.on?.('areaChanged', (e) => { ui.close(); promptTarget = null; prompt.show(false); const nm = e?.area === 'hub' ? 'Emberhold' : (data().FLOORS || []).find((f) => f.id === e?.area)?.name; if (nm) ui.banner(nm, e?.area === 'hub' ? 'The town on the cliff' : 'Floor ' + String(e.area).replace(/\D/g, ''), '#f4ecdc', 3); });
-  g.on?.('settingsChanged', () => { hudSig = ''; if (hud.mesh.parent) hud.mesh.parent.remove(hud.mesh); });
+  g.on?.('areaChanged', (e) => { ui.close(); target = null; targetKey = null; interactT = 0; ui.banner(String(e?.area || '')); hideWorldLabels(); labelsDirty = 3; });
+  g.on?.('modeChanged', () => { labelsDirty = 2; });
   g.on?.('net:request', (r) => { requests.push({ ...r, expires: performance.now() + (r.ttl || 20000) }); if (!popupReq) nextPopup(); });
   g.on?.('net:requestClosed', (r) => { const i = requests.findIndex((x) => x.id === r?.id); if (i >= 0) requests.splice(i, 1); if (popupReq?.id === r?.id) { popupReq = null; nextPopup(); } });
-  for (const ev of ['net:players', 'net:party', 'net:status']) g.on?.(ev, () => { if (main.visible) main.dirty = true; hudSig = ''; });
+  for (const ev of ['net:players', 'net:party', 'net:status']) g.on?.(ev, () => { if (main.visible) main.dirty = true; });
   g.on?.('net:trade', (t) => {
     if (t?.opened && !(main.visible && st.screen === 'trade')) ui.open('trade');
     if (main.visible && st.screen === 'trade') main.dirty = true;
     if (t?.closed && st.screen === 'trade') ui.close();
   });
-  g.on?.('net:duel', (d) => { hudSig = ''; bossT = 0; if (d?.countdown != null) ui.banner(d.countdown > 0 ? String(d.countdown) : 'FIGHT!', d.countdown > 0 ? 'Duel vs ' + (d.oppName || '') : 'First to 0 HP loses', '#ff9a3c', 0.95); if (d?.over) ui.banner(d.won ? 'YOU WIN' : 'DEFEAT', d.won ? 'You won the duel!' : `${d.oppName || 'Opponent'} won the duel`, d.won ? C.gold : '#ff6b6b', 3.5); });
+  g.on?.('net:duel', (d) => {   // [u4] no banners: haptic count-down beats instead
+    if (d?.countdown != null) { const k = d.countdown > 0 ? 0.35 : 0.9; haptic('left', k, d.countdown > 0 ? 50 : 160); haptic('right', k, d.countdown > 0 ? 50 : 160); }
+    if (d?.over) ui.banner(d.won ? 'YOU WIN' : 'DEFEAT');
+    if (main.visible) main.dirty = true;
+  });
   return ui;
 }
 
 let closeCheckT = 0;
 export function update(dt) {
   if (!game) return;
-  attachHud();
-  updateBackpackGesture();
-  updateMenuButtons();   // [u3]
-  updatePrompt(dt);
-  updateBoss(dt);
+  updateMenuButtons(dt);   // [u4] ☰ only
+  updateInteract(dt);      // [u4] Y / B
+  if (labelsDirty > 0) { labelsDirty--; hideWorldLabels(); }
   for (const h of ['left', 'right']) updatePointer(pointers[h], dt);
   mouse?.update?.();
   // auto-close the main panel when walking away from it
   closeCheckT -= dt;
   if (main.visible && closeCheckT <= 0) { closeCheckT = 0.3; headPose(_o.hp, _q.hq); if (_o.hp.distanceTo(main.mesh.position) > 3.2) ui.close(); }
-  // timers
-  if (bannerT > 0) { bannerT -= dt; banner.mat.opacity = Math.min(1, bannerT / 0.5); if (bannerT <= 0) banner.show(false); }
-  if (toastP.visible && (toastP._fade = (toastP._fade || 0) + dt) > 0.25) {   // redraw only when the visible set changes
-    toastP._fade = 0; const now = performance.now(); let n = 0; for (const t of toasts) if (now - t.t < 4200) n++;
-    if (n !== toastP._n) { toastP._n = n; toastP.dirty = true; } if (!n) toastP.show(false);
-  }
   if (popupReq) { if (performance.now() > popupReq.expires) respond(false); else if ((popup._t = (popup._t || 0) + dt) > 1) { popup._t = 0; popup.dirty = true; } }
-  hudT -= dt; if (hudT <= 0 && hud.visible) { hudT = 0.2; const sig = hudSignature(); if (sig !== hudSig) { hudSig = sig; hud.dirty = true; } }
-  updateFollowers(dt);
-  updateSkillsCard(dt);   // [u3]
+  if (main.visible && st.screen === 'backpack' && (main._t = (main._t || 0) + dt) > 0.5) { main._t = 0; const sig = statsSig(); if (sig !== main._sig) { main._sig = sig; main.dirty = true; } }
   // redraw at most 2 big panels per frame
   let budget = 2;
   for (const P of panelList) { if (P.visible && P.dirty && budget > 0) { P.redraw(); if (P.W * P.H > 400000) budget--; } }
 }
+function statsSig() { const s = S(); const { hp, max } = playerHp(); const d = game.net?.duel; return [Math.ceil(hp), max, s.level, s.xp, s.money, d ? d.state + Math.ceil(d.myHp) : ''].join('|'); }
 export default { init, update };
