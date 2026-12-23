@@ -242,6 +242,7 @@ function attachHands() {
 }
 
 /* ---------------- update ---------------- */
+let armL = 0, armR = 0, runT = 0;   // [perf] arm-swing sprint
 function update(dt) {
   const inp = game.input, st = game.state;
   P.invuln = Math.max(0, P.invuln - dt);
@@ -270,15 +271,18 @@ function update(dt) {
     else if (Math.abs(sx) < 0.35) snapLatch = false;
   }
   // --- arm-swing energy (both hands moving up/down relative to the body)
-  const lv = Math.abs(inp.left.rvel.y) + 0.35 * Math.hypot(inp.left.rvel.x, inp.left.rvel.z);
-  const rv = Math.abs(inp.right.rvel.y) + 0.35 * Math.hypot(inp.right.rvel.x, inp.right.rvel.z);
-  const both = inp.left.connected && inp.right.connected ? Math.min(lv, rv) : 0;
-  P.swingEnergy += (Math.min(3, both) - P.swingEnergy) * (1 - Math.exp(-dt / 0.3));
+  // [perf] a natural run swings the arms forward/back; the old test counted almost only up/down movement and needed both hands fast in the
+  // very same instant. Now: average speed of each hand in any direction, both hands have to take part.
+  const ek = 1 - Math.exp(-dt / 0.35), on = inp.left.connected && inp.right.connected;
+  armL += ((on ? Math.min(3, inp.left.rvel.length()) : 0) - armL) * ek; armR += ((on ? Math.min(3, inp.right.rvel.length()) : 0) - armR) * ek;
+  const weak = Math.min(armL, armR), avg = (armL + armR) / 2; P.swingEnergy = avg;
+  const hard = game.combat?.gripped ? 2 : 1;   // both hands on one weapon: a sword swing is not a run
+  if (weak > 0.28 * hard && avg > 0.5 * hard) runT = 0.45; else if (runT > 0 && weak > 0.18 * hard && avg > 0.36 * hard) runT = 0.45; else runT -= dt;
   // --- move (left stick, head-relative)
   const mx = uiBusy ? 0 : inp.left.stick.x, my = uiBusy ? 0 : inp.left.stick.y;
   const mag = Math.min(1, Math.hypot(mx, my));
   P.moving = mag > 0.05;
-  const wantSprint = P.moving && mag > 0.3 && P.swingEnergy > 0.75;
+  const wantSprint = P.moving && mag > 0.3 && runT > 0;
   P.sprint += ((wantSprint ? 1 : 0) - P.sprint) * (1 - Math.exp(-dt * (wantSprint ? 5 : 3)));
   P.sprinting = P.sprint > 0.5;
   const spdMult = game.skills?.speedMult?.() ?? 1;

@@ -39,9 +39,28 @@ import { VIEW, indexLod, staticCasters } from './lod.js';   // [final]
 //  * automatic quality: only in VR, if frames keep taking too long (see autoQuality). Never touches the player's saved setting.
 //  * warm(): called behind the loading fade; builds this floor's creatures and draws everything once so nothing compiles or uploads mid-play.
 
+// [perf] three r160's "PCF" shadow reads the packed shadow map 17 times for EVERY lit pixel (and compares by hand). Same softness with
+// 4 reads: the graphics chip compares and blends 2x2 texels per read itself (sampler2DShadow on the shadow pass's own depth buffer).
+{
+  const C = THREE.ShaderChunk, sig = 'uniform sampler2D directionalShadowMap[ NUM_DIR_LIGHT_SHADOWS ];';
+  if (C.shadowmap_pars_fragment.includes(sig)) {
+    C.shadowmap_pars_fragment = C.shadowmap_pars_fragment.replace(sig, `uniform highp sampler2DShadow directionalShadowMap[ NUM_DIR_LIGHT_SHADOWS ];
+float sunShadow( highp sampler2DShadow m, vec2 size, float bias, float r, vec4 c ) {
+  if ( c.x < 0.0 || c.x > 1.0 || c.y < 0.0 || c.y > 1.0 || c.z > 1.0 ) return 1.0;
+  float z = c.z + bias; vec2 d = vec2( 0.62 * r ) / size;
+  return 0.25 * ( texture( m, vec3( c.x - d.x, c.y - d.y * 0.4, z ) ) + texture( m, vec3( c.x + d.x * 0.4, c.y - d.y, z ) ) + texture( m, vec3( c.x + d.x, c.y + d.y * 0.4, z ) ) + texture( m, vec3( c.x - d.x * 0.4, c.y + d.y, z ) ) );
+}`);
+    for (const k of ['lights_fragment_begin', 'shadowmask_pars_fragment']) C[k] = C[k].replace('getShadow( directionalShadowMap[ i ]', 'sunShadow( directionalShadowMap[ i ]');
+  }
+}
+// [perf] rough, non-metal surfaces (creatures, cloth, stone, wood): the blurry "reflection" is the ambient light that was just read, so don't read it twice more
+THREE.ShaderChunk.lights_fragment_maps = THREE.ShaderChunk.lights_fragment_maps.replace('radiance += getIBLRadiance( geometryViewDir, geometryNormal, material.roughness );', `if ( material.roughness > 0.72 && metalnessFactor < 0.2 ) radiance += iblIrradiance * RECIPROCAL_PI; else radiance += getIBLRadiance( geometryViewDir, geometryNormal, material.roughness );`);
+// [perf] creatures, instanced props and plain meshes each get their own shadow material. They shared one, so three had to work out which shader it
+// needs again for every single monster part, every frame (the more monsters, the worse)
+const depthSkin = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking }), depthInst = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking });
 const SHADOW_LAYER = 10;          // proxies live here: rendered only by the shadow camera
 let HALF = 22;                    // [final] automatic quality may lower it. shadow frustum half size (m) -> 2.1 cm texels at 2048
-const MAP_HIGH = 2048;
+const MAP_HIGH = 1536;             // [perf] was 2048: the new blended reads are smooth enough at 2.9 cm texels, 44% fewer pixels to draw every frame
 const SUN_DIST = 70;              // light distance from the shadow centre along the sun direction
 const PROXY_R = 30;               // near-set radius around the shadow centre
 const PROXY_CAP = 160;            // max instances per proxy
@@ -97,7 +116,8 @@ export function init(game) {
     shadowSkins();   // [final]
     const had = cam.layers.isEnabled(SHADOW_LAYER);
     if (!had) cam.layers.enable(SHADOW_LAYER);
-    try { origRender.call(this, lights, sc, cam); } finally { viewSkins(); if (!had) cam.layers.disable(SHADOW_LAYER); }
+    const sh = sun?.shadow; if (sh) { if (!sh.map) makeShadowMap(sh); sh.map.texture = sh.map._col; }   // [perf]
+    try { origRender.call(this, lights, sc, cam); } finally { if (sh?.map?.depthTexture) sh.map.texture = sh.map.depthTexture; /* lit materials read the depth buffer */ viewSkins(); if (!had) cam.layers.disable(SHADOW_LAYER); }
   };
   // [polish] one persistent fill light (shadowless): constant light count across areas, intensity/colour per MOOD
   fill = new THREE.DirectionalLight(0x8899cc, 0); fill.name = 'gfxFill'; fill.castShadow = false;
@@ -110,6 +130,13 @@ export function init(game) {
   return api;
 }
 
+// [perf] shadow target with a depth texture the shaders can compare against
+function makeShadowMap(sh) {
+  const w = sh.mapSize.x, h = sh.mapSize.y, rt = new THREE.WebGLRenderTarget(w, h, { minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter, generateMipmaps: false });
+  const d = new THREE.DepthTexture(w, h, THREE.UnsignedIntType); d.compareFunction = THREE.LessEqualCompare; d.minFilter = d.magFilter = THREE.LinearFilter;
+  rt.depthTexture = d; rt.texture.name = 'sunShadow'; rt._col = rt.texture; sh.map = rt; sh.camera.updateProjectionMatrix();
+}
+function dropShadowMap(sh) { if (!sh?.map) return; if (sh.map._col) sh.map.texture = sh.map._col; sh.map.depthTexture?.dispose(); sh.map.dispose(); sh.map = null; }
 function wantQuality() { return G?.state?.settings?.gfx === 'fast' ? 'fast' : 'high'; }
 
 function setQuality(q) {
@@ -118,7 +145,7 @@ function setQuality(q) {
   renderer.shadowMap.enabled = true;
   if (sun) {
     sun.castShadow = true;
-    if (sun.shadow.mapSize.x !== size) { sun.shadow.mapSize.set(size, size); sun.shadow.map?.dispose(); sun.shadow.map = null; }
+    if (sun.shadow.mapSize.x !== size) { sun.shadow.mapSize.set(size, size); dropShadowMap(sun.shadow); sun.shadow.needsUpdate = true; }
   }
   for (const p of proxies) p.proxy.visible = p.proxy.count > 0;
   applyMood();
@@ -144,7 +171,7 @@ function findLights() {
   if (sunDir.lengthSq() < 1e-6) sunDir.set(0.5, 0.7, -0.5);
   sunDir.normalize();
   if (sunDir.y < 0.12) { sunDir.y = 0.12; sunDir.normalize(); }   // keep shadows from stretching to infinity
-  if (old && old !== sun) old.dispose();   // [final] its shadow map (16 MB) stayed in graphics memory after every trip
+  if (old && old !== sun) { dropShadowMap(old.shadow); old.dispose(); }   // [final] its shadow map (16 MB) stayed in graphics memory after every trip
   baseSun = sun.intensity; baseHemi = hemi ? hemi.intensity : 0;
 
   const sh = sun.shadow;
@@ -195,8 +222,10 @@ function inScene(o) { let p = o; while (p.parent) p = p.parent; return p === sce
 function classify(o, isStatic) {
   o.userData._gfxV = version;
   if (!o.isMesh) return;
-  if (o.isSkinnedMesh) addSkin(o);   // [final]
+  if (o.isSkinnedMesh) { addSkin(o); if (!o.customDepthMaterial && !(firstMat(o)?.alphaTest > 0)) o.customDepthMaterial = depthSkin; }   // [final]
   const ud = o.userData, mat = firstMat(o);
+  if (o.isInstancedMesh && !o.customDepthMaterial && !(mat?.alphaTest > 0)) o.customDepthMaterial = depthInst;   // [perf]
+  if (!isStatic && !o.renderOrder && isLit(mat) && !mat.transparent) o.renderOrder = -1;   // [perf] hands, weapon and creatures first: what they cover is not shaded
   const lit = isLit(mat);
   let receive = lit, cast = lit && !(mat.transparent && !(mat.alphaTest > 0));
   if (lit && mat.colorWrite === false) cast = receive = false;
@@ -252,7 +281,7 @@ function makeProxy(src) {
     const proxy = new THREE.InstancedMesh(geo, src.material, PROXY_CAP);
     proxy.userData._gfxProxy = true; proxy.userData._gfxV = version;
     proxy.layers.set(SHADOW_LAYER);
-    proxy.castShadow = true; proxy.receiveShadow = false;
+    proxy.castShadow = true; proxy.receiveShadow = false; if (!(mat.alphaTest > 0)) proxy.customDepthMaterial = depthInst;
     proxy.frustumCulled = false;
     proxy.count = 0; proxy.visible = false;
     proxy.matrixAutoUpdate = false;   // identity: instance matrices are written in world space
@@ -351,6 +380,12 @@ function restoreSkins() { for (let i = 0; i < skins.length; i++) { const s = ski
 const _c0 = new THREE.Vector3();
 
 /* ---------------- [final] automatic quality (VR only) ---------------- */
+// [perf] + picture resolution per level (asks the headset for a smaller viewport; ignored where unsupported)
+const RES = [1, 0.88, 0.78]; let resNow = 1;
+function applyRes() {
+  if (resNow === RES[level]) return;
+  try { const f = renderer.xr.getFrame?.(), pose = f?.getViewerPose(renderer.xr.getReferenceSpace()); if (!pose) return; for (const v of pose.views) v.requestViewportScale?.(RES[level]); resNow = RES[level]; } catch (e) { resNow = RES[level]; }
+}
 // level 0 = as set by the player; 1 = nearer LOD/grass + 1024 shadow map over a smaller area; 2 = nearer still + shadows every 2nd frame.
 // Down after ~4 s of missed frames. Up again only after a long calm time, and that time doubles whenever going up turned out too much.
 let level = 0, aT = 0, aN = 0, aSum = 0, calm = 0, needCalm = 60, lastUp = -1e9, slow = 0;
@@ -362,6 +397,7 @@ function setLevel(n) {
 function resetAuto() { aT = 0; aN = 0; aSum = 0; }
 function autoQuality() {
   const ses = renderer.xr.isPresenting ? renderer.xr.getSession() : null, now = performance.now(), d = now - aT; aT = now;
+  if (ses) applyRes(); else resNow = 1;   // [perf]
   if (!ses || G.loading || ses.visibilityState !== 'visible' || d > 250) { aN = 0; aSum = 0; return; }   // menus, loading and pauses don't count
   aN++; aSum += d; if (aSum < 2000) return;
   const avg = aSum / aN, budget = 1000 / (ses.frameRate || 72); aN = 0; aSum = 0;
@@ -396,8 +432,9 @@ async function warm() {
     // three's shadow pass picks its shader variant from the light count of the frame before: first a frame with nothing but the lights
     const mask = G.camera.layers.mask, L = []; scene.traverse((o) => { if (o.isLight) { L.push(o); o.layers.enable(31); } });
     G.camera.layers.set(31); renderer.render(scene, G.camera); G.camera.layers.mask = mask; for (const o of L) o.layers.disable(31);
-    if (sun) sun.shadow.needsUpdate = true;
-    renderer.render(scene, G.camera);
+    // [perf] twice: the shadow pass shares one material, and the first creature in it kept the previous area's shader until the first fight, which then
+    // had to build one mid-swing (a freeze)
+    for (let i = 0; i < 2; i++) { if (sun) sun.shadow.needsUpdate = true; renderer.render(scene, G.camera); }
     for (const p of renderer.info.programs) if (!p._kept && p.type !== 'ShaderMaterial') {   /* (their keys are renumbered every time) */ p._kept = true; p.usedTimes++; }   // never thrown away: the next visit to an area compiles nothing
   } catch (e) { console.warn('[gfx.warm]', e); }
   finally {

@@ -404,7 +404,7 @@ function buildTerrain({ size = 200, res = 128, cx = 0, cz = 0, heightFn, splatFn
   TER.hTex = dt; TER.hInfo = new THREE.Vector4(TER.x0, TER.z0, step, W);
   (world._disposables ||= []).push(dt);
   terrainLod(mesh, res, TER.x0, TER.z0, step);   // [final] full grid near the player, half grid far away
-  world._terrain = mesh;
+  world._terrain = mesh; mesh.renderOrder = 1;   // [perf] the priciest surface goes after everything standing on it: hidden ground is never shaded
   return mesh;
 }
 const TIME = { value: 0 };
@@ -437,24 +437,24 @@ vec3 TW; float SIDE; float VAR; vec3 GN;
 const mat2 ROT = mat2(0.7986, 0.6018, -0.6018, 0.7986);
 vec3 tcol(sampler2D t, float s, float allowVar) {
   vec2 uy = vec2(vWP.x, -vWP.z) * s;
-  vec3 c = texture2D(t, uy).rgb;
-  ${fast ? '' : `vec3 c2 = texture2D(t, ROT * uy * 0.613 + vec2(0.37, 0.71)).rgb;            // anti-tiling variant
-  c = mix(c, c2, allowVar * smoothstep(0.44, 0.56, VAR + (lum(c2) - lum(c)) * 0.5));`}
-  ${fast ? '' : `if (SIDE > 0.0) {
-    vec3 cx = texture2D(t, vec2(-sign(GN.x) * vWP.z, vWP.y) * s).rgb, cz = texture2D(t, vec2(sign(GN.z) * vWP.x, vWP.y) * s).rgb;
-    c = c * TW.y + cx * TW.x + cz * TW.z;
-  }`}
+  ${fast ? 'vec3 c = texture2D(t, uy).rgb;' : `vec3 c = vec3(0.0), c2;   // [perf] only the reads that can show up in the result: same picture, about half the work
+  if (TW.y > 0.0) {
+    float V = VAR * allowVar;
+    if (V < 0.68) c = texture2D(t, uy).rgb;
+    if (V > 0.32) { c2 = texture2D(t, ROT * uy * 0.613 + vec2(0.37, 0.71)).rgb;            // anti-tiling variant
+      c = V < 0.68 ? mix(c, c2, smoothstep(0.44, 0.56, V + (lum(c2) - lum(c)) * 0.5)) : c2; }
+    c *= TW.y;
+  }
+  if (TW.x > 0.0) c += texture2D(t, vec2(-sign(GN.x) * vWP.z, vWP.y) * s).rgb * TW.x;
+  if (TW.z > 0.0) c += texture2D(t, vec2(sign(GN.z) * vWP.x, vWP.y) * s).rgb * TW.z;`}
   return c;
 }
 vec3 tnrm(sampler2D t, float s) {   // world-space perturbation (tangent offsets), added to the geometric normal
   vec2 uy = vec2(vWP.x, -vWP.z) * s;
-  vec2 n = texture2D(t, uy).xy * 2.0 - 1.0;
-  vec3 o = (vec3(1.0, 0.0, 0.0) * n.x + vec3(0.0, 0.0, -1.0) * n.y) * TW.y;
-  if (SIDE > 0.0) {
-    float sx = sign(GN.x), sz = sign(GN.z);
-    vec2 nx = texture2D(t, vec2(-sx * vWP.z, vWP.y) * s).xy * 2.0 - 1.0, nz = texture2D(t, vec2(sz * vWP.x, vWP.y) * s).xy * 2.0 - 1.0;
-    o += (vec3(0.0, 0.0, -sx) * nx.x + vec3(0.0, 1.0, 0.0) * nx.y) * TW.x + (vec3(sz, 0.0, 0.0) * nz.x + vec3(0.0, 1.0, 0.0) * nz.y) * TW.z;
-  }
+  vec3 o = vec3(0.0);
+  if (TW.y > 0.0) { vec2 n = texture2D(t, uy).xy * 2.0 - 1.0; o = vec3(n.x, 0.0, -n.y) * TW.y; }
+  if (TW.x > 0.0) { float sx = sign(GN.x); vec2 n = texture2D(t, vec2(-sx * vWP.z, vWP.y) * s).xy * 2.0 - 1.0; o += vec3(0.0, n.y, -sx * n.x) * TW.x; }
+  if (TW.z > 0.0) { float sz = sign(GN.z); vec2 n = texture2D(t, vec2(sz * vWP.x, vWP.y) * s).xy * 2.0 - 1.0; o += vec3(sz * n.x, n.y, 0.0) * TW.z; }
   return o;
 }`)
       .replace('#include <map_fragment>', `
@@ -464,22 +464,25 @@ ${fast ? 'TW = vec3(0.0, 1.0, 0.0); SIDE = 0.0; VAR = 0.0;' : `vec3 FN = normali
 vec3 an = abs(normalize(mix(GN, FN, 0.75)));   // projection weights follow the actual (faceted) slope: smoothed vertex normals at cliff lips picked the wrong axis -> streaks
 TW = pow(an, vec3(6.0)); TW /= (TW.x + TW.y + TW.z);
 SIDE = step(TW.y, 0.985);          // only pay for the side projections where the top-down one would stretch
-if (SIDE < 0.5) TW = vec3(0.0, 1.0, 0.0);
+if (SIDE < 0.5) TW = vec3(0.0, 1.0, 0.0); else { TW = max(TW - 0.03, 0.0); TW /= (TW.x + TW.y + TW.z); }   // [perf] drop projections that hardly count
 vec4 MA = texture2D(tM, P * 0.031); VAR = MA.g;`}
+vec4 on = step(0.003, vSplat);
+${fast ? '' : `// [polish] per-pixel jitter of the layer weights: transitions follow irregular organic outlines instead of the 1.5 m terrain grid.
+// [perf] worked out BEFORE reading the ground textures: a layer that cannot win here is not read at all
+vec4 jit = vec4(0.0);
+if (on.x + on.y + on.z + on.w > 1.5) { vec3 j1 = texture2D(tM, P*0.19).rgb - 0.5, j2 = texture2D(tM, P*0.83).gbr - 0.5;
+  jit = (vec4(j1, -j1.g) + vec4(j2, -j2.z) * 0.6 + vec4(0.0, 0.0, 0.031, -0.672)) * 1.1;   // (constants: keeps each layer's average share)
+  vec4 pre = mix(vec4(-9.0), vSplat * 1.6 + jit, on);
+  on *= step(max(max(pre.x, pre.y), max(pre.z, pre.w)) - 0.66, pre); }`}
 vec3 cA = vec3(0.0), cB = vec3(0.0), cC = vec3(0.0), cD = vec3(0.0);
-if (vSplat.x > 0.003) cA = tcol(tA, sc.x, 1.0);
-if (vSplat.y > 0.003) cB = tcol(tB, sc.y, 1.0);
-if (vSplat.z > 0.003) cC = tcol(tC, sc.z, 1.0);
-if (vSplat.w > 0.003) cD = tcol(tD, sc.w, ${emissive ? '0.0' : '1.0'});
+if (on.x > 0.0) cA = tcol(tA, sc.x, 1.0);
+if (on.y > 0.0) cB = tcol(tB, sc.y, 1.0);
+if (on.z > 0.0) cC = tcol(tC, sc.z, 1.0);
+if (on.w > 0.0) cD = tcol(tD, sc.w, ${emissive ? '0.0' : '1.0'});
 // height blend: the layer whose (weight + texture height) is highest wins with a short, crisp transition (no 50/50 grey mush)
-vec4 hh = vSplat * 1.6 + vec4(lum(cA), lum(cB), lum(cC), lum(cD)) * 0.9 * step(0.003, vSplat);
-${fast ? '' : `// [polish] per-pixel jitter of the layer weights: transitions (cobble->dirt->grass, path edges) follow irregular organic
-// outlines instead of the 1.5 m terrain grid (no straight/staircase seams), still crisp because the height blend decides
-{ vec3 j1 = texture2D(tM, P*0.19).rgb - 0.5, j2 = texture2D(tM, P*0.83).gbr - 0.5;   // [final] 2 texture reads instead of 4
-  vec4 jit = vec4(j1, -j1.g) + vec4(j2, -j2.z) * 0.6 + vec4(0.0, 0.0, 0.031, -0.672);   // (constants: keeps each layer's average share)
-  hh += jit * 1.1 * step(0.003, vSplat); }`}
+vec4 hh = mix(vec4(-9.0), vSplat * 1.6 + vec4(lum(cA), lum(cB), lum(cC), lum(cD)) * 0.9${fast ? '' : ' + jit'}, on);
 float hm = max(max(hh.x, hh.y), max(hh.z, hh.w)) - 0.16;
-vec4 w = max(hh - hm, 0.0) * step(0.003, vSplat);
+vec4 w = max(hh - hm, 0.0) * on;
 w /= max(w.x + w.y + w.z + w.w, 1e-4);
 vec3 tc = cA*tints[0]*w.x + cB*tints[1]*w.y + cC*tints[2]*w.z + cD*tints[3]*w.w;
 vec3 mac = texture2D(tM, P*0.0085).rgb; float mac2 = ${fast ? 'texture2D(tM, P*0.043).b' : 'MA.b'};
@@ -487,7 +490,7 @@ tc *= (0.86 + 0.28*mac.r) * (0.95 + 0.1*mac2);
 tc = mix(tc, tc*vec3(1.06, 1.0, 0.88), (mac.g - 0.5) * 0.5);
 diffuseColor.rgb *= tc * mix(1.0, vAO, 0.75);`)
       .replace('#include <normal_fragment_maps>', fast ? '' : `{
-  vec3 o = vec3(0.0); float nk = 1.0 - smoothstep(30.0, 44.0, length(vViewPosition));   // [final] bumps are sub-pixel further away: skip the reads
+  vec3 o = vec3(0.0); float nk = 1.0 - smoothstep(24.0, 34.0, length(vViewPosition));   // [final] bumps are sub-pixel further away: skip the reads
   if (nk > 0.0) { vec4 wn = max(w - 0.05, 0.0) * 1.05 * nk;
   if (wn.x > 0.0) o += tnrm(nA, sc.x) * wn.x;
   if (wn.y > 0.0) o += tnrm(nB, sc.y) * wn.y;
@@ -501,7 +504,7 @@ diffuseColor.rgb *= tc * mix(1.0, vAO, 0.75);`)
       return `{ float e = texture2D(tE, P*sc.w).r; totalEmissiveRadiance += eCol * e * w.w * (0.75 + 0.25*sin(time*1.7 + vWP.x*0.21 + vWP.z*0.17)); }`;
     }
   };
-  m.customProgramCacheKey = () => 'terrain4' + (fast ? 'f' : 'h') + (emissive ? 'e' : '');
+  m.customProgramCacheKey = () => 'terrain5' + (fast ? 'f' : 'h') + (emissive ? 'e' : '');
   return m;
 }
 // ------------------------------------------------------------------ sky, env, fog, lights, particles

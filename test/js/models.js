@@ -201,7 +201,7 @@ const METALS = {
 // [tex] every character/weapon map: anisotropy = renderer max (<=16), trilinear mipmaps (no blurry smear at grazing angles)
 function maxAniso() { try { return Math.min(/Android|Quest|Oculus/i.test(navigator.userAgent) ? 4 : 16, G?.renderer?.capabilities?.getMaxAnisotropy?.() || 8); } catch (e) { return 8; } }
 function ctex(name, opts) {
-  const t = tex(name, opts), a = maxAniso();
+  const t = tex(name, opts), a = t.colorSpace === THREE.SRGBColorSpace ? maxAniso() : 1;
   if (t.anisotropy !== a) { t.anisotropy = a; t.minFilter = THREE.LinearMipmapLinearFilter; t.generateMipmaps = true; if (t.image) t.needsUpdate = true; }
   return t;
 }
@@ -692,8 +692,9 @@ vec3 detBump(vec3 pos, vec3 n, float h, float k) {
     vec3 tw = pow(abs(normalize(vObjN)), vec3(12.0)); tw = max(tw - 0.02 * (tw.x + tw.y + tw.z), 0.0); tw /= (tw.x + tw.y + tw.z + 1e-5);
     vec3 s = vec3(0.0), s2 = vec3(0.0);
     float wa = vSA.x + vSA.y + vSA.z, wb = vSC.x + vSC.y + vSC.z;
-    if (wa > 0.0) s = texture2D(detMap, vObjP.zy).rgb * tw.x + texture2D(detMap, vObjP.xz).rgb * tw.y + texture2D(detMap, vObjP.xy).rgb * tw.z;
-    if (wb > 0.0) s2 = texture2D(detMap2, vObjP.zy).rgb * tw.x + texture2D(detMap2, vObjP.xz).rgb * tw.y + texture2D(detMap2, vObjP.xy).rgb * tw.z;
+    if (tw.x > 0.0) { if (wa > 0.0) s += texture2D(detMap, vObjP.zy).rgb * tw.x; if (wb > 0.0) s2 += texture2D(detMap2, vObjP.zy).rgb * tw.x; }   // [perf] mostly one side counts: read just that one
+    if (tw.y > 0.0) { if (wa > 0.0) s += texture2D(detMap, vObjP.xz).rgb * tw.y; if (wb > 0.0) s2 += texture2D(detMap2, vObjP.xz).rgb * tw.y; }
+    if (tw.z > 0.0) { if (wa > 0.0) s += texture2D(detMap, vObjP.xy).rgb * tw.z; if (wb > 0.0) s2 += texture2D(detMap2, vObjP.xy).rgb * tw.z; }
     detH = (dot(s, vSA.xyz) + dot(s2, vSC)) / max(0.001, wa + wb);
     diffuseColor.rgb *= clamp(1.0 + vSB.y * (detH - 0.5) * 2.0, 0.25, 1.6);
   }`)
@@ -705,7 +706,7 @@ vec3 detBump(vec3 pos, vec3 n, float h, float k) {
   float glowK = vSB.w > 0.5 ? (0.12 + 1.9 * smoothstep(0.25, 0.85, 1.0 - detH)) : 1.0;   // lava: crust cells dark, cracks bright
   totalEmissiveRadiance += vColor.rgb * min(vGlow, 0.8 + 0.12 * vGlow) * glowK;   // [final] soft ceiling: eyes and cores keep their colour instead of burning out to white`);
   };
-  m.customProgramCacheKey = () => 'ss27creature4';
+  m.customProgramCacheKey = () => 'ss27creature5';
   return m;
 }
 function shadowFlags(o, cast = true, recv = true) { o.castShadow = cast; o.receiveShadow = recv; o.userData.castShadow = cast; o.userData.receiveShadow = recv; }

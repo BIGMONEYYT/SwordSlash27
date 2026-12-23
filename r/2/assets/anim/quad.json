@@ -1,0 +1,57 @@
+{
+ "clips": {
+  "idle": {
+   "loop": true,
+   "duration": 3.3333
+  },
+  "idle2": {
+   "loop": true,
+   "duration": 3.3333
+  },
+  "eat": {
+   "loop": true,
+   "duration": 2.5
+  },
+  "walk": {
+   "loop": true,
+   "duration": 1.0417,
+   "speed": 1.847
+  },
+  "run": {
+   "loop": true,
+   "duration": 0.5417,
+   "speed": 5.345
+  },
+  "jump": {
+   "loop": false,
+   "duration": 0.9167
+  },
+  "attack": {
+   "loop": false,
+   "duration": 1.3333,
+   "contact": 0.367
+  },
+  "headbutt": {
+   "loop": false,
+   "duration": 0.7917,
+   "contact": 0.396
+  },
+  "hit_l": {
+   "loop": false,
+   "duration": 0.6667
+  },
+  "hit_r": {
+   "loop": false,
+   "duration": 0.6667
+  },
+  "die": {
+   "loop": false,
+   "duration": 1.0417
+  },
+  "swipe": {
+   "loop": false,
+   "duration": 1.6,
+   "contact": 0.72
+  }
+ }
+}
