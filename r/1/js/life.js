@@ -44,14 +44,17 @@ const SPEC = {
 export async function init(g) {
   game = g; THREE = g.THREE; V3 = THREE.Vector3; _p = new V3(); _q = new V3(); _head = new V3();
   try { animalsMod = await import('./animals.js'); } catch (e) { console.info('[life] no animals.js:', e?.message || e); }
-  game.on('areaChanged', (e) => { onArea(e.area).catch((err) => console.warn('[life]', err)); });
+  game.on('areaChanged', (e) => { arriving = onArea(e.area).catch((err) => console.warn('[life]', err)); });
   return api;
 }
 const api = {
   get actors() { return actors; }, get people() { return actors.filter((a) => a.type === 'person'); }, get animals() { return actors.filter((a) => a.type === 'animal'); },
-  get spar() { return spar; }, clear, update, RUN_LOOP, NODES, EDGES,
+  get spar() { return spar; }, clear, update, flush, RUN_LOOP, NODES, EDGES,
 };
 export default api;
+let arriving = null;
+/** [final] build everybody now (behind the loading fade) instead of one per frame while the player is already walking */
+async function flush() { await arriving; while (queue.length) { const f = queue.shift(); try { f(); } catch (e) { console.warn('[life] build failed:', e); } await new Promise((r) => setTimeout(r, 0)); } }
 
 function clear() {
   for (const a of actors) { a.root.removeFromParent(); try { a.model.dispose?.(); } catch (e) { /* ignore */ } }

@@ -37,6 +37,29 @@ const CHANNEL = /\/test(\/|$)/.test(location.pathname) ? 'ss27rpg-test' : 'ss27r
 function roomPrefix() { return gameMode === 'pvp' ? CHANNEL + '-pvp' : CHANNEL; }
 function modeTag() { return gameMode === 'pvp' ? 'PvP · ' : ''; }
 
+// [final] player safety: hide a player (remembered by their install id, not their name). Hidden = not drawn, no name tag, their
+// blade doesn't touch me, no PvP either way, and their party / trade / duel requests are declined for me.
+const hidden = new Map(); let myUid = '';
+const skey = (k) => { const s = new URLSearchParams(location.search).get('save'); return 'ss27rpg-' + k + (s ? '-' + s : ''); };
+function loadSafety() {
+  try { myUid = localStorage.getItem(skey('uid')) || ''; if (!/^[a-z0-9]{12,40}$/.test(myUid)) { const a = new Uint32Array(4); crypto.getRandomValues(a); myUid = [...a].map((v) => v.toString(36).padStart(7, '0')).join(''); localStorage.setItem(skey('uid'), myUid); } } catch (_) { /* no storage: hiding lasts for this session */ }
+  try { for (const [u, n] of JSON.parse(localStorage.getItem(skey('hidden')) || '[]')) if (typeof u === 'string') hidden.set(u, String(n || 'Player').slice(0, 16)); } catch (_) { /* ignore */ }
+}
+function saveHidden() { try { localStorage.setItem(skey('hidden'), JSON.stringify([...hidden].slice(-200))); } catch (_) { /* ignore */ } }
+function hideKey(r) { return r.uid || 'p:' + r.pid; }
+function isHidden(pid) { const r = remotes.get(pid); return !!r && hidden.has(hideKey(r)); }
+function hidePlayer(pid, on = true) {
+  const r = remotes.get(pid); if (!r) return false;
+  if (!on) { hidden.delete(hideKey(r)); saveHidden(); emit('net:players', {}); return true; }
+  hidden.set(hideKey(r), r.name); saveHidden();
+  if (trade?.with.pid === pid) tradeCancel(true);
+  if (duel?.opp === pid) { sendTo(pid, { t: 'du', op: 'yield' }); endDuel(null, 'left'); }
+  if (party?.members.includes(pid)) { if (party.leader === selfPid) removeMember(pid); else leaveParty(); }
+  for (const [rid, q] of incomingReq) if (q.from.pid === pid) { incomingReq.delete(rid); emit('net:requestClosed', { id: rid }); }
+  emit('net:players', {}); return true;
+}
+function unhideAll() { hidden.clear(); saveHidden(); emit('net:players', {}); }
+
 const netLog = [];
 function log(...a) { netLog.push((performance.now() / 1000).toFixed(1) + ' ' + a.join(' ')); if (netLog.length > 60) netLog.shift(); }
 function emit(evt, data) { (origEmit || game.emit)?.call(game, evt, data); }
@@ -44,7 +67,7 @@ function toast(text, kind) { emit('toast', { text, kind }); }
 function me() { return game.state || {}; }
 function myInfo() {
   const eco = game.economy; const w = eco?.equipped?.('weapon'), a = eco?.equipped?.('armor');
-  return { t: 'info', name: me().name || 'Player', level: me().level || 1, weapon: w?.id || null, wupg: w?.upg || 0, armor: a?.id || null, area, partyId: party?.id || null, inDuel: !!duel, mode: gameMode, dom: me().settings?.dominant === 'left' ? 'left' : 'right' };
+  return { t: 'info', name: me().name || 'Player', level: me().level || 1, weapon: w?.id || null, wupg: w?.upg || 0, armor: a?.id || null, area, partyId: party?.id || null, inDuel: !!duel, mode: gameMode, u: myUid || undefined, dom: me().settings?.dominant === 'left' ? 'left' : 'right' };
 }
 function setStatus(o) { Object.assign(status, o); status.peers = remotes.size; emit('net:status', status); }
 function areaName(a) { return AREA_NAMES[a] || game.data?.FLOORS?.find((f) => f.id === a)?.name || a; }
@@ -475,16 +498,19 @@ function bcRoom(areaId, info) {
 }
 
 /* ======================= room lifecycle ======================= */
+function noNet() { return navigator.onLine === false ? 'No internet — playing solo' : ''; }   // [final]
+const SOLO = 'Playing solo — retrying…'; let joinFails = 0;   // [final]
 async function joinArea(areaId) {
   if (mode === 'off' || !areaId) return;
-  leaveRoom(); area = areaId; const seq = ++joinSeq; joining = true;
-  setStatus({ connected: false, text: 'Connecting…', room: '', roomLabel: '' }); emitRoom();
+  leaveRoom(); area = areaId; rewarded.clear(); const seq = ++joinSeq; joining = true;
+  setStatus({ connected: false, text: noNet() || (joinFails ? SOLO : 'Connecting…'), room: '', roomLabel: '' }); emitRoom();
+  setTimeout(() => { if (seq === joinSeq && !room) { joinFails++; setStatus({ text: noNet() || SOLO }); emitRoom(); } }, 6000);   // [final] say so instead of "Connecting…" forever
   let R = null; const t0 = now();
   try { R = mode === 'bc' ? await joinBC(areaId, seq) : await joinPeerRoom(areaId, seq); } catch (err) { console.warn('[net] join failed', err); }
   if (seq !== joinSeq) { R?.close?.(); return; }
   joining = false;
   if (!R || R.full) {
-    setStatus({ connected: false, text: R?.full ? 'Private room is full' : 'Offline — retrying…' }); emitRoom();
+    setStatus({ connected: false, text: R?.full ? 'Private room is full' : noNet() || SOLO }); emitRoom(); joinFails++;
     setTimeout(() => { if (seq === joinSeq && !room) joinArea(areaId); }, R?.full ? 6000 : 3000); return;
   }
   log('join', R.label, 'host=' + R.isHost, Math.round(now() - t0) + 'ms'); status.joinMs = Math.round(now() - t0);
@@ -504,7 +530,7 @@ function attachRoom(R, areaId) {
     if (N) { status.migrateMs = Math.round(now() - t0); log('migrate ok', status.migrateMs + 'ms'); attachRoom(N, areaId); } else joinArea(areaId);
   };
   applyAuthority();
-  setStatus({ connected: true, room: R.label, roomLabel: R.label, isHost: R.isHost, text: 'Online', code: R.code || null }); emitRoom();
+  joinFails = 0; setStatus({ connected: true, room: R.label, roomLabel: R.label, isHost: R.isHost, text: 'Online', code: R.code || null }); emitRoom();
   send(myInfo());
 }
 function leaveRoom() {
@@ -642,7 +668,7 @@ function onMsg(m) {
   switch (m.t) {
     case 'info': {
       if ((m.mode || 'normal') !== gameMode) { dropRemote(pid); return; }   // [u3] other game mode
-      r.mode = m.mode || 'normal';
+      r.mode = m.mode || 'normal'; if (typeof m.u === 'string') r.uid = m.u.slice(0, 40);
       const dom = m.dom === 'left' ? 'left' : 'right';
       const changedLook = r.armor !== m.armor || r.weapon !== m.weapon || r.wupg !== (m.wupg | 0) || r.dom !== dom;
       Object.assign(r, { name: String(m.name || 'Player').slice(0, 16), level: m.level | 0 || 1, weapon: m.weapon, wupg: m.wupg | 0, armor: m.armor, area: m.area, partyId: m.partyId || null, inDuel: !!m.inDuel, dom });
@@ -673,7 +699,7 @@ function onMsg(m) {
     case 'dmg': if (room?.isHost) { try { game.enemies?.damage?.(m.id, +m.amt || 0, { from: pid, crit: !!m.crit, part: m.part }); } catch (err) { console.warn('[net] dmg', err); } } break;
     case 'kill': onSharedKill(m.d); break;
     case 'eh': emit('net:enemyHit', { damage: +m.dmg || 0, enemyId: m.eid }); break;
-    case 'clash': { const p = m.p ? _seg.c2.set(m.p.x, m.p.y, m.p.z) : null; if (p) { try { game.combat?.sparks?.(p, 16, 0xffd27a, 3); } catch (_) {} game.audio?.play?.('clang', { pos: p }); } game.input?.haptic?.(domHand(), 0.7, 60); emit('net:clash', { from: pid, pos: p }); break; }
+    case 'clash': { if (isHidden(pid)) break; const p = m.p ? _seg.c2.set(m.p.x, m.p.y, m.p.z) : null; if (p) { try { game.combat?.sparks?.(p, 16, 0xffd27a, 3); } catch (_) {} game.audio?.play?.('clang', { pos: p }); } game.input?.haptic?.(domHand(), 0.7, 60); emit('net:clash', { from: pid, pos: p }); break; }
     case 'req': onRequest(pid, r, m); break;
     case 'resp': onResponse(pid, r, m); break;
     case 'party': onParty(pid, m); break;
@@ -693,6 +719,7 @@ function onMsg(m) {
 function newRid() { return selfPid + ':' + Math.random().toString(36).slice(2, 8); }
 function request(kind, pid, extra = {}) {
   const r = remotes.get(pid); if (!r) return toast('Player not found', 'error');
+  if (isHidden(pid)) return toast('You have hidden this player', 'error');
   for (const q of pendingReq.values()) if (q.to === pid && q.kind === kind) return toast('Request already sent', 'error');
   const rid = newRid(); pendingReq.set(rid, { kind, to: pid, t: now() });
   sendTo(pid, { t: 'req', rid, kind, name: me().name, ...extra });
@@ -700,7 +727,7 @@ function request(kind, pid, extra = {}) {
   setTimeout(() => pendingReq.delete(rid), 25000);
 }
 function onRequest(pid, r, m) {
-  const busy = (m.kind === 'trade' && (trade || duel)) || (m.kind === 'duel' && (trade || duel)) || (m.kind === 'party' && party && party.members.length > 1);
+  const busy = isHidden(pid) || (m.kind === 'trade' && (trade || duel)) || (m.kind === 'duel' && (trade || duel)) || (m.kind === 'party' && party && party.members.length > 1);
   if (busy) { sendTo(pid, { t: 'resp', rid: m.rid, ok: false, busy: true }); return; }
   const from = { pid, name: r.name || m.name }; incomingReq.set(m.rid, { kind: m.kind, from, partyId: m.partyId });
   emit('net:request', { id: m.rid, kind: m.kind, from, ttl: 20000 });
@@ -806,17 +833,25 @@ function maybeCommit() {
 }
 function maybeFinish() {
   if (!trade || trade.done || trade.myCommit !== true || trade.theirCommit !== true) return;
-  trade.done = true;
+  trade.done = true; lastTrade = { pid: trade.with.pid, h: tradeHash(), t: now() };   // [final]
   const res = game.economy?.applyTrade?.(trade.mine, trade.theirs) || { ok: false, reason: 'Economy missing' };
   const name = trade.with.name; trade = null;
   emit('net:trade', { closed: true });
   if (res.ok) { toast('Trade with ' + name + ' complete!'); game.audio?.play?.('coin'); } else toast('Trade failed: ' + res.reason, 'error');
 }
-function tradeCancel(silent) { if (!trade) return; sendTo(trade.with.pid, { t: 'tr', op: 'cancel' }); closeTrade(silent ? null : 'Trade cancelled'); }
+let lastTrade = null, commitT = 0;
+function updateTrade(dt) {   // [final] my commit is out, theirs isn't here yet: ask again (the link may have moved to a new host)
+  if (!trade || trade.done || trade.myCommit !== true) { commitT = 0; return; }
+  commitT += dt; if (commitT > 1) { commitT = 0; sendTo(trade.with.pid, { t: 'tr', op: 'commit', ok: true, h: tradeHash() }); }
+}
+function tradeCancel(silent) { if (!trade || trade.myCommit === true) return;   // [final] past the point of no return: they may already have swapped
+  sendTo(trade.with.pid, { t: 'tr', op: 'cancel' }); closeTrade(silent ? null : 'Trade cancelled'); }
 function closeTrade(msg) { if (!trade) return; trade = null; emit('net:trade', { closed: true }); if (msg) toast(msg, 'error'); }
 function onTrade(pid, m) {
   if (m.op === 'cancel') { if (trade?.with.pid === pid) closeTrade(remotes.get(pid)?.name + ' cancelled the trade'); return; }
+  if (m.op === 'commit' && lastTrade && lastTrade.pid === pid && lastTrade.h === m.h && now() - lastTrade.t < 60000 && !(trade && trade.with.pid === pid)) { sendTo(pid, { t: 'tr', op: 'commit', ok: true, h: m.h }); return; }   // [final] I already swapped: tell them again
   if (!trade || trade.with.pid !== pid || trade.done) return;
+  if (trade.myCommit === true && m.op !== 'commit') return;   // [final]
   if (m.op === 'offer') {
     const o = m.offer || {}; const items = Array.isArray(o.items) ? o.items.slice(0, 8).filter((i) => i && game.economy?.def?.(i.id)).map((i) => ({ uid: String(i.uid), id: i.id, upg: i.upg | 0 })) : [];
     trade.theirs = { items, money: Math.max(0, Math.floor(+o.money || 0)) }; resetReady(); trade.status = trade.with.name + ' changed their offer';
@@ -934,7 +969,7 @@ function applyLocalDamage(dmg, src) {
 // Kill rewards in multiplayer (enemies.js rules): the host's kill() and a client's apply() emit 'enemyKilled' with
 // `contrib` = local damage dealt. I pass it through only if I helped (contrib > 0), once per enemy, and forward it to my
 // party members in this room (they get the same XP/money even if they didn't hit it). bossDefeated follows the same rule.
-const rewarded = new Map(); let bossPass = false;
+const rewarded = new Map(); let bossPass = false;   // [final] cleared in joinArea: another host's enemy ids start over, and a kill could give nothing
 function rewardKey(id) { return area + ':' + id; }
 function markRewarded(id) { const t = now(); rewarded.set(rewardKey(id), t); if (rewarded.size > 200) for (const [k, v] of rewarded) if (t - v > 120000) rewarded.delete(k); }
 function onSharedKill(d) {
@@ -1031,7 +1066,7 @@ function pvpTargets() {   // for combat.js: remote players this client may hit r
   const out = _pt; out.length = 0;
   if (gameMode !== 'pvp' || !room || myZone !== 'pvp' || duel || game.player?.alive === false) return out;
   for (const r of remotes.values()) {
-    if (!r.hasPose || r.hp <= 0 || isPartyMate(r) || r.inDuel) continue;
+    if (!r.hasPose || r.hp <= 0 || isPartyMate(r) || r.inDuel || isHidden(r.pid)) continue;
     if (zoneOf(r.head) !== 'pvp') continue;
     out.push(targetOf(r));
   }
@@ -1050,7 +1085,7 @@ function onPvpHit(pid, r, m) {
   if (gameMode !== 'pvp' || r.mode && r.mode !== 'pvp') return;
   const p = game.player; if (!p || p.alive === false || duel || game.loading) return;
   if (pvpProt > 0) return;                                     // spawn protection
-  if (isPartyMate(r)) return;                                  // no friendly fire
+  if (isPartyMate(r) || isHidden(pid)) return;                 // no friendly fire, nothing from hidden players
   if (zoneOf(myHeadPos()) !== 'pvp') return;                   // I'm in a safe zone
   const NS = game.netsync; if (NS?.validateHit && !NS.validateHit(pid, m)) { log('pvp hit rejected', pid); return; }   // [u5] rewind both bodies to the swing time
   _zp.x = r.tgt[0]; _zp.z = r.tgt[2];                          // attacker's latest reported head position
@@ -1181,7 +1216,7 @@ function sendFinisher(o) {
 function onFinisher(pid, r, m) {
   const d = Math.max(0.3, Math.min(2, +m.d || 0.9)), from = r?.head;
   if (m.e != null) { try { game.enemies?.finisher?.(+m.e, { dur: d, from }); } catch (err) { console.warn('[net] fin', err); } return; }
-  if (!m.v) return;
+  if (!m.v || isHidden(pid)) return;
   if (m.v === selfPid) { try { game.combat?.finisherVictim?.(d, from); } catch (_) {} return; }
   const v = remotes.get(m.v); if (v) startHunch(v, d, from);
 }
@@ -1292,7 +1327,8 @@ function updateRemotes(dt) {
     for (let j = 0; j < 3; j++) { const o = j * 7; r.v[j].set(c[o], c[o + 1], c[o + 2]); r.q[j].set(c[o + 3], c[o + 4], c[o + 5], c[o + 6]); }
     r.head.copy(r.v[0]);
     if (r.blade.has) { r.blade.base.set(c[21], c[22], c[23]); r.blade.tip.set(c[24], c[25], c[26]); }
-    const av = r.avatar;
+    const av = r.avatar, hid = isHidden(r.pid);
+    av.root.visible = !hid; if (r.tag) r.tag.visible = !hid;   // [final]
     if (av.isBody) {   // [u4]
       const S = av.rb.state, f = r.flags;
       S.visible = av.root.visible !== false;
@@ -1314,7 +1350,7 @@ export function update(dt) {
   try { updateCombat(dt); } catch (err) { console.warn('[net] combat tag', err); }   // [u4] before zones: the wall push happens first
   updateZones(dt);   // [u3]
   if (mode === 'off') return;
-  updateRemotes(dt); updateDuel(dt);
+  updateRemotes(dt); updateDuel(dt); updateTrade(dt);
   if (!room || room.closed) return;
   const others = remotes.size > 0 || (room.count?.() || 0) > 0;
   poseT -= dt; if (poseT <= 0 && others) { poseT = Math.max(0, poseT + 1 / POSE_HZ); let b = null; try { b = encodePose(); } catch (err) { console.warn('[net] pose', err); } if (b) room.sendU(b); }   // [u5] binary 30 Hz, unreliable
@@ -1349,20 +1385,21 @@ const api = {
   get log() { return netLog; }, get status() { return status; }, get selfPid() { return selfPid; }, get mode() { return mode; }, get room() { return room; },
   get party() { return partyView(); }, get trade() { return trade; }, get duel() { return duelView(); },
   players() {
-    const out = []; for (const r of remotes.values()) out.push({ pid: r.pid, name: r.name, level: r.level, partyId: r.partyId, inMyParty: !!party && r.partyId === party.id, inDuel: r.inDuel, hp: r.hp, maxHp: r.maxHp, area: r.area });
+    const out = []; for (const r of remotes.values()) out.push({ pid: r.pid, name: r.name, level: r.level, partyId: r.partyId, inMyParty: !!party && r.partyId === party.id, inDuel: r.inDuel, hp: r.hp, maxHp: r.maxHp, area: r.area, hidden: isHidden(r.pid) });
     return out.sort((a, b) => a.name.localeCompare(b.name));
   },
   // for enemies.js (host): other players to target, and damage them
   remotePlayers() { const out = []; for (const r of remotes.values()) if (r.hasPose) out.push({ peerId: r.pid, id: r.pid, pid: r.pid, name: r.name, head: r.head, pos: r.head, alive: r.hp > 0, hp: r.hp, area: r.area }); return out; },
-  isAreaHost() { return !room || room.isHost; }, isAuthority() { return !room || room.isHost; },
+  isAreaHost() { return !room || room.isHost || (!!game.area && area !== game.area); }   /* [final] still in the old area's room while a new area starts: nobody else runs these enemies */, isAuthority() { return !room || room.isHost; },
   sendEnemyDamage(id, amount, opts = {}) { if (room && !room.isHost) { try { game.netsync?.predictEnemyDamage?.(id, amount); } catch (_) {} } /* [u5] predicted HP */ if (room && !room.isHost) send({ t: 'dmg', to: room.hostPid, id, amt: Math.round(amount * 10) / 10, crit: !!opts.crit, part: opts.part }); },
   sendEnemyHit(peerId, dmg, enemyId) { if (peerId === selfPid) emit('net:enemyHit', { damage: dmg, enemyId }); else sendTo(peerId, { t: 'eh', dmg: Math.round(dmg * 10) / 10, eid: enemyId }); },
   damagePlayer(pid, dmg, source) { api.sendEnemyHit(pid, dmg, source); },
-  remoteBlades() { const out = _rb; out.length = 0; for (const r of remotes.values()) if (r.blade.has) { r.bladeObj.peerId = r.pid; out.push(r.bladeObj); } return out; },
-  remoteTargets() { const out = []; for (const r of remotes.values()) if (r.hasPose) out.push(targetOf(r)); return out; },
+  remoteBlades() { const out = _rb; out.length = 0; for (const r of remotes.values()) if (r.blade.has && !isHidden(r.pid)) { r.bladeObj.peerId = r.pid; out.push(r.bladeObj); } return out; },
+  remoteTargets() { const out = []; for (const r of remotes.values()) if (r.hasPose && !isHidden(r.pid)) out.push(targetOf(r)); return out; },
   duelTarget() { if (!duel || duel.state !== 'fight') return null; const r = remotes.get(duel.opp); return r?.hasPose ? targetOf(r) : null; },
   sendHit(peerId, amount, opts = {}) { if (!duel || duel.opp !== peerId || duel.state !== 'fight') return; sendTo(peerId, game.netsync?.stampHit ? game.netsync.stampHit(peerId, { t: 'du', op: 'hit', dmg: Math.round(amount), head: !!opts.head }, opts.pos) : { t: 'du', op: 'hit', dmg: Math.round(amount), head: !!opts.head }); tagCombat('duelAttack'); },   // [u4] tag  [u5] stamped for lag compensation
   sendClash(peerId, pt) { sendTo(peerId, { t: 'clash', p: pt ? { x: r3(pt.x), y: r3(pt.y), z: r3(pt.z) } : null }); },
+  hidePlayer, isHidden, unhideAll, get hiddenCount() { return hidden.size; },   // [final]
   invite, leaveParty, requestTrade: (pid) => request('trade', pid), requestDuel: (pid) => request('duel', pid), respond,
   tradeOffer, tradeReady, tradeConfirm, tradeCancel, yieldDuel() { if (duel) { sendTo(duel.opp, { t: 'du', op: 'yield' }); endDuel(duel.opp); } },
   // [u3] PvP Mode
@@ -1382,6 +1419,7 @@ const api = {
 
 export function init(g) {
   game = g; T = g.THREE; g.net = api;
+  loadSafety();   // [final]
   loadMode(); status.gameMode = gameMode;   // [u3]
   g.on?.('playerDied', onLocalDeath);       // [u3]
   g.on?.('playerDied', () => { clearCombat(); wasOut = false; });   // [u4]

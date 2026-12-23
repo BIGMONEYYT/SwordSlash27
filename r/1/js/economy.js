@@ -69,6 +69,16 @@ export function newPlayerState() {
   return st;
 }
 
+// [final] keep every saved setting, but never one with a value the game can't use
+function cleanSettings(raw) {
+  const d = defaultSettings(), s = Object.assign({}, d, raw && typeof raw === 'object' ? raw : {});
+  if (s.turn !== 'snap' && s.turn !== 'smooth') s.turn = d.turn;
+  if (!(+s.snapDeg >= 10 && +s.snapDeg <= 180)) s.snapDeg = d.snapDeg; else s.snapDeg = +s.snapDeg;
+  s.vol = Number.isFinite(s.vol) ? Math.min(1, Math.max(0, s.vol)) : d.vol;
+  if (s.gfx !== 'high' && s.gfx !== 'fast') s.gfx = d.gfx;
+  if (s.dominant !== 'left' && s.dominant !== 'right') s.dominant = d.dominant;
+  return s;
+}
 // Make any loaded object a valid state (robust against old / corrupt / hand-edited saves).
 function sanitize(raw) {
   const def = newPlayerState();
@@ -77,11 +87,11 @@ function sanitize(raw) {
   const st = {
     v: SAVE_VERSION,
     name: typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim().slice(0, 16) : def.name,
-    level: Math.floor(num(raw.level, 1, 1, 999)), xp: num(raw.xp, 0), money: Math.floor(num(raw.money, 50)),
-    unlockedFloor: Math.floor(num(raw.unlockedFloor, 1, 1, 99)),
+    level: Math.floor(num(raw.level, 1, 1, D().MAX_LEVEL || 50)), xp: num(raw.xp, 0), money: Math.floor(num(raw.money, 50)),
+    unlockedFloor: Math.floor(num(raw.unlockedFloor, 1, 1, (D().FLOORS || []).length || 5)),
     bossesBeaten: Array.isArray(raw.bossesBeaten) ? raw.bossesBeaten.filter((x) => typeof x === 'string' || typeof x === 'number') : [],
     inventory: [], equipped: { weapon: null, armor: null }, crystals: emptyCrystals(),
-    settings: Object.assign(defaultSettings(), raw.settings && typeof raw.settings === 'object' ? raw.settings : {}),
+    settings: cleanSettings(raw.settings),   // [final]
     kills: Math.floor(num(raw.kills, 0)), created: raw.created || Date.now(),
   };
   const ITEMS = items(), seen = new Set();
@@ -105,12 +115,18 @@ function sanitize(raw) {
   return st;
 }
 
+const BAK = () => saveKey + '-bak';   // [final]
+let bakT = 0;
+function writeBackup(s) { try { localStorage.setItem(BAK(), s); bakT = performance.now(); } catch (_) { /* storage full: the main save matters more */ } }
 export function load() {
-  let raw = null;
-  try { const s = localStorage.getItem(saveKey); if (s) raw = JSON.parse(s); } catch (err) {
-    console.warn('[economy] save corrupt, backing up and starting fresh', err);
-    try { localStorage.setItem(saveKey + '-corrupt-' + Date.now(), localStorage.getItem(saveKey)); } catch (_) { /* ignore */ }
+  // [final] a damaged save falls back to the last good copy instead of a new character
+  const read = (key) => { try { const s = localStorage.getItem(key); if (!s) return null; const r = JSON.parse(s); return r && typeof r === 'object' && Array.isArray(r.inventory) ? r : undefined; } catch (_) { return undefined; } };
+  let raw = read(saveKey);
+  if (raw === undefined) {
+    console.warn('[economy] save damaged, using the backup copy');
+    try { localStorage.setItem(saveKey + '-corrupt', localStorage.getItem(saveKey)); } catch (_) { /* ignore */ }
   }
+  if (!raw) raw = read(BAK()) || null; else writeBackup(JSON.stringify(raw));
   const fresh = !raw;
   const st = sanitize(raw);
   return { st, fresh };
@@ -118,10 +134,14 @@ export function load() {
 
 export function save() {
   if (!game?.state) return false;
-  try { game.state.v = SAVE_VERSION; localStorage.setItem(saveKey, JSON.stringify(game.state)); dirty = false; return true; } catch (err) { console.warn('[economy] save failed', err); return false; }
+  try { game.state.v = SAVE_VERSION; const s = JSON.stringify(game.state); localStorage.setItem(saveKey, s); dirty = false; if (performance.now() - bakT > 60000) writeBackup(s); return true; } catch (err) { console.warn('[economy] save failed', err); return false; }
 }
 function markDirty() { dirty = true; saveTimer = Math.min(saveTimer, 1.5); }
-export function resetSave() { game.state = newPlayerState(); save(); changed(); emitEquip('weapon'); emitEquip('armor'); }
+export function resetSave() {   // [final] comfort settings survive, the backup is replaced too, NPCs forget you, and you wake up in town
+  const keep = game.state?.settings; game.state = newPlayerState(); if (keep) game.state.settings = cleanSettings(keep);
+  save(); writeBackup(JSON.stringify(game.state)); game.emit?.('characterReset', {});
+  if (game.area && game.area !== 'hub') game.loadArea?.('hub');
+  changed(); emitEquip('weapon'); emitEquip('armor'); }
 
 /* ---------------- helpers ---------------- */
 export function def(idOrEntry) { const id = typeof idOrEntry === 'string' ? idOrEntry : idOrEntry?.id; return items()[id] || null; }

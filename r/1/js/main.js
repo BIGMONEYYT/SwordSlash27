@@ -3,7 +3,7 @@ import * as THREE from 'three';
 
 const MODULES = ['data', 'textures', 'anim', 'models', 'world', 'gfx', 'audio',  // [gfx] gfx.js = lighting & shadows
   'economy', 'ui', 'player', 'combat', 'blood', 'skills', 'animals', 'enemies', 'netsync', 'net', 'body', 'life'];  // [blood] blood.js  // [anim] animals, life  // [u3] body.js = first-person body (hands/arms/legs)  [u5] netsync.js = interpolation + lag comp
-const UPDATE_ORDER = ['player', 'combat', 'skills', 'body', 'enemies', 'life', 'netsync', 'net', 'blood', 'world', 'gfx', 'ui', 'audio'];  // [u5] netsync  // [blood] after net (sees this frame's hits/HP)  // [gfx] [u3] body after combat (hands follow the held weapon)
+const UPDATE_ORDER = ['player', 'combat', 'skills', 'body', 'enemies', 'life', 'netsync', 'net', 'blood', 'world', 'gfx', 'ui', 'economy', 'audio'];  // [final] economy = autosave (it was never run: shopping and forging were lost in a crash)  [u5] netsync  // [blood] after net (sees this frame's hits/HP)  // [gfx] [u3] body after combat (hands follow the held weapon)
 
 /* ---------------- renderer / scene ---------------- */
 const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
@@ -73,6 +73,26 @@ const debug = {
   step(n = 1) { for (let i = 0; i < n; i++) frame(); },
 };
 
+/* [final] recentre (hold the Quest button): the headset's origin moves under us. Keep the player standing on the same spot and
+   facing the same way in the world (no jump through walls), and bring an open menu back in front of them. */
+let recentred = false;
+const _rc = new THREE.Vector3(), _re = new THREE.Euler();
+const headYaw = (q) => _re.setFromQuaternion(q, 'YXZ').y;
+function applyRecentre(hd) {
+  recentred = false; if (!hd._has) return;
+  const yaw = headYaw(hd.quat);
+  rig.updateMatrixWorld(true); camera.getWorldQuaternion(_hq); rig.rotation.y += yaw - headYaw(_hq);
+  rig.updateMatrixWorld(true); _rc.setFromMatrixPosition(camera.matrixWorld);
+  rig.position.x += hd.pos.x - _rc.x; rig.position.z += hd.pos.z - _rc.z; rig.updateMatrixWorld(true);
+  if (game.player) game.player.teleported = true;   // hands jumped too: not a swing
+  input.left._has = input.right._has = false;
+  emit('recentred', {});
+}
+/* [final] left VR (session ended): the world waits. System menu open while playing alone: the game pauses. */
+let leftVR = false;
+const alone = () => !((game.net?.status?.peers | 0) > 0);
+
+const xrBlurred = () => renderer.xr.isPresenting && renderer.xr.getSession()?.visibilityState === 'visible-blurred';   // [store]
 const _v = new THREE.Vector3();
 function readHand(h, name, dt) {
   const fake = debug.fake;
@@ -95,6 +115,7 @@ function readHand(h, name, dt) {
     trig = B[0]?.value || 0; sq = B[1]?.value || 0; sp = !!B[3]?.pressed; a = !!B[4]?.pressed; b = !!B[5]?.pressed;
     const ax = gp.axes; sx = ax[2] ?? ax[0] ?? 0; sy = ax[3] ?? ax[1] ?? 0;
   }
+  if (xrBlurred()) { trig = sq = sx = sy = 0; a = b = sp = false; }   // [store] a system menu is open over the game: ignore input
   if (fake) {
     const f = debug.buttons[name] || {};
     trig = f.trigger ?? trig; sq = f.squeeze ?? sq; a = f.a ?? a; b = f.b ?? b; sp = f.stickPress ?? sp;
@@ -112,6 +133,7 @@ function readInput(dt) {
   if (renderer.xr.isPresenting) renderer.xr.updateCamera?.(camera);
   rig.updateMatrixWorld(true);
   const hd = input.head;
+  if (recentred) applyRecentre(hd);   // [final]
   camera.matrixWorld.decompose(hd.pos, hd.quat, _hs);
   if (hd._has && dt > 0) hd.vel.subVectors(hd.pos, hd._last).divideScalar(dt);
   hd._last.copy(hd.pos); hd._has = true;
@@ -202,6 +224,7 @@ async function loadArea(areaId, opts = {}) {
     if (game.player) game.player.area = areaId;
     portalArmed = false;
     emit('areaChanged', { area: areaId });
+    try { await game.gfx?.warm?.(); } catch (e) { console.warn('[warm]', e); }   // [final] compile + upload everything while it is still dark
   } finally {
     if (seq === loadSeq) game.loading = false;
     fadeTo(0, 0.35);
@@ -233,6 +256,12 @@ function frame() {
   dt = Math.min(0.05, Math.max(0, dt));
   game.dt = dt; game.time += dt; game.frameNo++;
   readInput(dt);
+  if ((leftVR || xrBlurred()) && alone()) {   // [final] paused; the room connection and the way back stay alive
+    try { game.net?.update?.call(game.net, dt); game.modules.net?.update?.(dt); } catch (e) { /* logged by net */ }
+    game.time -= dt;   // cooldowns and buffs wait too
+    updateFade(); renderHands(); return;
+  }
+  if (leftVR && game.player) game.player.invuln = Math.max(game.player.invuln, 1);
   for (const name of UPDATE_ORDER) {
     const api = game[name]; const mod = game.modules[name];
     const fn = (api && typeof api.update === 'function') ? api.update : (mod && typeof mod.update === 'function' ? mod.update : null);
@@ -241,6 +270,17 @@ function frame() {
     if (name === 'player') checkPortals(dt);
   }
   updateFade();
+  renderHands();
+}
+function renderHands() {
+  // [store] Quest menu open over the game: keep drawing, but without the player's own hands and weapon
+  if (xrBlurred()) {
+    const hide = [game.body?.mesh, game.combat?.weapon?.group].filter((o) => o && o.visible);
+    for (const o of hide) o.visible = false;
+    renderer.render(scene, camera);
+    for (const o of hide) o.visible = true;
+    return;
+  }
   renderer.render(scene, debug.viewCam || camera);
 }
 
@@ -249,10 +289,11 @@ const menu = document.getElementById('menu'), btn = document.getElementById('vrB
 const bar = document.querySelector('#loadBar > div');
 async function boot() {
   let i = 0;
+  const files = {}; for (const name of MODULES) { files[name] = import(`./${name}.js`); files[name].catch(() => {}); }   // [final] download all modules at once, start them in order
   for (const name of MODULES) {
-    i++; if (bar) bar.style.width = Math.round((i / MODULES.length) * 100) + '%';
+    i++; bootFrac = i / (MODULES.length + 2); if (bar) bar.style.width = Math.round((i / MODULES.length) * 100) + '%';
     let mod;
-    try { mod = await import(`./${name}.js`); }
+    try { mod = await files[name]; }
     catch (e) { console.warn(`[boot] module ${name} not loaded:`, e?.message || e); continue; }
     game.modules[name] = mod;
     if (name === 'data') game.data = mod;
@@ -270,6 +311,7 @@ async function boot() {
   emit('booted', {});
   await loadArea('hub', { instant: true, force: true });
   renderer.setAnimationLoop(frame);
+  game.ready = true; if (xrSession) emit('vrStart', {});   // [store] already in VR (installed app)
   note.textContent = 'Meta Quest';
   setupVR();
 }
@@ -277,22 +319,50 @@ function ensureState() {
   if (game.state) return;
   game.state = game.data?.defaultState ? game.data.defaultState() : { name: 'Wanderer', level: 1, xp: 0, money: 50, unlockedFloor: 1, bossesBeaten: [], inventory: [], equipped: {}, crystals: {}, settings: { turn: 'snap', snapDeg: 30, vol: 0.8, gfx: 'high', dominant: 'right' } };
 }
+/* [store] The installed Quest app has no page to tap: it goes into VR by itself and shows a loading screen there. */
+const IN_APP = window.getDigitalGoodsService !== undefined;
+let xrSession = null, bootFrac = 0;
+const loading = (() => {
+  const sc = new THREE.Scene(); sc.background = new THREE.Color(0x14100d);
+  const cv = document.createElement('canvas'); cv.width = 1024; cv.height = 256; const g = cv.getContext('2d');
+  g.textAlign = 'center'; g.fillStyle = '#fbf1dc'; g.font = '800 104px system-ui, sans-serif'; g.fillText('SWORDSLASH 27', 512, 120);
+  g.fillStyle = '#d8cbb0'; g.font = '500 44px system-ui, sans-serif'; g.fillText('THE FLOORS OF EMBERHOLD', 512, 200);
+  const t = new THREE.CanvasTexture(cv); t.colorSpace = THREE.SRGBColorSpace;
+  const mat = (o) => new THREE.MeshBasicMaterial({ toneMapped: false, fog: false, ...o });
+  const title = new THREE.Mesh(new THREE.PlaneGeometry(2.0, 0.5), mat({ map: t, transparent: true })); title.position.set(0, 1.65, -2.6);
+  const back = new THREE.Mesh(new THREE.PlaneGeometry(1.5, 0.05), mat({ color: 0x3a2f27 })); back.position.set(0, 1.28, -2.6);
+  const geo = new THREE.PlaneGeometry(1.5, 0.05); geo.translate(0.75, 0, 0);
+  const fill = new THREE.Mesh(geo, mat({ color: 0xf3c13c })); fill.position.set(-0.75, 1.28, -2.59); fill.scale.x = 0.001;
+  sc.add(title, back, fill);
+  return { frame() { fill.scale.x += (Math.max(0.02, bootFrac) - fill.scale.x) * 0.12; renderer.render(sc, camera); } };
+})();
+let entering = false;   // [final] a second tap while VR is starting broke the first one
+async function enterVR() {
+  if (xrSession || entering) return;
+  entering = true;
+  try {
+    const session = await navigator.xr.requestSession('immersive-vr', { optionalFeatures: ['local-floor', 'bounded-floor', 'layers'] });
+    xrSession = session;
+    session.addEventListener('end', () => { xrSession = null; if (game.ready) leftVR = true; menu.style.display = 'flex'; btn.textContent = 'PLAY IN VR'; });
+    let gfx = game.state?.settings?.gfx;
+    if (!gfx) { try { gfx = JSON.parse(localStorage.getItem('ss27rpg-save') || '{}').settings?.gfx; } catch (e) { /* first run */ } }
+    renderer.xr.setFramebufferScaleFactor?.(gfx === 'fast' ? 0.85 : 1.0);
+    await renderer.xr.setSession(session);
+    renderer.xr.setFoveation?.(1);   // [final] a new session starts at the browser's default
+    try { if (session.supportedFrameRates && [...session.supportedFrameRates].includes(72)) await session.updateTargetFrameRate(72); } catch (e) { /* keep the headset's rate */ }   // [final] Quest 3 starts at 90 Hz: 72 leaves 25% more time per frame
+    renderer.xr.getReferenceSpace()?.addEventListener('reset', () => { recentred = true; });   // [final]
+    leftVR = false;
+    menu.style.display = 'none'; btn.textContent = 'EXIT VR';
+    if (game.ready) emit('vrStart', {});
+  } catch (e) { console.error(e); note.textContent = 'Could not start VR: ' + (e.message || e); xrSession = null; }
+  entering = false;
+}
+if (IN_APP && navigator.xr) { renderer.setAnimationLoop(loading.frame); enterVR(); }
 async function setupVR() {
   const xr = navigator.xr;
   const ok = xr && await xr.isSessionSupported('immersive-vr').catch(() => false);
   if (!ok) { btn.disabled = true; note.textContent = 'Open this page in the Meta Quest browser to play in VR.'; return; }
   btn.disabled = false;
-  let session = null;
-  btn.onclick = async () => {
-    if (session) { session.end(); return; }
-    try {
-      session = await xr.requestSession('immersive-vr', { optionalFeatures: ['local-floor', 'bounded-floor', 'layers'] });
-      session.addEventListener('end', () => { session = null; menu.style.display = 'flex'; btn.textContent = 'PLAY IN VR'; });
-      renderer.xr.setFramebufferScaleFactor?.(game.state?.settings?.gfx === 'fast' ? 0.85 : 1.0);
-      await renderer.xr.setSession(session);
-      menu.style.display = 'none'; btn.textContent = 'EXIT VR';
-      emit('vrStart', {});
-    } catch (e) { console.error(e); note.textContent = 'Could not start VR: ' + (e.message || e); session = null; }
-  };
+  btn.onclick = () => { if (xrSession) xrSession.end(); else enterVR(); };
 }
 boot().catch((e) => { console.error('[boot]', e); note.textContent = 'Error while loading: ' + (e.message || e); });

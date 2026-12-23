@@ -19,6 +19,7 @@
 let game, THREE, D;
 const E = {};
 const enemies = []; let nextId = 1;
+let bossDown = false;   // [final] I saw this floor's boss die (then a new one takes 2 min)
 let zones = [], arena = null, bossEnemy = null, bossRespawnT = -1, spawnT = 0, floorN = 0, gateAnim = null;
 const MAX_ACTIVE = 8, PER_ZONE = 2, ZONE_RESPAWN = 22, LEASH = 34;
 let _a, _b, _c, _d, _q, _up, _tmpCol;
@@ -205,7 +206,7 @@ function buildModel(def) {
 /* ===================================================== spawning */
 function clear() {
   for (const e of enemies) removeModel(e);
-  enemies.length = 0; bossEnemy = null; bossRespawnT = -1;
+  enemies.length = 0; bossEnemy = null; bossRespawnT = -1; bossDown = false;
   for (const t of telegraphs) { t.active = false; t.mesh.visible = false; }
   spikes.length = 0; spikeMesh.count = 0; breathMesh.visible = false;
 }
@@ -250,8 +251,11 @@ function fillZones(initial) {
     if (arena && Math.hypot(z.pos.x - arena.pos.x, z.pos.z - arena.pos.z) < arena.radius + 2) continue;
     const n = initial ? Math.min(PER_ZONE - z.pop, MAX_ACTIVE - active, 1 + (Math.random() < 0.5 ? 1 : 0)) : 1;
     for (let i = 0; i < n; i++) {
-      const ang = Math.random() * Math.PI * 2, rr = Math.random() * z.radius * 0.7;
-      _a.set(z.pos.x + Math.cos(ang) * rr, 0, z.pos.z + Math.sin(ang) * rr);
+      for (let k = 0; k < 10; k++) {   // [final] never inside a tree or in the lava
+        const ang = Math.random() * Math.PI * 2, rr = Math.random() * z.radius * 0.7;
+        _a.set(z.pos.x + Math.cos(ang) * rr, 0, z.pos.z + Math.sin(ang) * rr);
+        if (!game.world?.lavaAt?.(_a.x, _a.z, 1.2) && !game.world?.collide?.(_b.copy(_a), 0.6)) break;
+      }
       const e = spawn(pickType(z), _a); e.zone = z; z.pop++; active++;
     }
   }
@@ -321,14 +325,14 @@ function damage(id, amount, opts = {}) {
   e.hp -= amount; e.lastHitT = game.time; e.barT = 5;
   if (local) e.contrib += amount;
   if (e.state === 'idle' || e.state === 'wander' || e.state === 'return' || e.state === 'dormant') engage(e);
-  if (opts.dir && !e.isBoss) { e.pos.x += opts.dir.x * 0.12; e.pos.z += opts.dir.z * 0.12; }
+  if (opts.dir && !e.isBoss) { const k = opts.heavy ? 2.6 : 0.9; e.kbX = opts.dir.x * k; e.kbZ = opts.dir.z * k; }   // [final] a short slide (heavy hits shove visibly) instead of an instant pop
   game.emit('enemyHit', { id, damage: amount, pos: opts.pos || e.pos, crit: !!opts.crit, part: opts.part });
   if (e.hp <= 0) { if (isHost() || opts.from === 'net') kill(e); else { e.hp = 1; } return amount; }
   // flinch: big hits stagger normal enemies (not during a strike)
   if (!e.isBoss && amount >= e.maxHp * 0.12 && e.state !== 'strike') stagger(e, 0.45);
   else if (!e.isBoss && e.state !== 'windup' && e.state !== 'strike' && e.state !== 'dodge') { setAnim(e, 'hit'); e.hitAnimT = 0.25; }
   else if (e.isBoss) bossReact(e, amount);   // [u6] bosses visibly react to EVERY sword hit
-  e.flinchT = 0.28;   // [u6] recoil tilt + bar flash (visual only, never touches attack state)
+  e.flinchT = 0.28; e.heavyHit = !!opts.heavy;   // [u6] recoil tilt + bar flash (visual only, never touches attack state)
   return amount;
 }
 // [u6] boss hit reaction: a recoil on every hit (update: root tilt + bar flash), a short 'hit' flinch when she's between attacks,
@@ -382,13 +386,17 @@ function block(id, info = {}) {
   }
   return false;
 }
+function rewardOf(e, lvl) {   // [final] one rule for host and clients
+  let xp = e.def.xp, money = e.def.money;
+  if (e.minion) { xp = Math.round(xp * 0.3); money = Math.round(money * 0.3); }
+  if (lvl > e.def.level + 6) xp = Math.round(xp * 0.35);
+  return { xp, money };
+}
 function kill(e) {
   e.dead = true; e.state = 'dead'; e.deadT = 0; e.hp = 0; setAnim(e, e.finT > 0 ? 'hit' : 'die'); breathOff(e);   // [u6] a finisher holds the death pose until the blade comes out
   if (e.zone) { e.zone.pop = Math.max(0, e.zone.pop - 1); e.zone.next = game.time + ZONE_RESPAWN; }
   const lvl = game.state?.level || 1;
-  let xp = e.def.xp, money = e.def.money;
-  if (e.minion) { xp = Math.round(xp * 0.3); money = Math.round(money * 0.3); }
-  if (lvl > e.def.level + 6) xp = Math.round(xp * 0.35);
+  const { xp, money } = rewardOf(e, lvl);
   game.audio?.play?.(e.isBoss ? 'roar' : 'growl', { pos: e.pos, pitch: e.isBoss ? 0.7 : 1.4, vol: 0.6 });
   game.emit('enemyKilled', { enemy: e, id: e.id, typeId: e.typeId, xp, money, pos: e.pos.clone(), isBoss: e.isBoss, floor: e.def.floor, contrib: e.contrib });
   if (e.isBoss) {
@@ -397,7 +405,8 @@ function kill(e) {
     game.emit('bossDefeated', { floor: e.def.floor, typeId: e.typeId });
     game.emit('toast', { text: `${e.def.name} has fallen!` });
     openGate(false);
-    bossRespawnT = 120;
+    for (const m of enemies) if (m.minion && !m.dead) kill(m);   // [final] the summoned helpers fall with their boss (they could still kill you after you won)
+    bossRespawnT = 120; bossDown = true;
   }
 }
 function openGate(instant) {
@@ -454,7 +463,7 @@ function separate(e) {
     if (d2 < rr * rr && d2 > 1e-6) { const d = Math.sqrt(d2), push = (rr - d) * (o.isBoss ? 1 : 0.5); e.pos.x += dx / d * push; e.pos.z += dz / d * push; }
   }
   // don't walk into the player
-  const h = game.input.head.pos; const dx = e.pos.x - h.x, dz = e.pos.z - h.z, d = Math.hypot(dx, dz), rr = e.radius + 0.35;
+  const h = game.input.head.pos; const dx = e.pos.x - h.x, dz = e.pos.z - h.z, d = Math.hypot(dx, dz), rr = (e.def.body ?? e.radius) + 0.35;   // [final] body: thin-trunked giants kept you so far off that daggers and axes could not reach them
   if (d < rr && d > 1e-4) { e.pos.x += dx / d * (rr - d); e.pos.z += dz / d * (rr - d); }
 }
 function chooseAttack(e, dist) {
@@ -480,7 +489,7 @@ function startAttack(e, tg) {
   else if (p === 'breath') { e.t = wu; setAnim(e, 'breath'); e.aimYaw = Math.atan2(-(e.aim.x - e.pos.x), -(e.aim.z - e.pos.z)); telegraph('cone', e.pos, e.aimYaw, 9, e.t, 0xff7a1a); }
   else if (p === 'summon') { e.t = 1.0; setAnim(e, 'summon'); fxRing(e.pos, 0.5, 4, 1.0, 0xffa040); }
   else if (p === 'blink') { e.t = 0.35; setAnim(e, 'idle'); fxRing(e.pos, 0.3, 1.8, 0.35, 0x9fd8ff); }
-  if (e.isBoss) game.audio?.play?.('growl', { pos: e.pos, pitch: 0.6, vol: 0.7 });
+  if (e.isBoss) game.audio?.play?.('growl', { pos: e.pos, pitch: 0.6, vol: 0.7 }); else game.audio?.play?.('tell', { pos: e.pos, vol: 0.55, pitch: e.model?.height > 1.8 ? 0.7 : 1.15 });   // [final] every wind-up is audible
 }
 function hitTarget(e, tg, dmg) {
   if (!tg) return;
@@ -526,7 +535,7 @@ function resolveStrike(e) {
   }
   if (p === 'slam') { fxRing(e.aim, 0.4, 3.2, 0.45, 0xffc080); game.audio?.play?.('hit', { pos: e.aim, pitch: 0.5, vol: 1 }); game.input.haptic('left', 0.4, 120); game.input.haptic('right', 0.4, 120); }
   if (p === 'shards') for (const s of e.shards || []) fxRing(s, 0.2, 1.8, 0.4, SHARD_COL[e.typeId] || 0x9fd8ff);
-  if (p === 'lightning') { for (const s of e.shards || []) { bolt(s); fxRing(s, 0.2, 2.0, 0.35, 0xbfd8ff); } game.audio?.play?.('hit', { pos: e.aim, pitch: 0.35, vol: 1 }); game.input.haptic('left', 0.5, 90); game.input.haptic('right', 0.5, 90); }   // [u4]
+  if (p === 'lightning') { for (const s of e.shards || []) { bolt(s); fxRing(s, 0.2, 2.0, 0.35, 0xbfd8ff); } game.audio?.play?.('thunder', { pos: e.aim, vol: 1, pitch: 1.4 }); game.input.haptic('left', 0.5, 90); game.input.haptic('right', 0.5, 90); }   // [u4]
   if (p === 'toll') { fxRing(e.aim, 1.0, 7.0, 0.7, 0x8affe0); fxRing(e.aim, 0.5, 5.0, 0.5, 0x6ad8c0); game.audio?.play?.('parry', { pos: e.pos, pitch: 0.3, vol: 1 }); game.input.haptic('left', 0.6, 160); game.input.haptic('right', 0.6, 160); }   // [u4]
   if (p === 'spikes') { spikeLine(e.pos, e.aimYaw, 15, SPIKE_COL[e.typeId] ?? 0x2a1a14); game.audio?.play?.('hit', { pos: e.pos, pitch: 0.6 }); }
 }
@@ -588,7 +597,7 @@ function updateEnemy(e, dt) {
       break;
     }
     case 'idle': case 'wander': {
-      const tg = nearestTarget(e, def.aggro);
+      const tg = game.time < (e.calmT || 0) ? null : nearestTarget(e, def.aggro);   // [final] calmT
       if (tg) { engage(e); break; }
       if (e.t <= 0) {
         if (e.state === 'idle') { const z = e.zone; const r = z ? z.radius : 4; const c = z ? z.pos : e.home; e.wander.set(c.x + (Math.random() - 0.5) * r * 2, 0, c.z + (Math.random() - 0.5) * r * 2); e.state = 'wander'; e.t = 6; setAnim(e, 'walk'); }
@@ -600,6 +609,7 @@ function updateEnemy(e, dt) {
     case 'return': {
       setAnim(e, 'walk'); faceTo(e, e.home.x, e.home.z, dt);
       e.hp = Math.min(e.maxHp, e.hp + e.maxHp * 0.25 * dt);
+      e.jamT = (e._mv || 0) < spd * 0.3 ? (e.jamT || 0) + dt : 0; if (e.jamT > 2.5) { e.jamT = 0; e.home.set(e.pos.x, 0, e.pos.z); }   // [final] blocked on the way home: settle here
       if (moveTo(e, e.home.x, e.home.z, spd, dt) < 0.5) { e.state = e.isBoss ? 'dormant' : 'idle'; e.t = 1; e.hp = e.maxHp; setAnim(e, 'idle'); if (e.isBoss) { e.engaged = false; e.phase = 1; } }
       break;
     }
@@ -608,10 +618,16 @@ function updateEnemy(e, dt) {
       const leash = e.isBoss && arena ? Math.hypot(e.pos.x - arena.pos.x, e.pos.z - arena.pos.z) > arena.radius + 4 || (tg && Math.hypot(tg.t.pos.x - arena.pos.x, tg.t.pos.z - arena.pos.z) > arena.radius + 8)
         : e.pos.distanceTo(e.home) > LEASH;
       if (!tg || leash) { e.state = 'return'; breathOff(e); break; }
+      if (!e.isBoss && e.jamN >= 5) { e.jamN = 0; e.calmT = game.time + 8; e.state = 'return'; break; }   // [final] no way to reach you (other side of the lava river): give up for a while
       const reach = def.reach + e.radius * 0.5;
       faceTo(e, tg.t.pos.x, tg.t.pos.z, dt, e.isBoss ? 3 : 7);
-      if (tg.d > reach * 0.85) { moveTo(e, tg.t.pos.x, tg.t.pos.z, spd * (tg.d > 6 ? 1 : 0.8), dt); if (!e.hitAnimT || e.hitAnimT <= 0) setAnim(e, tg.d > 5 ? 'run' : 'walk'); }
-      else if (!e.hitAnimT || e.hitAnimT <= 0) setAnim(e, 'idle');
+      if (tg.d > reach * 0.85) {
+        // [final] pressed against a tree, cart or wall: walk round it (before, it pushed against it forever)
+        let gx = tg.t.pos.x, gz = tg.t.pos.z; e.detT = (e.detT || 0) - dt;
+        if (e.detT <= 0) { e.jamT = (e._mv || 0) < spd * 0.3 ? (e.jamT || 0) + dt : 0; if (e.jamT > 0.5) { e.jamT = 0; e.jamN = Math.min(6, (e.jamN || 0) + 1); e.detT = 0.6 + 0.5 * e.jamN; e.detS = e.detS === 1 ? -1 : 1; } }
+        if (e.detT > 0) { const dx = gx - e.pos.x, dz = gz - e.pos.z; gx = e.pos.x + dx * 0.25 - dz * e.detS; gz = e.pos.z + dz * 0.25 + dx * e.detS; }
+        moveTo(e, gx, gz, spd * (tg.d > 6 ? 1 : 0.8), dt); if (!e.hitAnimT || e.hitAnimT <= 0) setAnim(e, tg.d > 5 ? 'run' : 'walk'); }
+      else { e.jamN = 0; e.detT = 0; if (!e.hitAnimT || e.hitAnimT <= 0) setAnim(e, 'idle'); }
       // bosses use ranged patterns from further away
       const ranged = e.isBoss && tg.d < 14 && e.cool <= 0 && Math.random() < dt * 1.2;
       if ((tg.d < reach && e.cool <= 0) || ranged) startAttack(e, tg);
@@ -694,8 +710,9 @@ function apply(snap) {
       if (s.s === 'dead' && !e.dead) {
         // host killed it: reward me if I helped
         e.dead = true; e.deadT = 0; setAnim(e, e.finT > 0 ? 'hit' : 'die'); breathOff(e);   // [u6]
+        if (e.isBoss) bossDown = true;   // [final]
         if (e.contrib > 0) {
-          game.emit('enemyKilled', { enemy: e, id: e.id, typeId: e.typeId, xp: e.minion ? Math.round(e.def.xp * 0.3) : e.def.xp, money: e.minion ? Math.round(e.def.money * 0.3) : e.def.money, pos: e.pos.clone(), isBoss: e.isBoss, floor: e.def.floor, contrib: e.contrib });
+          game.emit('enemyKilled', { enemy: e, id: e.id, typeId: e.typeId, ...rewardOf(e, game.state?.level || 1), pos: e.pos.clone(), isBoss: e.isBoss, floor: e.def.floor, contrib: e.contrib });
           if (e.isBoss) { game.emit('bossDefeated', { floor: e.def.floor, typeId: e.typeId }); openGate(false); }
         }
       }
@@ -716,7 +733,9 @@ function update(dt) {
   const host = isHost();
   if (host) {
     spawnT -= dt; if (spawnT <= 0) { spawnT = 1.5; fillZones(false); }
-    if (bossRespawnT > 0) { bossRespawnT -= dt; if (bossRespawnT <= 0 && (!bossEnemy || bossEnemy.dead || !enemies.includes(bossEnemy))) { const near = nearestTarget({ pos: arena.pos }, arena.radius + 3); if (!near) spawnBoss(); else bossRespawnT = 5; } }
+    // [final] no boss on the floor: happened when I walked in as a guest of the hub room, or took over from a host who left after the kill
+    if (arena && bossRespawnT <= 0 && !(bossEnemy && enemies.includes(bossEnemy))) bossRespawnT = bossDown ? 120 : 0.01;
+    if (bossRespawnT > 0) { bossRespawnT -= dt; if (bossRespawnT <= 0 && (!bossEnemy || bossEnemy.dead || !enemies.includes(bossEnemy))) { const near = nearestTarget({ pos: arena.pos }, arena.radius + 3); if (!near) { spawnBoss(); bossDown = false; } else bossRespawnT = 5; } }
   }
   updateLava(dt, host);   // [u6]
   const P = game.player;
@@ -750,8 +769,12 @@ function update(dt) {
     const mv = Math.hypot(e.pos.x - e._lastPos.x, e.pos.z - e._lastPos.z) / Math.max(dt, 1e-3); e._lastPos.copy(e.pos);
     e._mv = (e._mv || 0) + (mv - (e._mv || 0)) * Math.min(1, dt * 8);
     try { e.model.setMoveSpeed?.(e._mv); } catch (err) { /* optional */ }
-    try { e.model.update?.(sdt); } catch (err) { if (!e._err) { e._err = 1; console.warn('[enemies] model.update', err); } }
-    if (e.flinchT > 0) { e.flinchT -= dt; const k = Math.max(0, e.flinchT) / 0.28; e.root.rotation.x = e.dead ? 0 : -Math.sin(k * Math.PI) * (e.isBoss ? 0.045 : 0.07); }   // [u6] recoil on every hit
+    // [final] distant creatures are posed less often (every 2nd / 3rd frame, staggered) with the time that has passed
+    e.animDt = (e.animDt || 0) + sdt; { const h = game.input.head.pos, d2 = (h.x - e.pos.x) ** 2 + (h.z - e.pos.z) ** 2, every = e.dead ? 1 : d2 > 1600 ? 3 : d2 > 484 ? 2 : 1; if (every > 1 && (game.frameNo + i) % every) { updateBar(e, dt); continue; } }
+    const adt = e.animDt; e.animDt = 0;
+    try { e.model.update?.(adt); } catch (err) { if (!e._err) { e._err = 1; console.warn('[enemies] model.update', err); } }
+    if (e.kbX || e.kbZ) { const f = Math.exp(-9 * dt); if (!e.dead) { e.pos.x += e.kbX * dt; e.pos.z += e.kbZ * dt; } e.kbX *= f; e.kbZ *= f; if (Math.abs(e.kbX) + Math.abs(e.kbZ) < 0.05) e.kbX = e.kbZ = 0; }   // [final]
+    if (e.flinchT > 0) { e.flinchT -= dt; const k = Math.max(0, e.flinchT) / 0.28; e.root.rotation.x = e.dead ? 0 : -Math.sin(k * Math.PI) * (e.isBoss ? 0.045 : 0.07) * (e.heavyHit ? 2 : 1); }   // [u6] recoil on every hit
     e.root.updateMatrixWorld(true);
     updateBar(e, dt);
   }

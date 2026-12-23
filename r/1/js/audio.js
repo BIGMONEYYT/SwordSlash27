@@ -13,7 +13,10 @@ function ensureCtx() {
   ctx = new AC({ latencyHint: 'interactive' });
   master = ctx.createGain(); master.gain.value = vol;
   const comp = ctx.createDynamicsCompressor(); comp.threshold.value = -14; comp.ratio.value = 4; comp.attack.value = 0.004; comp.release.value = 0.2;
-  master.connect(comp); comp.connect(ctx.destination);
+  // [final] glue compressor, then a brick-wall style limiter: a crowded fight can no longer clip
+  const lim = ctx.createDynamicsCompressor(); lim.threshold.value = -5; lim.knee.value = 0; lim.ratio.value = 20; lim.attack.value = 0.001; lim.release.value = 0.09;
+  const trim = ctx.createGain(); trim.gain.value = 0.86; lim.connect(trim);
+  master.connect(comp); comp.connect(lim); trim.connect(ctx.destination);
   sfxBus = ctx.createGain(); sfxBus.connect(master);
   ambBus = ctx.createGain(); ambBus.gain.value = 0.55; ambBus.connect(master);
   const len = ctx.sampleRate * 2;
@@ -22,9 +25,16 @@ function ensureCtx() {
   for (let i = 0; i < len; i++) { last = (last + 0.02 * (Math.random() * 2 - 1)) / 1.02; b[i] = last * 3.5; }
   return ctx;
 }
+// [final] store rule: no sound while the headset is off / the app is in the background; it comes back by itself
+function hiddenNow() { return document.visibilityState === 'hidden' || game?.renderer?.xr?.getSession?.()?.visibilityState === 'hidden'; }
+function syncHidden() {
+  if (!ctx) return;
+  if (hiddenNow()) { if (ctx.state === 'running') ctx.suspend().catch(() => {}); }
+  else if (unlocked && ctx.state !== 'running') ctx.resume().catch(() => {});
+}
 function unlock() {
   if (!ensureCtx()) return;
-  if (ctx.state !== 'running') ctx.resume().catch(() => {});
+  if (ctx.state !== 'running' && !hiddenNow()) ctx.resume().catch(() => {});
   unlocked = true;
   if (wantAmbient && !amb) ambient(wantAmbient);
 }
@@ -38,8 +48,7 @@ function out(opts, t0) {
     if (p.positionX) { p.positionX.setValueAtTime(opts.pos.x, t0); p.positionY.setValueAtTime(opts.pos.y, t0); p.positionZ.setValueAtTime(opts.pos.z, t0); } else p.setPosition(opts.pos.x, opts.pos.y, opts.pos.z);
     g.connect(p); p.connect(sfxBus);
   } else g.connect(sfxBus);
-  voices.n++; setTimeout(() => { voices.n--; try { g.disconnect(); } catch (_) {} }, ((opts.dur || 1) + 0.2) * 1000);
-  return g;
+  voices.n++; return g;   // [final] released by play() after the recipe's real length (short taps freed late, long thunder was cut)
 }
 function env(node, t, a, peak, dec, end = 0.0001) {
   node.gain.setValueAtTime(0.0001, t); node.gain.exponentialRampToValueAtTime(peak, t + a); node.gain.exponentialRampToValueAtTime(end, t + a + dec);
@@ -76,8 +85,18 @@ const R = {
     return 2.0;
   },
   clang(d, t, p) { noise(d, t, 'bandpass', 3500, 2000, 2, 0.001, 0.08, 0.5); metal(d, t, 620 * p * (0.95 + Math.random() * 0.1), 0.9, 0.35); return 1.0; },
-  block(d, t, p) { return R.clang(d, t, p * 0.8); },
-  parry(d, t, p) { R.clang(d, t, p * 1.15); noise(d, t, 'highpass', 5000, 8000, 0.7, 0.002, 0.3, 0.15); return 1.0; },
+  // [final] block = dull, short, heavy; parry = bright ring that sings on
+  block(d, t, p) { tone(d, t, 'sine', 170 * p, 70 * p, 0.002, 0.12, 0.45); noise(d, t, 'bandpass', 2200, 1200, 1.5, 0.001, 0.07, 0.5); metal(d, t, 410 * p * (0.95 + Math.random() * 0.1), 0.35, 0.28); return 0.6; },
+  parry(d, t, p) { noise(d, t, 'highpass', 4500, 8000, 0.7, 0.001, 0.09, 0.4); metal(d, t, 930 * p, 1.5, 0.34, [1, 1.51, 2.76, 5.4, 8.1]); tone(d, t + 0.02, 'sine', 2790 * p, 2800 * p, 0.004, 1.3, 0.1); tone(d, t, 'sine', 150 * p, 60 * p, 0.002, 0.1, 0.35); return 1.7; },
+  // [final] heavy blow: deep body thump + crack + low crunch; material layers on top
+  hitHeavy(d, t, p) { tone(d, t, 'sine', 118 * p, 34 * p, 0.003, 0.34, 0.95); tone(d, t, 'triangle', 220 * p, 60 * p, 0.002, 0.12, 0.35); noise(d, t, 'bandpass', 2600, 700, 0.9, 0.001, 0.07, 0.65); noise(d, t + 0.015, 'lowpass', 900, 160, 0.8, 0.004, 0.24, 0.6, brownBuf); return 0.5; },
+  hitArmor(d, t, p) { metal(d, t, (520 + Math.random() * 90) * p, 0.32, 0.26, [1, 2.3, 3.7, 5.9]); noise(d, t, 'highpass', 3500, 5000, 0.8, 0.001, 0.05, 0.3); return 0.4; },
+  hitStone(d, t, p) { noise(d, t, 'bandpass', 1500 * p, 500, 1.2, 0.001, 0.09, 0.6); tone(d, t, 'triangle', 190 * p, 90 * p, 0.001, 0.07, 0.4); for (let i = 0; i < 4; i++) noise(d, t + 0.06 + i * 0.04 + Math.random() * 0.03, 'bandpass', 1800 + Math.random() * 1500, 900, 4, 0.001, 0.03, 0.18); return 0.4; },
+  hitWood(d, t, p) { tone(d, t, 'triangle', 310 * p, 180 * p, 0.001, 0.08, 0.4); tone(d, t, 'sine', 520 * p, 400 * p, 0.001, 0.05, 0.2); noise(d, t, 'bandpass', 1100, 600, 2, 0.001, 0.06, 0.3); return 0.25; },
+  // an attacker's breath-in: rising growly grunt, sits on the wind-up
+  tell(d, t, p) { const o = ctx.createOscillator(), f = ctx.createBiquadFilter(), g = ctx.createGain(); o.type = 'sawtooth'; o.frequency.setValueAtTime(95 * p, t); o.frequency.exponentialRampToValueAtTime(175 * p, t + 0.28); f.type = 'bandpass'; f.frequency.setValueAtTime(420 * p, t); f.frequency.linearRampToValueAtTime(900 * p, t + 0.28); f.Q.value = 1.6; env(g, t, 0.16, 0.42, 0.2); o.connect(f); f.connect(g); g.connect(d); o.start(t); o.stop(t + 0.45); noise(d, t, 'bandpass', 700, 1500, 1.5, 0.15, 0.16, 0.12); return 0.5; },
+  thunder(d, t, p) { noise(d, t, 'highpass', 1800 * p, 500, 0.5, 0.002, 0.12, 0.3); for (let i = 0; i < 6; i++) { const k = i ? i * 0.32 + Math.random() * 0.3 : 0; noise(d, t + k, 'lowpass', (420 - i * 45) * p, 70 * p, 0.7, 0.01 + i * 0.05, 0.9 + i * 0.3, 0.95 / (1 + i * 0.45), brownBuf); } tone(d, t, 'sine', 62 * p, 30 * p, 0.02, 1.6, 0.4); return 4.2; },
+  victory(d, t, p) { for (const [f, k, l] of [[196, 0, 0.35], [261.6, 0.22, 0.35], [329.6, 0.44, 0.35], [392, 0.66, 1.9], [523.3, 0.66, 1.9], [659.3, 0.7, 1.9], [130.8, 0.66, 2.2]]) { tone(d, t + k, 'sawtooth', f * p, f * p, 0.03, l, 0.055, 5); tone(d, t + k, 'triangle', f * p, f * p, 0.02, l * 1.1, 0.15); } for (const k of [0, 0.22, 0.44, 0.66, 0.9, 1.14]) { tone(d, t + k, 'sine', 105, 42, 0.003, 0.3, 0.5); noise(d, t + k, 'lowpass', 700, 200, 0.7, 0.002, 0.09, 0.2); } for (let i = 0; i < 12; i++) tone(d, t + 0.8 + i * 0.09, 'sine', 1568 * (1 + (i % 4) * 0.25) * p, 0, 0.003, 0.3, 0.035); return 3.4; },
   hit(d, t, p) { tone(d, t, 'sine', 140 * p, 45 * p, 0.003, 0.18, 0.6); noise(d, t, 'lowpass', 1800, 300, 0.8, 0.002, 0.12, 0.5); return 0.3; },
   // [u6] finisher: grinding resistance (stuttering low scrape) + heavy thud
   grind(d, t, p) { for (let i = 0; i < 6; i++) noise(d, t + i * 0.055, 'bandpass', (520 + i * 40) * p, 260 * p, 3, 0.01, 0.07, 0.22 - i * 0.02, brownBuf); tone(d, t, 'sawtooth', 70 * p, 55 * p, 0.03, 0.35, 0.05); return 0.5; },
@@ -101,6 +120,15 @@ const R = {
     }
     noise(d, t, 'bandpass', 300, 900, 1.5, 0.3, 1.8, 0.35, brownBuf); return 2.5;
   },
+  // [final] footsteps by surface, landing and vaulting
+  step_stone(d, t, p) { tone(d, t, 'sine', 130 * p, 70 * p, 0.002, 0.05, 0.4); noise(d, t, 'bandpass', 1900 * p, 1200, 1.4, 0.001, 0.035, 0.35); noise(d, t + 0.055, 'bandpass', 2600 * p, 1800, 1.2, 0.004, 0.03, 0.12); return 0.15; },
+  step_dirt(d, t, p) { tone(d, t, 'sine', 105 * p, 55 * p, 0.003, 0.07, 0.4); noise(d, t, 'lowpass', 900 * p, 350, 0.7, 0.004, 0.09, 0.45); for (let i = 0; i < 3; i++) noise(d, t + 0.03 + Math.random() * 0.07, 'bandpass', 2500 + Math.random() * 1500, 2000, 3, 0.001, 0.015, 0.1); return 0.2; },
+  step_grass(d, t, p) { tone(d, t, 'sine', 90 * p, 50 * p, 0.004, 0.07, 0.28); noise(d, t, 'bandpass', 3200 * p, 1800, 0.7, 0.025, 0.11, 0.2); noise(d, t + 0.05, 'highpass', 4500, 3500, 0.6, 0.02, 0.07, 0.08); return 0.22; },
+  step_snow(d, t, p) { tone(d, t, 'sine', 80 * p, 48 * p, 0.005, 0.08, 0.3); for (let i = 0; i < 6; i++) noise(d, t + i * 0.018, 'bandpass', (1100 + Math.random() * 900) * p, 700, 2.5, 0.003, 0.03, 0.24); return 0.22; },
+  step_ice(d, t, p) { tone(d, t, 'sine', 210 * p, 120 * p, 0.001, 0.04, 0.3); noise(d, t, 'bandpass', 3800 * p, 3000, 2, 0.001, 0.03, 0.3); tone(d, t, 'sine', 1900 * p, 1850 * p, 0.001, 0.09, 0.05); return 0.15; },
+  step_water(d, t, p) { noise(d, t, 'bandpass', 900 * p, 2200, 1.1, 0.02, 0.16, 0.4); for (let i = 0; i < 4; i++) { const f = 420 + Math.random() * 500; tone(d, t + 0.04 + i * 0.035, 'sine', f, f * 1.7, 0.004, 0.04, 0.1); } return 0.3; },
+  land(d, t, p) { tone(d, t, 'sine', 95 * p, 40 * p, 0.003, 0.16, 0.6); noise(d, t, 'lowpass', 500, 180, 0.7, 0.003, 0.12, 0.35, brownBuf); return 0.25; },
+  vault(d, t, p) { noise(d, t, 'bandpass', 500 * p, 1500, 0.8, 0.09, 0.2, 0.35); noise(d, t + 0.05, 'bandpass', 2400, 1500, 1, 0.05, 0.12, 0.1); tone(d, t, 'sine', 100 * p, 60, 0.003, 0.08, 0.35); return 0.4; },
   step(d, t, p) { noise(d, t, 'lowpass', 700 * p, 200, 0.8, 0.004, 0.08, 0.25); return 0.15; },
   hammer(d, t, p) { tone(d, t, 'sine', 120, 60, 0.002, 0.12, 0.5); metal(d, t, 880 * p, 0.7, 0.3, [1, 2.4, 3.9, 6.1]); noise(d, t, 'highpass', 3000, 6000, 1, 0.001, 0.05, 0.3); return 0.9; },
   forge(d, t, p) { R.hammer(d, t, p); R.hammer(d, t + 0.32, p * 1.05); noise(d, t + 0.5, 'highpass', 4000, 2000, 0.5, 0.05, 1.0, 0.12); R.crystal(d, t + 0.7, p); return 1.8; },
@@ -117,15 +145,17 @@ const R = {
   portal(d, t, p) { noise(d, t, 'bandpass', 200, 3000, 3, 0.4, 1.2, 0.25); tone(d, t, 'sine', 110 * p, 440 * p, 0.3, 1.2, 0.15); return 1.7; },
 };
 
+// [final] loudness balance (measured offline): menu < steps < swings < hits < heavy hits < big moments
+const LEVEL = { whoosh: 2.4, swing: 2.4, skill: 3, tell: 1.7, grind: 2.6, levelup: 1.5, beep: 1.6, portal: 1.5, respawn: 1.4, step_water: 1.9, step_stone: 1.15, step_grass: 1.35, step_snow: 1.2, step_dirt: 1.1 };
 export function play(name, opts = {}) {
   if (!ctx || !unlocked || ctx.state !== 'running') return;
   const fn = R[name]; if (!fn) return;
   const now = ctx.currentTime;
   if (lastPlay[name] && now - lastPlay[name] < 0.03) return; lastPlay[name] = now;
-  if (voices.n > 28 && !['levelup', 'click', 'death', 'roar'].includes(name)) return;
+  if (voices.n > 28 && !['levelup', 'click', 'death', 'roar', 'victory', 'thunder', 'hitHeavy', 'parry'].includes(name)) return;
   let p = opts.pitch ?? 1; if (opts.pos && !opts.pitch) p *= 0.94 + Math.random() * 0.12;
-  const o = { pos: opts.pos, vol: Math.min(2, opts.vol ?? 1), dur: 2.6 };
-  try { const dst = out(o, now); fn(dst, now + 0.005, p); } catch (err) { console.warn('[audio]', name, err); }
+  const o = { pos: opts.pos, vol: Math.min(2, opts.vol ?? 1) * (LEVEL[name] ?? 1) };
+  try { const dst = out(o, now), len = fn(dst, now + 0.005, p) || 1; setTimeout(() => { voices.n--; try { dst.disconnect(); } catch (_) {} }, (len + 0.35) * 1000); } catch (err) { console.warn('[audio]', name, err); }
 }
 
 /* ---------- ambience ---------- */
@@ -142,8 +172,11 @@ function lfo(param, rate, depth) {
 const AMB = {
   hub(a) { const w = loopNoise(brownBuf, 'lowpass', 500, 0.5, 0.35); lfo(w.g.gain, 0.07, 0.15); loopNoise(noiseBuf, 'bandpass', 900, 0.6, 0.02); a.events = { bird: [4, 10], hammer: [5, 9], fire: [0.3, 1.2] }; },
   floor1(a) { const w = loopNoise(brownBuf, 'lowpass', 700, 0.5, 0.4); lfo(w.g.gain, 0.09, 0.2); const l = loopNoise(noiseBuf, 'highpass', 5000, 0.5, 0.015); lfo(l.g.gain, 0.13, 0.01); a.events = { bird: [0.8, 3], cricket: [3, 7] }; },
-  floor2(a) { const r = loopNoise(brownBuf, 'lowpass', 120, 0.7, 0.9); lfo(r.g.gain, 0.05, 0.3); loopNoise(noiseBuf, 'bandpass', 300, 0.5, 0.04); a.events = { crackle: [0.15, 0.9], bubble: [1.5, 4], rumble: [8, 16] }; },
+  floor2(a) { const r = loopNoise(brownBuf, 'lowpass', 120, 0.7, 0.5); lfo(r.g.gain, 0.05, 0.18); loopNoise(noiseBuf, 'bandpass', 300, 0.5, 0.04); a.events = { crackle: [0.15, 0.9], bubble: [1.5, 4], rumble: [8, 16] }; },
   floor3(a) { const w = loopNoise(noiseBuf, 'bandpass', 600, 3, 0.18); lfo(w.f.frequency, 0.11, 350); lfo(w.g.gain, 0.07, 0.1); loopNoise(brownBuf, 'lowpass', 300, 0.5, 0.3); a.events = { tinkle: [3, 8], gust: [6, 12] }; },
+  // [final] floor 4: still, dripping marsh; frogs, reeds, a far-off drowned bell. floor 5: driving rain, howling battlements, distant thunder, creaking iron
+  floor4(a) { const w = loopNoise(brownBuf, 'lowpass', 380, 0.5, 0.3); lfo(w.g.gain, 0.06, 0.12); const r = loopNoise(noiseBuf, 'bandpass', 2600, 0.8, 0.022); lfo(r.g.gain, 0.11, 0.016); const l = loopNoise(brownBuf, 'bandpass', 210, 1.4, 0.35); lfo(l.g.gain, 0.31, 0.16); a.events = { drip: [0.5, 2.2], frog: [1.6, 5], cricket: [2, 5], bubble: [4, 9], farbell: [22, 45], gust: [14, 26] }; },
+  floor5(a) { const rain = loopNoise(noiseBuf, 'highpass', 2400, 0.4, 0.05); lfo(rain.g.gain, 0.08, 0.018); loopNoise(noiseBuf, 'bandpass', 900, 0.5, 0.03); const w = loopNoise(noiseBuf, 'bandpass', 420, 4, 0.2); lfo(w.f.frequency, 0.09, 230); lfo(w.g.gain, 0.06, 0.12); loopNoise(brownBuf, 'lowpass', 160, 0.6, 0.5); a.events = { gust: [4, 9], drip: [0.4, 1.4], creak: [9, 20], farthunder: [16, 34] }; },
   duel(a) { const w = loopNoise(brownBuf, 'lowpass', 400, 0.5, 0.3); lfo(w.g.gain, 0.08, 0.1); a.events = {}; },
 };
 const AEV = {
@@ -155,13 +188,18 @@ const AEV = {
   bubble(t) { const d = ambDst(0.5); tone(d, t, 'sine', 120 + Math.random() * 80, 300, 0.01, 0.12, 0.25); },
   rumble(t) { const d = ambDst(0.8); noise(d, t, 'lowpass', 90, 60, 1, 0.8, 2.5, 0.6, brownBuf); },
   tinkle(t) { const d = ambDst(0.4); [3136, 3951, 4699].forEach((f, i) => tone(d, t + i * 0.07, 'sine', f, f, 0.003, 0.6, 0.03)); },
+  drip(t) { const d = ambDst(0.35 + Math.random() * 0.35), f = 700 + Math.random() * 900; tone(d, t, 'sine', f, f * 2.1, 0.002, 0.05, 0.12); if (Math.random() < 0.4) tone(d, t + 0.09, 'sine', f * 1.3, f * 2.4, 0.002, 0.04, 0.06); },
+  frog(t) { const d = ambDst(0.5 + Math.random() * 0.4), f = 95 + Math.random() * 70, n = 1 + (Math.random() * 3 | 0); for (let q = 0; q < n; q++) for (let i = 0; i < 7; i++) { const o = t + q * 0.42 + i * 0.026; tone(d, o, 'sawtooth', f, f * 1.12, 0.004, 0.018, 0.09); tone(d, o, 'sine', f * 5.2, f * 5.6, 0.004, 0.018, 0.05); } },
+  farbell(t) { const d = ambDst(0.5); metal(d, t, 138, 4.5, 0.16, [1, 2.0, 2.76, 4.07]); metal(d, t + 2.2, 138, 4, 0.07, [1, 2.0, 2.76]); },
+  creak(t) { const d = ambDst(0.35), o = ctx.createOscillator(), f = ctx.createBiquadFilter(), g = ctx.createGain(); o.type = 'sawtooth'; o.frequency.setValueAtTime(58, t); o.frequency.linearRampToValueAtTime(84, t + 0.5); o.frequency.linearRampToValueAtTime(63, t + 1.1); f.type = 'bandpass'; f.frequency.setValueAtTime(900, t); f.frequency.linearRampToValueAtTime(1500, t + 0.6); f.Q.value = 7; env(g, t, 0.35, 0.22, 0.75); o.connect(f); f.connect(g); g.connect(d); o.start(t); o.stop(t + 1.3); },
+  farthunder(t) { const d = ambDst(0.55); for (let i = 0; i < 4; i++) noise(d, t + i * 0.5, 'lowpass', 170 - i * 20, 60, 0.7, 0.3, 1.3, 0.55 / (1 + i * 0.4), brownBuf); },
   gust(t) { const d = ambDst(0.6); noise(d, t, 'bandpass', 400, 1200, 2, 1.2, 2.2, 0.2); },
 };
 function ambDst(v) {
   const g = ctx.createGain(); g.gain.value = v;
   const pan = ctx.createStereoPanner ? ctx.createStereoPanner() : null;
   if (pan) { pan.pan.value = Math.random() * 1.6 - 0.8; g.connect(pan); pan.connect(amb.gain); } else g.connect(amb.gain);
-  setTimeout(() => { try { g.disconnect(); } catch (_) {} }, 4000); return g;
+  setTimeout(() => { try { g.disconnect(); } catch (_) {} }, 8000); return g;
 }
 
 export function ambient(areaId) {
@@ -202,8 +240,15 @@ export function init(g) {
   vol = g.state?.settings?.vol ?? 0.8;
   const gesture = () => unlock();
   for (const ev of ['pointerdown', 'keydown', 'touchstart', 'click']) addEventListener(ev, gesture, { passive: true });
-  g.renderer?.xr?.addEventListener?.('sessionstart', gesture);
-  ensureCtx();
+  const onSession = () => {   // [final] the installed app is in VR before this module loads: without this it stayed silent
+    const s = g.renderer?.xr?.getSession?.(); if (!s) return; gesture();
+    s.addEventListener('visibilitychange', syncHidden);
+    for (const ev of ['selectstart', 'squeezestart', 'selectend']) s.addEventListener(ev, () => { if (ctx?.state !== 'running') unlock(); });   // a trigger press counts as a tap for the browser's sound rule
+  };
+  g.renderer?.xr?.addEventListener?.('sessionstart', onSession);
+  g.renderer?.xr?.addEventListener?.('sessionend', () => setTimeout(syncHidden, 0));
+  document.addEventListener('visibilitychange', syncHidden);
+  ensureCtx(); onSession();   // [final]
   g.on?.('areaChanged', (e) => ambient(e?.area));
   g.on?.('levelUp', () => play('levelup'));
   g.on?.('playerDied', () => play('death'));

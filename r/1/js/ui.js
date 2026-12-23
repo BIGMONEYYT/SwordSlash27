@@ -398,12 +398,33 @@ function drawSettings(P) {
   { const n = game.net, gm = n?.gameMode || 'normal', inHub = !game.area || game.area === 'hub';   // [u3] game mode (PvP Mode)
     row('Game mode'); ['normal', 'pvp'].forEach((v, i) => P.btn('set:mode' + v, 420 + i * 170, y, 155, 64, v === 'pvp' ? 'PvP Mode' : 'Normal', () => n?.setMode?.(v), { active: gm === v, size: 26, enabled: !!n?.setMode && (inHub || gm === v) }));
     if (!inHub) P.text('Change in Emberhold', 760, y + 32, { size: 22, color: C.faint }); y += 86; }
+  { const here = !game.area || game.area === 'hub', blocked = !!(game.net?.inCombat || game.net?.duel);   // [final] always a way home (stuck, lost); not a way out of a player fight
+    P.btn('gohome', 410, 730, 400, 56, here ? 'You are in Emberhold' : blocked ? 'Not while in combat' : 'Return to Emberhold', () => { if (game.net?.inCombat || game.net?.duel || game.player?.alive === false) { sfx('error'); return; } ui.travel('hub'); }, { enabled: !here && !blocked, icon: 'portal', iconSize: 34, size: 26 }); }
   P.btn('reset', 60, 730, 320, 56, 'Reset character', () => { E()?.resetSave?.(); toast('Started a new character'); }, { danger: true, confirm: true, confirmLabel: 'Really reset?', size: 26 });
-  P.text('Settings are saved automatically.', 1140, 758, { size: 24, align: 'right', color: C.faint });
+  P.text('Saved automatically', 1140, 758, { size: 24, align: 'right', color: C.faint });
 }
 
 /* ---------- [u5] Room: public / private rooms (Gorilla-Tag style), up to 10 players (net.roomInfo / quickJoin / privateRoom) ---------- */
 const CODE_KEYS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';   // same alphabet as net.js (no 0/O, 1/I/L)
+const SUPPORT = 'github.com/BIGMONEYYT/SwordSlash27/issues';   // [final] same address as the privacy page
+function drawPlayerCard(P, X0) {   // [final] player safety: hide or report someone (works for everyone in the room list)
+  const n = game.net, p = (n?.players?.() || []).find((q) => q.pid === st.roomSel); if (!p) { st.roomSel = null; return false; }
+  P.rect(X0, 100, 490, 680, 20, C.bg2, 'rgba(255,255,255,0.1)', 2);
+  drawIcon(P.ctx, 'person', X0 + 56, 156, 64, p.hidden ? C.faint : C.dim);
+  P.text(p.name, X0 + 100, 142, { size: 38, weight: 800, serif: true, color: C.gold, maxW: 370 });
+  P.text('Level ' + p.level + (p.hidden ? ' · hidden' : ''), X0 + 100, 182, { size: 24, color: C.dim });
+  if (st.roomReport) {
+    P.text('Report this player', X0 + 24, 256, { size: 30, weight: 800 });
+    ['On a phone or computer, open this page', 'and tell us the player name and what', 'happened. The page is public, so leave', 'out private details.'].forEach((l, i) => P.text(l, X0 + 24, 304 + i * 36, { size: 25, color: C.dim, maxW: 446 }));
+    P.rect(X0 + 16, 462, 458, 60, 12, '#14111a', C.gold, 2); P.text(SUPPORT, X0 + 245, 493, { size: 25, align: 'center', weight: 800, maxW: 440 });
+  } else {
+    P.btn('pc:hide', X0 + 24, 230, 442, 86, p.hidden ? 'Show player' : 'Hide player', () => { n.hidePlayer(p.pid, !p.hidden); }, { primary: !p.hidden, size: 32 });
+    ['You will not see them, they can\'t hit you,', 'and their requests are declined.', 'Remembered next time you meet.'].forEach((l, i) => P.text(l, X0 + 28, 344 + i * 32, { size: 23, color: C.dim, maxW: 440 }));
+    P.btn('pc:report', X0 + 24, 462, 442, 76, 'Report', () => { st.roomReport = true; }, { danger: true, size: 30 });
+  }
+  P.btn('pc:back', X0 + 24, 680, 442, 76, 'Back', () => { if (st.roomReport) st.roomReport = false; else st.roomSel = null; }, { size: 30 });
+  return true;
+}
 function drawRoom(P) {
   const n = game.net, ri = n?.roomInfo || null, on = !!(n?.status?.enabled && n.quickJoin);
   const max = ri?.max || n?.maxPlayers || 10, priv = !!ri?.private;
@@ -418,7 +439,7 @@ function drawRoom(P) {
     y += 150;
   }
   const count = ri?.connected ? ri.count : (on ? 0 : 1);
-  if (!on) P.text(n ? 'Offline (solo)' : 'Multiplayer not loaded', 60, y + 24, { size: 28, color: C.faint, weight: 700 });
+  if (!on) P.text(n ? (n.status?.text || 'Offline (solo)') : 'Multiplayer not loaded', 60, y + 24, { size: 28, color: C.faint, weight: 700 });
   else if (!ri?.connected) P.text(n.status?.text || 'Joining…', 60, y + 24, { size: 28, color: C.gold, weight: 700, maxW: 560 });
   else P.text(`${count} / ${max} players`, 60, y + 24, { size: 34, color: C.green, weight: 800 });
   for (let i = 0; i < max; i++) P.rect(60 + i * 56, y + 52, 46, 20, 10, i < count ? (priv ? '#c9a2ff' : C.green) : 'rgba(255,255,255,0.08)');   // slots
@@ -427,13 +448,16 @@ function drawRoom(P) {
   const rowH = Math.min(64, Math.floor((770 - y) / Math.max(1, Math.ceil(players.length / 2))));
   players.forEach((p, i) => {
     const x = 50 + (i % 2) * 296, yy = y + Math.floor(i / 2) * rowH, h = rowH - 8;
-    P.rect(x, yy, 284, h, 12, p.me ? '#3a3020' : C.card, p.me ? C.gold : null, 2);
+    const hv = !p.me && P.region('rp:' + p.pid, x, yy, 284, h, () => { st.roomSel = p.pid; st.roomReport = false; st.roomKeypad = false; });   // [final] tap a player: hide / report
+    const gone = !p.me && !!n?.isHidden?.(p.pid);
+    P.rect(x, yy, 284, h, 12, p.me ? '#3a3020' : hv ? C.cardHi : C.card, p.me || st.roomSel === p.pid ? C.gold : null, 2);
     drawIcon(P.ctx, 'person', x + 28, yy + h / 2, 34, p.me ? C.gold : C.dim);
-    P.text(p.name + (p.me ? ' (you)' : ''), x + 54, yy + h / 2 - (p.level ? 9 : 0), { size: 24, weight: 800, maxW: 220, color: p.me ? C.gold : C.text });
+    P.text(p.name + (p.me ? ' (you)' : gone ? ' (hidden)' : ''), x + 54, yy + h / 2 - (p.level ? 9 : 0), { size: 24, weight: 800, maxW: 220, color: p.me ? C.gold : C.text });
     if (p.level) P.text('Lv ' + p.level, x + 54, yy + h / 2 + 15, { size: 18, color: C.dim, weight: 700 });
   });
   // ---- right: actions, or the code keypad
   const X0 = 680;
+  if (st.roomSel && drawPlayerCard(P, X0)) return;   // [final]
   if (st.roomKeypad) {
     P.text('Enter the room code', X0, 128, { size: 30, color: C.gold, weight: 800 });
     const e = st.roomEntry || '', bad = st.roomErr && performance.now() - st.roomErr < 1500;
@@ -462,6 +486,7 @@ function drawRoom(P) {
   P.btn('room:join', X0, 448, 490, 100, 'Join Private', () => { st.roomKeypad = true; st.roomEntry = ''; sfx('click'); }, { icon: 'plus', iconSize: 36, size: 34, enabled: on });
   P.text('Type a friend\'s room code.', X0 + 4, 570, { size: 22, color: C.dim, maxW: 490 });
   if (priv) P.btn('room:leave', X0, 630, 490, 80, 'Leave private room', () => { n.quickJoin(); sfx('close'); }, { danger: true, size: 28, enabled: on });
+  if (n?.hiddenCount && !priv) P.btn('room:unhide', X0, 630, 490, 64, `Show hidden players again (${n.hiddenCount})`, () => n.unhideAll(), { size: 24 });   // [final]
   P.text('Your party follows you into private rooms.', X0 + 245, 752, { size: 20, color: C.faint, align: 'center', maxW: 490 });
 }
 
@@ -485,11 +510,13 @@ function drawSocial(P, y0) {
   players.slice(st.socialPage * per, st.socialPage * per + per).forEach((p, i) => {
     const y = y0 + 106 + i * 104; P.rect(30, y, 730, 92, 16, C.card);
     drawIcon(P.ctx, 'person', 76, y + 46, 52, p.inMyParty ? C.green : C.dim);
-    P.text(p.name, 116, y + 32, { size: 32, weight: 800, maxW: 230 }); P.text(`Level ${p.level}${p.inMyParty ? ' · party' : ''}${p.inDuel ? ' · dueling' : ''}`, 116, y + 66, { size: 24, color: p.inMyParty ? C.green : C.dim });
+    P.text(p.name, 116, y + 32, { size: 32, weight: 800, maxW: 170, color: p.hidden ? C.faint : C.text }); P.text(`Level ${p.level}${p.hidden ? ' · hidden' : ''}${p.inMyParty ? ' · party' : ''}${p.inDuel ? ' · dueling' : ''}`, 116, y + 66, { size: 24, color: p.inMyParty ? C.green : C.dim, maxW: 176 });
     const busy = !!n?.trade || !!n?.duel;
-    P.btn('inv:' + p.pid, 360, y + 14, 120, 64, p.inMyParty ? 'Party' : 'Invite', () => n.invite(p.pid), { enabled: !p.inMyParty && !pfull && !p.partyId, size: 26 });
-    P.btn('trd:' + p.pid, 490, y + 14, 120, 64, 'Trade', () => n.requestTrade(p.pid), { enabled: !busy, size: 26 });
-    P.btn('due:' + p.pid, 620, y + 14, 120, 64, 'Duel', () => n.requestDuel(p.pid), { enabled: !busy && !p.inDuel, size: 26 });
+    P.btn('inv:' + p.pid, 300, y + 14, 106, 64, p.inMyParty ? 'Party' : 'Invite', () => n.invite(p.pid), { enabled: !p.hidden && !p.inMyParty && !pfull && !p.partyId, size: 26 });
+    P.btn('trd:' + p.pid, 414, y + 14, 106, 64, 'Trade', () => n.requestTrade(p.pid), { enabled: !p.hidden && !busy, size: 26 });
+    if (n?.duel?.opp === p.pid) P.btn('yield:' + p.pid, 528, y + 14, 106, 64, 'Give up', () => n.yieldDuel(), { danger: true, confirm: true, confirmLabel: 'Sure?', size: 24 });   // [final] a duel had no way out
+    else P.btn('due:' + p.pid, 528, y + 14, 106, 64, 'Duel', () => n.requestDuel(p.pid), { enabled: !p.hidden && !busy && !p.inDuel, size: 26 });
+    P.btn('more:' + p.pid, 642, y + 14, 106, 64, 'More', () => { st.roomSel = p.pid; st.roomReport = false; st.roomKeypad = false; ui.open('backpack', { tab: 'room', reposition: false }); }, { size: 26 });   // [final] hide / report
   });
   if (pages > 1) P.scrollArrows('soc', 270, y0 + 630, st.socialPage, pages, (pg) => { st.socialPage = pg; });
   // party
@@ -891,7 +918,7 @@ function glowPlace(t) {
   if (t.kind === 'portal') { const p = t.p; _gp.x = p.pos.x; _gp.z = p.pos.z; _gp.y = Math.max(groundY(p.pos.x, p.pos.z, p.pos.y), p.pos.y || 0); _gp.r = (p.radius || 1) * 1.02; _gp.h = 1.5; _gp.col = 0x9fc4ff; return; }
   const n = t.n; let x = n.pos?.x ?? 0, z = n.pos?.z ?? 0;
   if (n.obj?.getWorldPosition) { n.obj.getWorldPosition(_v[5]); x = _v[5].x; z = _v[5].z; }
-  _gp.x = x; _gp.z = z; _gp.y = groundY(x, z, n.interactPos?.y ?? 0); _gp.r = n.role === 'barter' ? 1.65 : 0.6; _gp.h = n.role === 'barter' ? 2.4 : 2.0;   // [polish] clear the new plinth _gp.col = 0xffb453;
+  _gp.x = x; _gp.z = z; _gp.y = groundY(x, z, n.interactPos?.y ?? 0); _gp.r = n.role === 'barter' ? 1.65 : 0.6; _gp.h = n.role === 'barter' ? 2.4 : 2.0; _gp.col = 0xffb453;   // [polish] clear the new plinth  [final] the colour had slipped into this comment: no glow at the shops
 }
 function interactWith(t) {
   const hand = interactHand();
@@ -1048,6 +1075,7 @@ export function init(g) {
   g.on?.('playerRespawn', () => { deathShown = false; deathP.show(false); });
   g.on?.('areaChanged', (e) => { ui.close(); target = null; targetKey = null; interactT = 0; ui.banner(String(e?.area || '')); hideWorldLabels(); labelsDirty = 3; });
   g.on?.('modeChanged', () => { labelsDirty = 2; });
+  g.on?.('recentred', () => { if (main.visible) { placeInFront(main.mesh, 0.8, -0.12, -0.12); headPose(_o.anchor, _q.hq); } if (deathP.visible) placeInFront(deathP.mesh, 1.2, -0.05, 0); if (popup.visible) placeInFront(popup.mesh, 0.9, -0.2, -0.15); });   // [final]
   g.on?.('net:request', (r) => { requests.push({ ...r, expires: performance.now() + (r.ttl || 20000) }); if (!popupReq) nextPopup(); });
   g.on?.('net:requestClosed', (r) => { const i = requests.findIndex((x) => x.id === r?.id); if (i >= 0) requests.splice(i, 1); if (popupReq?.id === r?.id) { popupReq = null; nextPopup(); } });
   for (const ev of ['net:players', 'net:party', 'net:status', 'net:room']) g.on?.(ev, () => { if (main.visible) main.dirty = true; });

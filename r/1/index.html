@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SwordSlash 27</title>
+<link rel="icon" type="image/png" sizes="64x64" href="assets/favicon.png">
+<link rel="icon" type="image/png" sizes="192x192" href="assets/icon-192.png">
+<link rel="apple-touch-icon" href="assets/icon-180.png">
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="theme-color" content="#221a15">
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #120d0a; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+  canvas { display: block; }
+  /* start screen: exactly title, subtitle, gold bar, GAME MODE, Normal / PvP Mode */
+  #menu { position: fixed; inset: 0; z-index: 2; display: flex; flex-direction: column; align-items: center; justify-content: flex-start;
+    padding-top: 7vh; box-sizing: border-box; color: #fbf1dc; text-shadow: 0 3px 12px #000a;
+    background: radial-gradient(ellipse at 50% 0%, #4a3c33 0%, #2c231d 40%, #221a15 70%); }
+  #menu::before { content: ''; position: absolute; left: 0; right: 0; top: 26vh; bottom: 0; z-index: -1;
+    background: linear-gradient(to bottom, #221a15 0%, #221a15cc 14%, #221a1500 42%), url(assets/menu_bg.jpg) center 10% / cover no-repeat; }
+  @media (min-aspect-ratio: 5/4) { #menu::before { top: 33vh; background-position: 0 0, center 4%; } }
+  #menu h1 { margin: 0; font-size: clamp(40px, 7.4vw, 92px); letter-spacing: 0.14em; font-weight: 800; line-height: 1.05; text-align: center; padding-left: 0.14em; }
+  #menu h2 { margin: 0.55em 0 0; font-size: clamp(18px, 3.1vw, 40px); letter-spacing: 0.34em; font-weight: 500; text-transform: uppercase; text-align: center; padding-left: 0.34em; opacity: 0.95; }
+  #loadBar { width: min(62vw, 700px); height: 12px; border-radius: 6px; margin-top: clamp(22px, 4.5vh, 52px); background: #00000040; overflow: hidden; }
+  #loadBar > div { height: 100%; width: 0%; border-radius: 6px; background: linear-gradient(#ffd75e, #f3c13c); box-shadow: 0 0 10px #ffcf5a66; transition: width 0.25s; }
+  #modeSel { display: flex; flex-direction: column; align-items: center; margin-top: clamp(22px, 4.5vh, 52px); }
+  #modeSel .lab { font-size: clamp(16px, 2.6vw, 30px); letter-spacing: 0.28em; font-weight: 600; padding-left: 0.28em; }
+  #modeSel .row { display: flex; gap: clamp(14px, 2.4vw, 30px); margin-top: clamp(14px, 2.6vh, 28px); }
+  #modeSel button { font: inherit; font-size: clamp(22px, 4vw, 46px); font-weight: 800; letter-spacing: 0.02em; border-radius: 22px; cursor: pointer;
+    padding: 0.45em 1.25em; min-width: 6.2em; display: flex; align-items: center; justify-content: center; gap: 0.45em; transition: all 0.15s; }
+  #modeSel button.on { color: #fff8ea; background: linear-gradient(#8c6418, #5a3c0c); border: 4px solid #ffd767; box-shadow: 0 0 16px #ffd76788, inset 0 1px 0 #ffffff33; text-shadow: 0 2px 6px #0008; }
+  #modeSel button.off { color: #e9e2d6cc; background: #ffffff1c; border: 4px solid #ffffff66; box-shadow: none; text-shadow: 0 2px 6px #0006; }
+  #modeSel svg { width: 1.05em; height: 1.05em; }
+  #vrBtn { display: none; }
+  #vrNote { display: none; margin-top: 18px; font-size: 18px; color: #ffd9a8; text-align: center; max-width: 80vw; }
+  #vrNote.err { display: block; }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+} }
+</script>
+<link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js">
+<link rel="modulepreload" href="./js/main.js">
+<script defer src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+</head>
+<body>
+<div id="menu">
+  <h1>SWORDSLASH 27</h1>
+  <h2>The Floors of Emberhold</h2>
+  <div id="loadBar"><div></div></div>
+  <div id="modeSel">
+    <div class="lab">GAME MODE</div>
+    <div class="row">
+      <button data-mode="normal" class="on">Normal</button>
+      <button data-mode="pvp" class="off"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 4l11 11M15 15l-2 4M15 15l4-2M17 17l3 3"/><path d="M20 4L9 15M9 15l2 4M9 15l-4-2M7 17l-3 3"/></svg>PvP Mode</button>
+    </div>
+  </div>
+  <button id="vrBtn" disabled>PLAY IN VR</button>
+  <div id="vrNote">Loading…</div>
+</div>
+<script>
+  // start screen: tapping a game mode picks it and enters VR (no other text on screen)
+  (function () {
+    const btns = document.querySelectorAll('#modeSel button'), vr = document.getElementById('vrBtn'), note = document.getElementById('vrNote');
+    let mode = (new URLSearchParams(location.search).get('mode')) || localStorage.getItem('ss27rpg-mode') || 'normal';
+    if (mode !== 'pvp') mode = 'normal';
+    const paint = () => btns.forEach((b) => { b.className = b.dataset.mode === mode ? 'on' : 'off'; });
+    paint();
+    btns.forEach((b) => b.addEventListener('click', () => {
+      mode = b.dataset.mode; paint();
+      try { localStorage.setItem('ss27rpg-mode', mode); } catch (e) {}
+      const g = window.__game; if (g && g.net && g.net.setMode) g.net.setMode(mode);
+      if (!vr.disabled) vr.click();          // same tap starts VR (keeps the browser's user-gesture)
+    }));
+    // only show the note when something is wrong (not on Quest / VR failed / load error)
+    new MutationObserver(() => { const t = note.textContent || ''; note.className = /could not|error|open this page/i.test(t) ? 'err' : ''; }).observe(note, { childList: true, characterData: true, subtree: true });
+  })();
+</script>
+<script type="module" src="./js/main.js"></script>
+</body>
+</html>

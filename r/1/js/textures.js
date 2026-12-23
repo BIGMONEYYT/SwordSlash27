@@ -15,6 +15,7 @@ export function tex(name, opts = {}) {
   const rep = opts.repeat == null ? null : (Array.isArray(opts.repeat) ? opts.repeat : [opts.repeat, opts.repeat]);
   const bkey = name + (srgb ? '|s' : '|l');
   const key = bkey + (rep ? '|' + rep.join('x') : '');
+  used.set(name, areaNo);   // [final]
   let t = cache.get(key);
   if (t) return t;
   let base = cache.get(bkey);
@@ -34,6 +35,14 @@ export function tex(name, opts = {}) {
   if (base.image) t.needsUpdate = true; else base.userData.clones.push(t);
   cache.set(key, t);
   return t;
+}
+
+// [final] graphics memory: a 1024 map with mipmaps is 5.6 MB, all areas together would not fit comfortably on a headset. Maps the new area
+// did not ask for are freed (the downloaded picture stays, so coming back only uploads again). Character maps (ch_*, fabric) always stay.
+const used = new Map(); let areaNo = 0;
+export function newArea() { areaNo++; }
+export function dropUnused() {
+  for (const [k, t] of cache) { const n = k.split('|')[0]; if (used.get(n) < areaNo && areaNo > 1 && !/^(ch_|fabric)/.test(n)) t.dispose(); }
 }
 
 // resolves when every texture requested so far has loaded (or failed)
@@ -111,7 +120,8 @@ export function signTexture(lines, { w = 512, h = 256, bg = '#5a3a20', fg = '#f3
 }
 
 export function init(game) {
-  try { maxAniso = Math.max(1, Math.min(16, game?.renderer?.capabilities?.getMaxAnisotropy?.() || 8)); } catch (e) { }
+  const phone = /Android|Quest|Oculus/i.test(navigator.userAgent);   // [final] headset GPU: 4x is the sweet spot (16x multiplies the cost of every ground read)
+  try { maxAniso = Math.max(1, Math.min(phone ? 4 : 16, game?.renderer?.capabilities?.getMaxAnisotropy?.() || 8)); } catch (e) { }
   for (const t of cache.values()) t.anisotropy = maxAniso;   // [tex] textures requested before init
   const api = { tex, ready, canvasTexture, glowTexture, labelTexture, bannerTexture, signTexture };
   if (game) game.textures = api;

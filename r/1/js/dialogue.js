@@ -298,6 +298,7 @@ export function init(g) {
   choice = game.ui.addPanel('dialogue', 860, 220, 0.5); choice.setScreen(scr_choice);
   g.on?.('areaChanged', () => collect());
   g.on?.('playerDied', () => closeChoices());
+  g.on?.('characterReset', () => { mem = {}; saveMem(); });   // [final]
   if (g.world?.npcs?.length) collect();
   Object.assign(api, { interact, update, isOpen: () => !!choice?.visible, personas, log: [], say: (id, text) => say(personas.find((p) => p.id === id), text), _choice: () => choice, _bubble: () => bubble, _mem: () => mem });
   g.dialogue = api;

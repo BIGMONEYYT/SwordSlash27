@@ -154,7 +154,12 @@ function dash(dir, dist, dur = 0.18) {   // quick move (skills); dir = world V3 
   _v.normalize(); dashVel.copy(_v).multiplyScalar(dist / dur); dashT = dur; dashDur = dur; P.invuln = Math.max(P.invuln, dur + 0.1);
 }
 function hop(height = 1.2, dur = 0.6) { hopT = dur; hopDur = dur; hopH = height; }
-function moveHead(dx, dz, intent = false) {
+function moveHead(dx, dz, intent = false) {   // [final] long moves (blinks, dashes, low fps) in short sub-steps: they jumped through thin walls and the boss gate
+  const n = Math.min(24, Math.ceil(Math.hypot(dx, dz) / 0.25));
+  if (n <= 1) { moveHead1(dx, dz, intent); return; }
+  for (let i = 0; i < n; i++) moveHead1(dx / n, dz / n, intent && vT <= 0);
+}
+function moveHead1(dx, dz, intent) {
   const rig = game.rig, W = game.world; headWorld(_v);
   const climb = !!W?.classify;   // [u6] walkable obstacles are ours to handle (step / vault / block), not round colliders
   _v2.set(_v.x + dx, _v.y, _v.z + dz);
@@ -182,6 +187,11 @@ function moveHead(dx, dz, intent = false) {
   }
   rig.position.x += _v2.x - _v.x; rig.position.z += _v2.z - _v.z;
 }
+let walkD = 0;
+function footstep(vol, land) {   // [final]
+  const s = game.world?.surfaceAt?.(P.headPos.x, P.headPos.z) || 'stone';
+  game.audio?.play?.('step_' + s, { vol, pitch: (land ? 0.75 : 0.92) + Math.random() * 0.16 }); if (land) game.audio?.play?.('land', { vol: vol * 0.8 });
+}
 const TUCK = 0.4;   // [u6] how far the tucked feet ride above the rig floor mid-vault (body.js tucks the knees)
 function startVault(c, dx, dz, x0, z0) {   // [u6]
   vDur = Math.min(0.85, 0.62 + 0.3 * Math.max(0, c.rise - 0.36));
@@ -196,7 +206,7 @@ function startVault(c, dx, dz, x0, z0) {   // [u6]
   vA = Math.min(vA, 1.0);
   const L = P.loco; L.mode = 'vault'; L.t = 0; L.dur = vDur; L.rise = c.rise; L.peak = c.peak; L.dirX = dx; L.dirZ = dz; L.dist = c.dist; L.landDist = vDist; L.lead = -L.lead;
   game.input.haptic('left', 0.12, 30); game.input.haptic('right', 0.12, 30);
-  game.audio?.play?.('step', { pos: P.headPos });
+  game.audio?.play?.('vault', { vol: 0.5 });   // [final]
   game.emit('playerVault', { rise: c.rise, peak: c.peak });
 }
 function turn(angle) {
@@ -247,7 +257,9 @@ function update(dt) {
   }
   // regen: slow out of combat, fast in the hub
   const calm = game.time - P.lastHitT;
-  if (P.hp < P.maxHp && (game.area === 'hub' || calm > 8)) P.hp = Math.min(P.maxHp, P.hp + P.maxHp * (game.area === 'hub' ? 0.25 : 0.025) * dt);
+  // [final] never heal during a duel or while tagged in PvP; the fast town heal waits until you've been out of a fight for 4 s
+  const fighting = P.inDuel || game.net?.inCombat;
+  if (P.hp < P.maxHp && !fighting && calm > (game.area === 'hub' ? 4 : 8)) P.hp = Math.min(P.maxHp, P.hp + P.maxHp * (game.area === 'hub' ? 0.25 : 0.025) * dt);
 
   const uiBusy = !!(game.ui?.isOpen?.() || game.ui?.menuOpen);
   // --- turning (right stick x)
@@ -297,7 +309,7 @@ function update(dt) {
     const base = vY0 + (vY1 - vY0) * e;
     P.air = Math.max(0, vA * Math.sin(Math.PI * t), gh - TUCK - base);   // never sink into what we're crossing
     groundY = base; L.t = t;
-    if (vT <= 0) { vT = 0; groundY = base + P.air; P.air = 0; gVel = 0; L.mode = 'walk'; vCool = 0.25; game.input.haptic('left', 0.2, 35); game.input.haptic('right', 0.2, 35); game.emit('playerLanded', { vault: true }); }
+    if (vT <= 0) { vT = 0; groundY = base + P.air; P.air = 0; gVel = 0; L.mode = 'walk'; vCool = 0.25; game.input.haptic('left', 0.2, 35); game.input.haptic('right', 0.2, 35); footstep(0.55, true); game.emit('playerLanded', { vault: true }); }
   } else {
     let target = gh;
     // lift early for a step just ahead (feet meet the riser, the head starts rising a little before)
@@ -320,8 +332,10 @@ function update(dt) {
     if (L.mode === 'step') L.stepT += dt;
   }
   stepCue -= dt;
+  // [final] footsteps by surface, paced by the distance actually walked
+  if (vT <= 0 && hopT <= 0) { const sp = Math.hypot(P.vel.x, P.vel.z); if (sp > 0.4 && sp < 12) { walkD += sp * dt; if (walkD > (P.sprinting ? 1.15 : 0.78)) { walkD = 0; footstep(P.sprinting ? 0.42 : 0.26); } } else walkD = 0.5; }
   P.footY = groundY;
-  if (hopT > 0) { hopT -= dt; const t = 1 - Math.max(0, hopT) / hopDur; P.hopY = 4 * hopH * t * (1 - t); if (hopT <= 0) { P.hopY = 0; game.emit('playerLanded', {}); } }
+  if (hopT > 0) { hopT -= dt; const t = 1 - Math.max(0, hopT) / hopDur; P.hopY = 4 * hopH * t * (1 - t); if (hopT <= 0) { P.hopY = 0; footstep(0.6, true); game.emit('playerLanded', {}); } }
   game.rig.position.y = groundY + P.air + P.hopY;
   P.vertVel = dt > 0 ? (game.rig.position.y - yPrev) / dt : 0;
   game.rig.updateMatrixWorld(true);

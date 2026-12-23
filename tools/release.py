@@ -15,7 +15,7 @@ log = json.loads(LOG.read_text()) if LOG.exists() else {'live': 0, 'last': 0}
 
 def point(n):
     s = (R / str(n) / 'index.html').read_text()
-    s, a = re.subn(r'src="\./js/', f'src="./r/{n}/js/', s)
+    s, a = re.subn(r'"\./js/', f'"./r/{n}/js/', s)
     s, b = re.subn(r'assets/', f'r/{n}/assets/', s)
     assert a >= 1 and b >= 1, 'index.html layout changed: check the paths'
     (ROOT / 'index.html').write_text(s)
