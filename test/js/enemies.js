@@ -34,7 +34,7 @@ export function init(g) {
   _a = new THREE.Vector3(); _b = new THREE.Vector3(); _c = new THREE.Vector3(); _d = new THREE.Vector3(); _q = new THREE.Quaternion(); _up = new THREE.Vector3(0, 1, 0);
   _tmpCol = new THREE.Color();
   makeShared();
-  defineApi(E, { stagger: (id, secs = 0.8) => { const e = enemies.find((x) => x.id === id); if (e && !e.dead) stagger(e, e.isBoss ? Math.min(secs, 0.5) : secs); }, list: () => enemies, hitTargets, blockers, damage, block, boss: bossInfo, serialize, apply, isHost, spawn, clear, update, get count() { return enemies.length; } });
+  defineApi(E, { stagger: (id, secs = 0.8) => { const e = enemies.find((x) => x.id === id); if (e && !e.dead) stagger(e, e.isBoss ? Math.min(secs, 0.5) : secs); }, list: () => enemies, hitTargets, blockers, damage, block, boss: bossInfo, serialize, apply, isHost, spawn, clear, update, finisher: finisherHold, get count() { return enemies.length; } });   // [u6] finisher
   game.on('areaChanged', (e) => onArea(e.area));
   game.on('net:enemyHit', (e) => remoteStrike(e));
   return E;
@@ -295,6 +295,8 @@ function updateBar(e, dt) {
   e.bar.position.set(e.pos.x, e.pos.y + e.height + (e.isBoss ? 0.5 : 0.3), e.pos.z);
   e.bar.quaternion.copy(game.input.head.quat);
   e.barFill.scale.x = Math.max(0.0001, e.barW * e.hp / e.maxHp);
+  if (e.burnT > 0) e.burnT -= dt;
+  if (e.isBoss) barBossMat.color.setHex(e.flinchT > 0.16 ? 0xffffff : e.burnT > 0 ? 0xff4a10 : 0xffa020);   // [u6] flashes white on each sword hit, ember-red on a lava tick
 }
 function setAnim(e, name) { if (e.anim === name) return; e.anim = name; try { e.model.setAnim?.(name, 0); } catch (err) { /* ignore */ } }
 
@@ -323,7 +325,48 @@ function damage(id, amount, opts = {}) {
   // flinch: big hits stagger normal enemies (not during a strike)
   if (!e.isBoss && amount >= e.maxHp * 0.12 && e.state !== 'strike') stagger(e, 0.45);
   else if (!e.isBoss && e.state !== 'windup' && e.state !== 'strike') { setAnim(e, 'hit'); e.hitAnimT = 0.25; }
+  else if (e.isBoss) bossReact(e, amount);   // [u6] bosses visibly react to EVERY sword hit
+  e.flinchT = 0.28;   // [u6] recoil tilt + bar flash (visual only, never touches attack state)
   return amount;
+}
+// [u6] boss hit reaction: a recoil on every hit (update: root tilt + bar flash), a short 'hit' flinch when she's between attacks,
+// and a stagger once enough damage piles up (poise) — but never cancels a windup/strike/breath in progress (keeps her dangerous).
+function bossReact(e, amount) {
+  e.poise = (e.poise || 0) + amount;
+  const free = e.state === 'chase' || e.state === 'recover' || e.state === 'idle';
+  if (free && e.poise >= e.maxHp * 0.07) { e.poise = 0; stagger(e, 0.45); }
+  else if (free) { setAnim(e, 'hit'); e.hitAnimT = 0.22; }
+}
+// [u6] lava: its own damage path, on its own tick. It never touches sword hit cooldowns (combat.js hitCd), invulnerability,
+// state, animation, stagger or poise — so sword hits keep registering normally while something stands in lava.
+const LAVA_TICK = 0.5;
+let lavaPT = 0;
+function burn(e, amount) {
+  if (e.dead || !(amount > 0)) return 0;
+  e.hp -= amount; e.barT = Math.max(e.barT, 3); e.burnT = 0.35;
+  _d.set(e.pos.x, e.pos.y + 0.15, e.pos.z); game.combat?.sparks?.(_d, e.isBoss ? 14 : 8, 0xff7a20, 2.2);
+  game.emit('enemyBurn', { id: e.id, damage: amount, pos: e.pos });
+  if (e.hp <= 0) kill(e);
+  return amount;
+}
+function updateLava(dt, host) {
+  const lavaAt = game.world?.lavaAt; if (typeof lavaAt !== 'function') return;
+  const P = game.player;   // the local player (every peer burns its own body)
+  if (P && P.alive && !game.loading) {
+    const h = game.input.head.pos;
+    if (lavaAt(h.x, h.z, 0.15)) {
+      P.inLava = true; lavaPT -= dt;
+      if (lavaPT <= 0) { lavaPT = LAVA_TICK; P.damage?.(Math.max(1, Math.round((P.maxHp || 100) * 0.035)), 'lava'); _d.set(h.x, groundAt(h.x, h.z) + 0.1, h.z); game.combat?.sparks?.(_d, 10, 0xff7a20, 2); }
+    } else { P.inLava = false; lavaPT = Math.min(lavaPT, 0.15); }   // first tick ~0.15 s after stepping in
+  }
+  if (!host) return;   // enemies: the host simulates (clients get HP from snapshots)
+  for (const e of enemies) {
+    if (e.dead) continue;
+    if (!lavaAt(e.pos.x, e.pos.z, Math.min(0.8, e.radius * 0.4))) { e.inLava = false; e.lavaT = 0.2; continue; }
+    e.inLava = true; e.lavaT = (e.lavaT ?? 0.2) - dt; if (e.lavaT > 0) continue;
+    e.lavaT = LAVA_TICK;
+    burn(e, Math.max(1, Math.round(e.maxHp * (e.def.lavaDps ?? (e.isBoss ? 0.015 : 0.05)) * LAVA_TICK)));
+  }
 }
 function stagger(e, secs) {
   e.state = 'stagger'; e.t = secs; setAnim(e, 'hit'); e.struck = true; e.pattern = null; breathOff(e);
@@ -338,7 +381,7 @@ function block(id, info = {}) {
   return false;
 }
 function kill(e) {
-  e.dead = true; e.state = 'dead'; e.deadT = 0; e.hp = 0; setAnim(e, 'die'); breathOff(e);
+  e.dead = true; e.state = 'dead'; e.deadT = 0; e.hp = 0; setAnim(e, e.finT > 0 ? 'hit' : 'die'); breathOff(e);   // [u6] a finisher holds the death pose until the blade comes out
   if (e.zone) { e.zone.pop = Math.max(0, e.zone.pop - 1); e.zone.next = game.time + ZONE_RESPAWN; }
   const lvl = game.state?.level || 1;
   let xp = e.def.xp, money = e.def.money;
@@ -505,10 +548,11 @@ function updateBreath(e, dt) {
 
 function updateEnemy(e, dt) {
   const def = e.def; e.t -= dt; e.cool -= dt;
-  if (e.hitAnimT > 0) { e.hitAnimT -= dt; if (e.hitAnimT <= 0 && e.state === 'chase') setAnim(e, 'walk'); }
+  if (e.hitAnimT > 0) { e.hitAnimT -= dt; if (e.hitAnimT <= 0 && e.state === 'chase') setAnim(e, 'walk'); else if (e.hitAnimT <= 0 && e.state === 'recover') setAnim(e, 'idle'); }   // [u6] recover
   const spd = def.speed * (e.phase >= 2 ? 1.25 : 1);
   switch (e.state) {
     case 'dead': {
+      if (e.finT > 0) return;   // [u6] still skewered: death anim/sink/removal wait for the finisher
       e.deadT += dt;
       if (e.deadT > 2.6) e.pos.y -= dt * 0.5;
       if (e.deadT > 4) { removeModel(e); enemies.splice(enemies.indexOf(e), 1); }
@@ -575,7 +619,7 @@ function updateEnemy(e, dt) {
     }
     case 'strike': {
       if (!e.struck && e.t < 0.16) { e.struck = true; resolveStrike(e); }
-      if (e.state === 'strike' && e.t <= 0) { e.state = 'recover'; e.t = e.isBoss ? 0.7 : 0.55 + Math.random() * 0.3; e.cool = (e.isBoss ? 0.6 : 0.9) + Math.random() * 0.8; setAnim(e, 'idle'); }
+      if (e.state === 'strike' && e.t <= 0) { const rest = def.atkRest ?? 1; e.state = 'recover'; e.t = (e.isBoss ? 0.7 : 0.55 + Math.random() * 0.3) * rest; e.cool = ((e.isBoss ? 0.6 : 0.9) + Math.random() * 0.8) * rest; setAnim(e, 'idle'); }   // [u6] atkRest (Vharka attacks a bit more often)
       break;
     }
     case 'recover': case 'stagger': {
@@ -619,7 +663,7 @@ function apply(snap) {
       if (s.s === 'strike' && s.p === 'lightning') { bolt(e.aim); fxRing(e.aim, 0.2, 2.0, 0.35, 0xbfd8ff); }   // [u4] (peers only know the aim point)
       if (s.s === 'dead' && !e.dead) {
         // host killed it: reward me if I helped
-        e.dead = true; e.deadT = 0; setAnim(e, 'die'); breathOff(e);
+        e.dead = true; e.deadT = 0; setAnim(e, e.finT > 0 ? 'hit' : 'die'); breathOff(e);   // [u6]
         if (e.contrib > 0) {
           game.emit('enemyKilled', { enemy: e, id: e.id, typeId: e.typeId, xp: e.minion ? Math.round(e.def.xp * 0.3) : e.def.xp, money: e.minion ? Math.round(e.def.money * 0.3) : e.def.money, pos: e.pos.clone(), isBoss: e.isBoss, floor: e.def.floor, contrib: e.contrib });
           if (e.isBoss) { game.emit('bossDefeated', { floor: e.def.floor, typeId: e.typeId }); openGate(false); }
@@ -627,14 +671,15 @@ function apply(snap) {
       }
       e.state = s.s;
     }
-    if (s.a && s.a !== e.anim && !held) setAnim(e, s.a);
+    if (s.a && s.a !== e.anim && !held && !(e.finT > 0)) setAnim(e, s.a);   // [u6] finisher reaction plays locally
   }
   for (let i = enemies.length - 1; i >= 0; i--) { const e = enemies[i]; if (!seen.has(e.id) && !e.dead) { removeModel(e); enemies.splice(i, 1); if (e === bossEnemy) bossEnemy = null; } }
 }
 
 /* ===================================================== update */
 function update(dt) {
-  updateFx(dt);
+  const ts = game.combat?.timeScale ?? 1, sdt = dt * ts, aiDt = (game.net?.status?.peers | 0) > 0 ? dt : sdt;   // [u6] finisher slow motion (local only: AI only slows when nobody else shares my enemies)
+  updateFx(sdt);
   if (gateAnim) { gateAnim.t += dt; gateAnim.g.position.y = gateAnim.y0 - Math.min(1, gateAnim.t / 2.5) * 6; if (gateAnim.t > 2.6) { gateAnim.g.visible = false; gateAnim = null; } }
   if (!floorN) return;
   const host = isHost();
@@ -642,12 +687,13 @@ function update(dt) {
     spawnT -= dt; if (spawnT <= 0) { spawnT = 1.5; fillZones(false); }
     if (bossRespawnT > 0) { bossRespawnT -= dt; if (bossRespawnT <= 0 && (!bossEnemy || bossEnemy.dead || !enemies.includes(bossEnemy))) { const near = nearestTarget({ pos: arena.pos }, arena.radius + 3); if (!near) spawnBoss(); else bossRespawnT = 5; } }
   }
+  updateLava(dt, host);   // [u6]
   const P = game.player;
   for (let i = enemies.length - 1; i >= 0; i--) {
     const e = enemies[i];
     if (host || e.dead) {
       if (!P?.alive && !e.dead && e.state !== 'dormant' && e.state !== 'return' && !targets().length) { e.state = 'return'; breathOff(e); }
-      updateEnemy(e, dt);
+      updateEnemy(e, aiDt);   // [u6] aiDt
       if (!enemies.includes(e)) continue;
     } else if (e.netTarget) {
       if (!game.netsync?.sampleEnemy?.(e)) {   // [u5] interpolated from timestamped host snapshots (fallback: ease toward the last one)
@@ -662,15 +708,49 @@ function update(dt) {
       e.pos.y = e.state === 'dead' ? e.pos.y : groundAt(e.pos.x, e.pos.z);
     }
     e.root.rotation.y = e.yaw;
+    if (e.finT > 0 || e.finLean) finReact(e, dt);   // [u6]
     // tell the model how fast it really moves so the feet don't slide
     if (!e._lastPos) e._lastPos = e.pos.clone();
     const mv = Math.hypot(e.pos.x - e._lastPos.x, e.pos.z - e._lastPos.z) / Math.max(dt, 1e-3); e._lastPos.copy(e.pos);
     e._mv = (e._mv || 0) + (mv - (e._mv || 0)) * Math.min(1, dt * 8);
     try { e.model.setMoveSpeed?.(e._mv); } catch (err) { /* optional */ }
-    try { e.model.update?.(dt); } catch (err) { if (!e._err) { e._err = 1; console.warn('[enemies] model.update', err); } }
+    try { e.model.update?.(sdt); } catch (err) { if (!e._err) { e._err = 1; console.warn('[enemies] model.update', err); } }
+    if (e.flinchT > 0) { e.flinchT -= dt; const k = Math.max(0, e.flinchT) / 0.28; e.root.rotation.x = e.dead ? 0 : -Math.sin(k * Math.PI) * (e.isBoss ? 0.045 : 0.07); }   // [u6] recoil on every hit
     e.root.updateMatrixWorld(true);
     updateBar(e, dt);
   }
+}
+
+/* ===================================================== [u6] final-hit finisher reaction */
+// combat.js (attacker) / net.js ('fin' event from another player) call finisher(id, {dur, from}): the enemy faces the attacker,
+// hunches over the blade (held 'hit' pose + a forward lean + shudder), jolts as the blade is pulled out, then plays its normal
+// death anim. Death, rewards and removal are unchanged (kill() runs exactly once); only the 'die' anim/sink waits for dur.
+function finisherHold(id, o = {}) {
+  const e = enemies.find((x) => x.id === id || x.id === +id); if (!e) return false;
+  e.finDur = e.finT = Math.max(0.3, Math.min(2, +o.dur || 0.9)); e.finEl = 0; e.finLean = e.finLean || 0; e.finJolt = false;
+  if (!e.finFrom) e.finFrom = new THREE.Vector3();
+  e.finFrom.copy(o.from || game.input.head.pos);
+  setAnim(e, 'hit'); try { e.model.setAnim?.('hit', 0); e.model.flash?.(0.6); } catch (err) { /* optional */ }
+  breathOff(e);
+  return true;
+}
+function finReact(e, dt) {
+  const r = e.root; r.rotation.order = 'YXZ';
+  if (e.finT > 0) {
+    e.finT -= dt; e.finEl += dt;
+    let d = Math.atan2(e.finFrom.x - e.pos.x, e.finFrom.z - e.pos.z) - e.yaw; while (d > Math.PI) d -= Math.PI * 2; while (d < -Math.PI) d += Math.PI * 2;
+    e.yaw += d * Math.min(1, dt * (e.isBoss ? 3 : 9)); r.rotation.y = e.yaw;
+    const lean = (e.isBoss ? 0.1 : 0.2) * Math.min(1, e.finEl / 0.3);
+    e.finLean += (lean - e.finLean) * Math.min(1, dt * 12);
+    const pull = e.finEl > e.finDur - 0.2;
+    try {
+      if (pull && !e.finJolt) { e.finJolt = true; e.model.setAnim?.('hit', 0); e.model.flash?.(0.4); }
+      else if (!pull && e.finEl > 0.17) e.model.setAnim?.('hit', 0.17);   // hold the hunched peak of the hit pose
+    } catch (err) { /* optional */ }
+    r.rotation.z = Math.sin(e.finEl * 47) * 0.025 * Math.max(0, 1 - e.finEl / e.finDur);
+    if (e.finT <= 0) { e.finT = 0; r.rotation.z = 0; setAnim(e, e.dead ? 'die' : 'idle'); if (e.dead) try { e.model.setAnim?.('die', 0); } catch (err) { /* optional */ } }
+  } else { e.finLean *= Math.max(0, 1 - dt * 5); if (e.finLean < 0.003) e.finLean = 0; }
+  r.rotation.x = e.finLean;
 }
 
 // copy properties including getters (Object.assign would freeze getter values)

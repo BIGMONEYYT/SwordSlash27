@@ -195,7 +195,8 @@ export const ENEMIES = {
   // bosses: patterns used by enemies.js (see there). summon = minion type for phase 2.
   gnarlroot:   { name: 'Gnarlroot, the Hollow Warden', floor: 1, level: 10, hp: 1400, dmg: 18, xp: 600, money: 150, speed: 1.6, reach: 3.0, windup: 1.2, aggro: 18, model: 'gnarlroot', boss: true, blockable: false,
                  patterns: ['melee', 'slam', 'spikes'], phase2: ['slam', 'spikes', 'summon', 'melee'], summon: 'mossling', radius: 1.6 },
-  vharka:      { name: 'Vharka, the Molten Matriarch', floor: 2, level: 20, hp: 6200, dmg: 45, xp: 2400, money: 600, speed: 2.4, reach: 3.4, windup: 1.0, aggro: 20, model: 'vharka', boss: true,
+  // [u6] slightly harder: +29% HP (6200 -> 8000), quicker windups (1.0 -> 0.88 s) and a shorter rest between attacks (atkRest, enemies.js); lavaDps = share of max HP per second she loses while standing in lava
+  vharka:      { name: 'Vharka, the Molten Matriarch', floor: 2, level: 20, hp: 8000, dmg: 45, xp: 2400, money: 600, speed: 2.4, reach: 3.4, windup: 0.88, atkRest: 0.85, lavaDps: 0.015, aggro: 20, model: 'vharka', boss: true,
                  patterns: ['melee', 'breath', 'slam'], phase2: ['breath', 'melee', 'spikes', 'breath', 'summon'], summon: 'cinderimp', radius: 2.0 },
   isveld:      { name: 'Queen Isveld of the Pale Crown', floor: 3, level: 30, hp: 15000, dmg: 80, xp: 8000, money: 2500, speed: 3.2, reach: 2.4, windup: 0.75, aggro: 20, model: 'isveld', boss: true, blockable: true,
                  patterns: ['melee', 'melee', 'shards'], phase2: ['melee', 'shards', 'blink', 'melee', 'spikes'], summon: 'frostfang', radius: 0.6 },
@@ -282,3 +283,159 @@ export function defaultState() {
     settings: { turn: 'snap', snapDeg: 30, vol: 0.8, gfx: 'high', dominant: 'right' },
   };
 }
+
+/* ------------------------------------------------------------------ [u6] NPC dialogue (dialogue.js) */
+// Placeholders: {name} player name, {level}, {floor} highest open floor, {next} that floor's boss (short name), {last} last boss
+// beaten, {hub} 'Emberhold'. A line can be a string or { t, when } where when(ctx) picks it only in the right situation
+// (ctx: { level, beaten /*count*/, allBeaten, early /*no boss beaten yet*/, lvlUp /*levels gained since last visit*/ }).
+// voice: base pitch (Hz), syllable rate (/s), formant shift — used by the procedural murmur.
+export const NPC_DIALOGUE = {
+  beginnerShop: {
+    name: 'Tilla', title: 'Hearthstart Outfitters', shopLabel: 'Browse gear', voice: { pitch: 255, rate: 10, formant: 1.15 },
+    greetFirst: [
+      'Oh! A new face! Welcome to Emberhold, love. I\'m Tilla. Nobody walks through that Rift Gate in rags while I\'m around.',
+      'Well now, fresh off the road? Come in, come in. Hearthstart has everything a beginner needs, and a kind word for free.',
+    ],
+    greet: [
+      'There you are, {name}! I was just saying to the kettle you\'d be back.',
+      'Back again? Good. Let me look at you... still all in one piece. That\'s my favourite kind of customer.',
+      'Hello, dear! Mind the step, Brannoc dropped another horseshoe on it.',
+      'Ah, {name}! Warm yourself a moment. The plaza wind bites after sundown.',
+    ],
+    lvlUp: [
+      'Level {level} already? Look at you! I knew those shoulders would fill out.',
+      'You\'ve grown, {name}. Level {level}! Maybe you don\'t need my beginner things much longer... but do visit.',
+    ],
+    boss: [
+      'They say you brought down {last}! I nearly dropped my tea. Are you hurt? Sit down a moment.',
+      '{last}, beaten! The whole plaza is talking. I told them, that one shops at Hearthstart.',
+    ],
+    longAway: ['Where have you been? I was about to send Sefa looking for you!'],
+    talk: [
+      'Everything here suits levels one to five. Sturdy, cheap, and it won\'t embarrass you on {floor}.',
+      { t: 'Mossfall is gentle on the surface, but those Thornwolves hunt in pairs. Watch your back, dear.', when: (c) => c.early },
+      { t: 'Gnarlroot is all bark and roots. Stay off the line when the ground starts cracking toward you.', when: (c) => c.early },
+      { t: 'You\'ve gone deeper than most folk ever do. {next} next, is it? Take spare courage, I\'ve none to sell.', when: (c) => !c.early && !c.allBeaten },
+      'Marro will try to sell you a gilded letter opener and call it a sword. Smile, nod, and count your coins.',
+      'Sefa doesn\'t say much, but she\'s never once sold a bad buckle. If she frowns at your armour, listen.',
+      'The Barter Stone is where folk trade and settle their duels. Some days it\'s busier than my shop!',
+      'When the lanterns come on around the plaza, it feels like the whole town is holding its breath. I love it.',
+      'Brannoc\'s been hammering since before dawn. If you hear swearing, that means it\'s going well.',
+    ],
+    idle: ['Fresh boots, fresh cloaks! Come and see!', 'Hmm, where did I put the blue thread...', 'Mind the plaza cobbles, they\'re slick tonight.'],
+    farewell: ['Off you go then! Come back in one piece, promise me.', 'Safe travels, dear. Eat something before you fight.', 'Bye now! And close your cloak, it\'s chilly.'],
+    shopOpen: ['Have a look, everything\'s been mended twice.', 'Take your time, love.'],
+    again: ['Anything else, dear?', 'Need something more?'],
+  },
+  weaponShop: {
+    name: 'Marro Vance', title: 'The Gilded Edge', shopLabel: 'See weapons', voice: { pitch: 150, rate: 9, formant: 0.95 },
+    greetFirst: [
+      'Welcome, welcome, to the Gilded Edge! Marro Vance, purveyor of fine steel. You have the look of someone about to buy something.',
+      'Ah, a newcomer with taste! I can always tell. Step closer, let the steel catch the lantern light.',
+    ],
+    greet: [
+      '{name}, my favourite customer! Don\'t tell the others.',
+      'Back for more steel? Of course you are. Steel is the only friend who never lies.',
+      'Ah, it\'s you! I polished the good blades the moment I saw you crossing the plaza.',
+      'There\'s my discerning patron. Ready to make me rich and yourself deadly?',
+    ],
+    lvlUp: [
+      'Level {level}! A warrior of your standing should not be seen with yesterday\'s blade.',
+      'You\'ve grown sharper, {name}. Level {level}, isn\'t it? Your weapon should keep up with you.',
+    ],
+    boss: [
+      'You felled {last}? Magnificent! Tell everyone where you bought your blade. Loudly.',
+      '{last}, defeated! I may name a sword after you. A small one, to start.',
+    ],
+    longAway: ['I was beginning to think you\'d bought a blade elsewhere. I wept. Briefly.'],
+    talk: [
+      'Every blade here is balanced by hand. Swing hard and fast, steel rewards speed.',
+      'Greatswords and spears want both hands on the grip. One-handed, they\'re just very expensive walking sticks.',
+      { t: 'Down on {floor}, {next} still waits. Bring something with reach and an edge that will not chip.', when: (c) => !c.allBeaten },
+      { t: 'You\'ve conquered every floor! Even so, a legend needs a blade worth talking about.', when: (c) => c.allBeaten },
+      'Tilla thinks I overcharge. I think Tilla undercharges. The truth, as always, is that I am right.',
+      'Brannoc can push your blade further with crystals. Grumpy fellow, but his hammer has a lovely ring.',
+      'People haggle at the Barter Stone. I prefer to call it appreciating fair prices together.',
+      'Cindervale heat warps cheap iron. My steel? Not even a blush.',
+      'They say the Rift Gate hums before a storm. Personally, I think it hums when business is good.',
+    ],
+    idle: ['Fine steel! Finer prices! Well, fine prices.', 'Gleaming edges, step right up!', 'Ah, this one catches the light beautifully...'],
+    farewell: ['Go on, make the Gilded Edge famous!', 'Farewell, friend. Come back richer!', 'Until next time. Keep the pointy end away from you.'],
+    shopOpen: ['Feast your eyes.', 'Only the finest, as always.'],
+    again: ['Something else catch your eye?', 'Still browsing? Excellent.'],
+  },
+  armorShop: {
+    name: 'Sefa Dun', title: 'Ironleaf Armory', shopLabel: 'See armour', voice: { pitch: 185, rate: 7.5, formant: 1.0 },
+    greetFirst: [
+      'Ironleaf Armory. I\'m Sefa. You\'re new. Your gear says so too.',
+      'Hm. Welcome. Good armour is the difference between a story and a grave. Let\'s get you a story.',
+    ],
+    greet: [
+      '{name}. Still breathing. Good.',
+      'Back. Let me see the dents.',
+      'Evening. Straps holding?',
+      'You walk better than last time. Less limp.',
+    ],
+    lvlUp: [
+      'Level {level}. Hits will land harder where you\'re going. Plan for it.',
+      'Stronger now. Level {level}. Your armour should be too.',
+    ],
+    boss: [
+      '{last} is down. Clean work. Show me where you got hit.',
+      'Heard about {last}. Good. Don\'t get proud, there\'s always another floor.',
+    ],
+    longAway: ['Long time. Thought maybe the Wilds kept you.'],
+    talk: [
+      'More armour, more health. Upgrade it with crystals at Brannoc\'s. Simple.',
+      { t: 'Cindervale\'s lava doesn\'t care how brave you are. Don\'t stand in it. Vharka has to, sometimes. Use that.', when: (c) => c.beaten <= 2 },
+      { t: '{next} hits hard. Keep moving, guard with the blade, strike when it\'s spent.', when: (c) => !c.allBeaten },
+      { t: 'Every floor beaten. Rare. Keep the habits that got you there.', when: (c) => c.allBeaten },
+      'I fought for the old garrison before Emberhold had a gate. Armour kept me alive. Not luck.',
+      'Marro talks. I fit buckles. Both of us sell things.',
+      'Tilla brought me soup when I opened this shop. I fixed her door hinge. That\'s Emberhold.',
+      'A sword on a sword blocks. Blades clash, they don\'t pass. Use it.',
+      'If a fight at the Barter Stone turns bad, it\'s a duel. Accept only if you mean it.',
+    ],
+    idle: ['Mm.', 'Need a fitting? Come here.', 'These rivets won\'t set themselves.'],
+    farewell: ['Go. Come back whole.', 'Keep your guard up.', 'Mind your footing out there.'],
+    shopOpen: ['Here. Pick something that fits.', 'Take a look.'],
+    again: ['Anything else.', 'More?'],
+  },
+  forge: {
+    name: 'Brannoc', title: 'The Crucible', shopLabel: 'Use the forge', voice: { pitch: 105, rate: 8, formant: 0.82 },
+    greetFirst: [
+      'HA! A new one! Brannoc\'s the name, the Crucible\'s the game. Bring me crystals and I\'ll make your steel sing!',
+      'Mind the sparks, stranger! Welcome to the Crucible. Nothing in Emberhold burns hotter than my forge.',
+    ],
+    greet: [
+      '{name}! Pull up close to the fire, the anvil\'s warm!',
+      'Back again! Got crystals? Of course you do, I can smell them.',
+      'Ho there! The forge has been grumbling all day. Let\'s give it something to chew.',
+      'Ah, {name}! You and that blade of yours. Let\'s have a look.',
+    ],
+    lvlUp: [
+      'Level {level}! Your arms got thicker. Mine are still thicker. HA!',
+      'Level {level}, eh? Strong hands deserve strong steel. Feed me crystals!',
+    ],
+    boss: [
+      'You smashed {last}! I\'d raise a mug, but my hands are full of hammer!',
+      '{last}! HA! Bring me whatever it dropped, I\'ll melt it into something useful.',
+    ],
+    longAway: ['There you are! The forge nearly forgot your face. I didn\'t.'],
+    talk: [
+      'Ten uncommons make a rare, five rares make a legendary. Heat, patience, and a good swing!',
+      'Salvage what you don\'t use. Old gear makes good crystals. Waste nothing!',
+      'Every upgrade strengthens the steel a little. Ask Sefa, she\'ll lecture you on armour.',
+      { t: 'Cindervale! Best rock in the world for a forge. Pity about the giant lizard queen. {next}, they call her.', when: (c) => c.beaten === 1 },
+      { t: '{next} on {floor}, eh? Hit it hard and keep your blade sharp.', when: (c) => !c.allBeaten && c.beaten !== 1 },
+      'Tilla says I swear too much. I say the anvil started it!',
+      'Marro sells pretty swords. I make swords pretty dangerous. HA!',
+      'That Rift Gate? Older than this town. Hums like a hot bellows. I like it.',
+      'Lantern light on fresh steel. Best sight in Emberhold, the way I see it.',
+    ],
+    idle: ['HA! Lovely heat today!', 'Another strike... there!', 'Who wants crystals fused? Anyone?'],
+    farewell: ['Go on! Hit something for me!', 'Don\'t let it cool too long!', 'Off with you! Come back with crystals!'],
+    shopOpen: ['To the anvil! What are we making?', 'Let\'s get the fire singing!'],
+    again: ['More work for the forge?', 'Anything else to hammer?'],
+  },
+};

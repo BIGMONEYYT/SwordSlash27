@@ -222,7 +222,7 @@ function applyAO(mesh) {
 
 // ------------------------------------------------------------------ collision
 const COL = { circles: [], segs: [], grid: new Map(), cell: 8, bound: null };
-function colReset() { COL.circles = []; COL.segs = []; COL.grid.clear(); COL.bound = null; }
+function colReset() { COL.circles = []; COL.segs = []; COL.grid.clear(); COL.bound = null; walkReset(); }   // [u6] + walkable tops
 function gkey(ix, iz) { return ix * 73856093 ^ iz * 19349663; }
 function colAddCircle(x, z, r) { const c = { x, z, r, on: true }; COL.circles.push(c); gridInsert(c, x - r, z - r, x + r, z + r); return c; }
 function colAddSeg(ax, az, bx, bz, r = 0.3) { const s = { ax, az, bx, bz, r, on: true }; COL.segs.push(s); gridInsert(s, Math.min(ax, bx) - r, Math.min(az, bz) - r, Math.max(ax, bx) + r, Math.max(az, bz) + r); return s; }
@@ -230,7 +230,8 @@ function colAddSeg(ax, az, bx, bz, r = 0.3) { const s = { ax, az, bx, bz, r, on:
 function colAddBox(cx, cz, w, d, rot = 0, r = 0.05) {
   const c = Math.cos(rot), s = Math.sin(rot), hw = w / 2, hd = d / 2;
   const P = [[-hw, -hd], [hw, -hd], [hw, hd], [-hw, hd]].map(([x, z]) => [cx + x * c + z * s, cz - x * s + z * c]);
-  for (let i = 0; i < 4; i++) colAddSeg(P[i][0], P[i][1], P[(i + 1) % 4][0], P[(i + 1) % 4][1], r);
+  const out = []; for (let i = 0; i < 4; i++) out.push(colAddSeg(P[i][0], P[i][1], P[(i + 1) % 4][0], P[(i + 1) % 4][1], r));
+  return out;   // [u6]
 }
 function gridInsert(o, x0, z0, x1, z1) {
   const C = COL.cell;
@@ -239,7 +240,7 @@ function gridInsert(o, x0, z0, x1, z1) {
   }
 }
 let _colStamp = 0;
-function collide(pos, radius = 0.3) {
+function collide(pos, radius = 0.3, climb = false) {   // [u6] climb = the local player: obstacles with walkable tops (o.walk) are handled by the step/vault controller
   let hit = false; _colStamp++;
   const C = COL.cell, ix0 = Math.floor((pos.x - radius) / C), ix1 = Math.floor((pos.x + radius) / C), iz0 = Math.floor((pos.z - radius) / C), iz1 = Math.floor((pos.z + radius) / C);
   for (let pass = 0; pass < 2; pass++) {
@@ -247,6 +248,7 @@ function collide(pos, radius = 0.3) {
       const a = COL.grid.get(gkey(ix, iz)); if (!a) continue;
       for (let i = 0; i < a.length; i++) {
         const o = a[i]; if (!o.on) continue;
+        if (o.walk && (climb || o.soft)) continue;   // [u6]
         if (o.ax === undefined) {
           const dx = pos.x - o.x, dz = pos.z - o.z, rr = o.r + radius, d2 = dx * dx + dz * dz;
           if (d2 < rr * rr) { const d = Math.sqrt(d2) || 1e-4; pos.x = o.x + dx / d * rr; pos.z = o.z + dz / d * rr; hit = true; }
@@ -262,6 +264,86 @@ function collide(pos, radius = 0.3) {
   const b = COL.bound;
   if (b) { const dx = pos.x - b.x, dz = pos.z - b.z, d = Math.hypot(dx, dz), R = b.r - radius; if (d > R) { pos.x = b.x + dx / d * R; pos.z = b.z + dz / d * R; hit = true; } }
   return hit;
+}
+
+// ------------------------------------------------------------------ [u6] walkable tops: stairs, dais, pads, door steps, rocks, logs, fences
+// Height data for things you can stand on / step over / vault. heightAt() stays terrain-only (enemies, props, UI keep their
+// behaviour); groundAt() = max(terrain, walkable tops) is what the player controller + body legs use.
+// classify(x, z, dx, dz) looks along the walk direction: kind 'flat' | 'step' (rise <= STEP_MAX) | 'vault' (<= VAULT_MAX, thin
+// obstacles <= VAULT_THIN) | 'wall', with the obstacle's peak, where to land and how high.
+const WALK = { list: [], grid: new Map(), cell: 4 };
+const STEP_MAX = 0.36, VAULT_MAX = 0.92, VAULT_THIN = 1.12;
+function walkReset() { WALK.list = []; WALK.grid.clear(); }
+function walkInsert(o, x0, z0, x1, z1) {
+  const C = WALK.cell; WALK.list.push(o);
+  for (let ix = Math.floor(x0 / C); ix <= Math.floor(x1 / C); ix++) for (let iz = Math.floor(z0 / C); iz <= Math.floor(z1 / C); iz++) {
+    const k = gkey(ix, iz); let a = WALK.grid.get(k); if (!a) WALK.grid.set(k, a = []); a.push(o);
+  }
+  return o;
+}
+// flat disc (dais treads, pads): top everywhere inside r
+function walkDisc(x, z, r, top) { return walkInsert({ k: 0, x, z, r, top }, x - r, z - r, x + r, z + r); }
+// flat oriented box (door steps, landings)
+function walkBox(cx, cz, w, d, rot, top) {
+  const R = Math.hypot(w, d) / 2;
+  return walkInsert({ k: 1, x: cx, z: cz, c: Math.cos(rot), s: Math.sin(rot), hw: w / 2, hd: d / 2, top }, cx - R, cz - R, cx + R, cz + R);
+}
+// rock: plateau of radius r with a short 15 cm rounded edge (so the rise reads as one obstacle, not a ramp)
+function walkDome(x, z, r, top) { return walkInsert({ k: 2, x, z, r, top }, x - r, z - r, x + r, z + r); }
+// bar (fence rail / fallen column / log): half-width hw; round = cylinder profile (log), else flat top (fence)
+function walkBar(ax, az, bx, bz, hw, top, round = false) {
+  return walkInsert({ k: 3, ax, az, bx, bz, hw, top, round, thin: !round || hw < 0.3 }, Math.min(ax, bx) - hw, Math.min(az, bz) - hw, Math.max(ax, bx) + hw, Math.max(az, bz) + hw);
+}
+// rocks: plateau at the instance's real top (geometry bbox * scale), radius = the collider radius
+function walkRocks(geo, list, rk = 0.9) {
+  if (!geo.boundingBox) geo.computeBoundingBox();
+  const ty = geo.boundingBox.max.y;
+  for (const o of list) walkDome(o.x, o.z, o.s * rk, o.y + ty * (o.sy ?? o.s) * 0.97);
+}
+function walkTopAt(x, z) {
+  const a = WALK.grid.get(gkey(Math.floor(x / WALK.cell), Math.floor(z / WALK.cell))); if (!a) return -Infinity;
+  let best = -Infinity;
+  for (let i = 0; i < a.length; i++) {
+    const o = a[i]; let h = -Infinity;
+    if (o.k === 0) { const dx = x - o.x, dz = z - o.z; if (dx * dx + dz * dz <= o.r * o.r) h = o.top; }
+    else if (o.k === 1) { const dx = x - o.x, dz = z - o.z, lx = dx * o.c - dz * o.s, lz = dx * o.s + dz * o.c; if (Math.abs(lx) <= o.hw && Math.abs(lz) <= o.hd) h = o.top; }
+    else if (o.k === 2) { const d = Math.hypot(x - o.x, z - o.z); if (d < o.r) { const e = Math.min(0.15, o.r * 0.3), t = clamp((o.r - d) / e, 0, 1); h = o.top - (1 - Math.sqrt(1 - (1 - t) * (1 - t))) * e * 1.2; } }
+    else {
+      const ex = o.bx - o.ax, ez = o.bz - o.az, L2 = ex * ex + ez * ez || 1e-6, t = clamp(((x - o.ax) * ex + (z - o.az) * ez) / L2, 0, 1);
+      const dx = x - (o.ax + ex * t), dz = z - (o.az + ez * t), d2 = dx * dx + dz * dz;
+      if (d2 <= o.hw * o.hw) h = o.round ? o.top - o.hw + Math.sqrt(o.hw * o.hw - d2) : o.top;
+    }
+    if (h > best) best = h;
+  }
+  return best;
+}
+function groundAt(x, z) { const t = heightAt(x, z); if (!WALK.list.length) return t; const w = walkTopAt(x, z); return w > t ? w : t; }
+// look along (dx,dz) (normalised here) from (x,z) up to `range` m; footY = where the feet are now (default: ground here)
+const _cls = { kind: 'flat', rise: 0, dist: 0, peak: 0, landDist: 0, landY: 0, thin: false, g0: 0 };
+function classify(x, z, dx, dz, range = 0.6, footY) {
+  const L = Math.hypot(dx, dz) || 1; dx /= L; dz /= L;
+  const g0 = footY ?? groundAt(x, z), o = _cls; o.g0 = g0; o.kind = 'flat'; o.rise = 0; o.dist = 0; o.peak = g0; o.landDist = 0; o.landY = g0; o.thin = false;
+  if (!WALK.list.length) return o;
+  const ST = 0.05; let start = -1, end = -1, peakD = 0, rise = -1;
+  for (let d = ST; d <= range + 1.4; d += ST) {
+    const px = x + dx * d, pz = z + dz * d, w = walkTopAt(px, pz), g = Math.max(w, heightAt(px, pz));
+    if (start < 0) {
+      if (d > range) break;
+      if (w > -Infinity && w >= g - 1e-4 && g - g0 > 0.03) start = o.dist = d; else continue;
+    }
+    if (d - start <= 0.2) rise = Math.max(rise, g - g0);        // the obstacle's own rise (one riser, not the whole flight)
+    else if (rise <= STEP_MAX) break;                           // a step: nothing more to know
+    if (g > o.peak) { o.peak = g; peakD = d; }
+    if (d - peakD > 0.12 && g < o.peak - 0.2) { end = d; break; }   // over the top and back down (fence, log, small rock)
+    if (d - start > 1.0) break;                                      // wide top: land on it
+  }
+  if (start < 0) return o;
+  o.rise = Math.max(0, rise);
+  o.landDist = end > 0 ? end + 0.3 : start + 0.6;
+  o.landY = groundAt(x + dx * o.landDist, z + dz * o.landDist);
+  o.thin = end > 0 && (end - start) <= 0.6;
+  o.kind = o.rise <= STEP_MAX ? 'step' : (o.rise <= (o.thin ? VAULT_THIN : VAULT_MAX) ? 'vault' : 'wall');
+  return o;
 }
 
 // ------------------------------------------------------------------ terrain
@@ -633,7 +715,9 @@ function house(B, mats, o, r) {
   const y = o.y ?? 0, rot = o.rot || 0;
   for (const [m, g] of parts) { T(g, [0, 0, 0], [0, rot, 0]); T(g, [o.x, y, o.z]); B.add(m, g); }
   colAddBox(o.x, o.z, w + 0.4, d + 0.4, rot, 0.05); aoBox(o.x, o.z, w + 0.3, d + 0.3, rot, 0.5);
-  { const c = Math.cos(rot), s = Math.sin(rot), lz = dz + 0.5; colAddBox(o.x + dx * c + lz * s, o.z - dx * s + lz * c, 1.5, 0.95, rot, 0.05); }   // steps
+  { const c = Math.cos(rot), s = Math.sin(rot), lz = dz + 0.5; colAddBox(o.x + dx * c + lz * s, o.z - dx * s + lz * c, 1.5, 0.95, rot, 0.05).forEach((sg) => { sg.walk = true; }); }   // steps
+  { const c = Math.cos(rot), s = Math.sin(rot), W = (lz, dd, top) => walkBox(o.x + dx * c + lz * s, o.z - dx * s + lz * c, 1.5, dd, rot, y + top);   // [u6] walk up to the door
+    W(dz + 0.17, 0.34, base + 0.06); W(dz + 0.5, 0.32, base * 2 / 3); W(dz + 0.82, 0.32, base / 3); }
   o.top = top + rh;
   return o;
 }
@@ -1040,6 +1124,8 @@ function scatter(n, seed, fn, tries = 20) {   // fn(x,z,r) -> object|null
 const world = {
   area: null, group: null, portals: [], npcs: [], enemySpawns: [], bossArena: null,
   heightAt, collide, load, update, spawn,
+  groundAt, walkTopAt, classify, STEP_MAX, VAULT_MAX, VAULT_THIN,   // [u6] walkable tops + step/vault classification
+  get walkData() { return WALK; },   // [u6] tests / debug
   spawnPoints: {}, lights: null, cfg: null,
   // extras
   openGate(instant) { const g = world.bossArena?.gate; if (!g) return; g.userData.open(); if (instant) { g.userData.t = 1; g.userData.mesh.position.y = g.userData.h - 0.4; } },
@@ -1063,6 +1149,7 @@ function disposeArea() {
   areaGeos.forEach(g => g.dispose());
   animated.length = 0; distCull.length = 0; colReset(); TER.h = null;
   world.portals = []; world.npcs = []; world.enemySpawns = []; world.bossArena = null; world.group = null; sky = null; partSys = null;
+  world.lavaAt = null; world.lavaPools = null;   // [u6] lava zones are per area (floor2 sets them)
 }
 
 async function load(areaId) {
@@ -1377,10 +1464,11 @@ function fence(B, mats, ax, az, bx, bz, r) {
     const p = cylUV(cyl(0.07, 0.09, 1.3, 7), 0.8, true);   /* [tex] grain up the post */ T(p, [0, 0, 0], [(r() - 0.5) * 0.1, 0, (r() - 0.5) * 0.1]); T(p, [x, y + 0.6, z]); setColor(p, '#8a7058', 0.4); B.add(mats.wood, p);
     if (i < n) for (const h of [0.45, 0.95]) {
       const x2 = lerp(ax, bx, (i + 1) / n), z2 = lerp(az, bz, (i + 1) / n), y2 = heightAt(x2, z2), seg = Math.hypot(x2 - x, z2 - z);
+      if (h > 0.9) walkBar(x, z, x2, z2, 0.1, (y + y2) / 2 + h + 0.05);   // [u6] top rail of this bay: vault over it
       const rl = grainUV(box(0.06, 0.1, seg + 0.15), 0.8); T(rl, [0, 0, 0], [Math.atan2(y - y2, seg) * 0 + (r() - 0.5) * 0.04, rot, 0]); T(rl, [(x + x2) / 2, (y + y2) / 2 + h, (z + z2) / 2]); setColor(rl, '#9a8068', 0.2); B.add(mats.wood, rl);
     }
   }
-  colAddSeg(ax, az, bx, bz, 0.12);
+  const sg = colAddSeg(ax, az, bx, bz, 0.12); sg.walk = true;   // [u6] thin fence: vault over it (top rail, per bay above)
 }
 function wallTorch(B, mats, x, y, z, rot, glows) {
   if (FX.on) {   // [polish] hub: wall plate + bracket + ring, torch with a live flame and embers (flame sits in the cup, clear of the wall)
@@ -1451,10 +1539,19 @@ function riftGate(group, B, mats, x, z, glows) {
   // [polish] thick voussoir ring with bevelled joints, iron straps + inner iron rim, carved glowing runes, footings
   // into the dais, flanking pillars carrying braziers; merged pad visuals (rings / columns / motes) + riser inscriptions
   const y = heightAt(x, z);
-  // dais: two steps with vertical risers (top r 6.0). The lower one reaches below the ground (no gap on uneven cobbles).
-  B.add(mats.stone, T(cylUV(cyl(7.0, 7.06, 0.5, 48), 0.5), [x, y + 0.05, z]));
-  B.add(mats.stone, T(cylUV(cyl(6.0, 6.0, 0.3, 48), 0.5), [x, y + 0.45, z]));
-  B.add(mats.stone, T(cylUV(cyl(7.08, 7.08, 0.05, 48), 0.5), [x, y + 0.28, z]));   // worn nosing on the lower step
+  // [u6] dais = a real flight of 4 concentric stone steps all the way round (rise 15 cm, top r 6.0, still 0.6 m
+  // high, treads 35 cm): bevelled nosings, risers reaching below the cobbles (no gaps), only the visible tread rings capped (cheap; all in
+  // the stone batch = no extra draw call). Every tread + pad is walkable height data (groundAt) for the step controller.
+  const STEPS = 4, RISE = 0.15, RUN = 0.35, BEV = 0.035;   // outer r 7.05 = the old footprint (clear of the houses' door steps)
+  for (let i = 0; i < STEPS; i++) {
+    const R = 6.0 + RUN * i, ty = y + 0.6 - RISE * i, tint = ['#ffffff', '#f4efe8', '#fbf6ee', '#efe9e0'][i];
+    B.add(mats.stone, setColor(T(cylUV(cyl(R, R, ty - BEV - (y - 0.25), 48, true), 0.5), [x, (ty - BEV + y - 0.25) / 2, z]), tint, 0.12));   // riser
+    B.add(mats.stone, T(cylUV(cyl(R - BEV, R, BEV, 48, true), 0.5), [x, ty - BEV / 2, z]), tint);                                     // nosing bevel
+    const inner = i === 0 ? 0 : 6.0 + RUN * (i - 1) - 0.05;
+    const cap = i === 0 ? new THREE.CircleGeometry(R - BEV, 48) : new THREE.RingGeometry(inner, R - BEV, 48, 1);
+    cap.rotateX(-Math.PI / 2); wuv(cap, 0.5); B.add(mats.stone, T(cap, [x, ty, z]), tint);                                              // tread
+    walkDisc(x, z, R, ty);
+  }
   aoStamp(x, z, 7.6, 0.25);
   const top = y + 0.6, gz = z - 2.2, Ri = 2.72, Ro = 3.86, D = 1.0, cy = top + 3.05, Rm = (Ri + Ro) / 2, NV = 17;
   const sector = (a0, a1) => {
@@ -1514,6 +1611,7 @@ function riftGate(group, B, mats, x, z, glows) {
     const pg = latheUV(lathe([[0, 0], [PAD + 0.08, 0], [PAD + 0.08, 0.12], [PAD + 0.02, 0.2], [PAD - 0.08, 0.235], [0, 0.235]], 24), 0.5);
     setColor(pg, '#d8d0c2', 0.3); B.add(mats.stone, T(pg, [px, py - 0.01, pz]));
     pads.push({ x: px, y: py + 0.232, z: pz, r: PAD * 0.95, col, grp: i });
+    walkDisc(px, pz, PAD + 0.03, py + 0.225);   // [u6] step up onto the pad
     addEmbers([px, py + 0.25, pz], { r: 0.8, h: 2.5, n: 14, sz: 0.035, sp: 0.42, col, grp: i });
     labels.push({ text: `${num} · ${name}`, col, a });
     const pi = i;
@@ -1521,7 +1619,7 @@ function riftGate(group, B, mats, x, z, glows) {
       visual: { setLocked: (locked) => { FX_ON.value[pi] = locked ? 0 : 1; setLab?.(pi - 1, locked); } } });
   }
   padVisuals(group, pads);
-  const setLab = riserLabels(group, x, y + 0.45, z, 6.012, labels);
+  const setLab = riserLabels(group, x, top + 0.004, z, 6.0, labels, { flat: [5.5, 5.86] });   // [u6] engraved in the top tread (the riser is only 15 cm now)
 }
 function lanternBrazier(B, mats, x, y, z) {
   B.add(mats.iron, T(cyl(0.06, 0.06, 1.8, 6), [x, y + 0.9, z]));
@@ -1835,7 +1933,7 @@ void main(){ if (vOn < 0.5) discard; float y = vUv.y; float core = pow(vF, 2.2);
   const cols = new THREE.Mesh(cgM, colMat); cols.renderOrder = 13; cols.frustumCulled = false; shadowHint(cols, false, false); group.add(cols);
 }
 // --- floor names engraved into the vertical riser of the dais' top step (one atlas, one draw; dimmed when locked)
-function riserLabels(group, x, yc, z, R, list) {
+function riserLabels(group, x, yc, z, R, list, opt = {}) {
   const rowH = 128, tex = canvasTexture(1024, rowH * list.length, (g, w) => {
     list.forEach((l, i) => { const cy = i * rowH + rowH / 2 + 4; g.save(); g.font = 'bold 76px Georgia, serif'; const tw = g.measureText(l.text).width, sc = Math.min(1, (w - 40) / tw);
       g.translate(w / 2, cy); g.scale(sc, 1); g.textAlign = 'center'; g.textBaseline = 'middle';
@@ -1845,6 +1943,17 @@ function riserLabels(group, x, yc, z, R, list) {
   });
   const parts = [], L = 2.3, H = 0.24;
   list.forEach((l, i) => {
+    if (opt.flat) {   // [u6] flat strip on the tread: text reads from the stairs (its top toward the gate), u along the arc
+      const [r0, r1] = opt.flat, rc = (r0 + r1) / 2, th = Math.min(L * (r1 - r0) / H, 2.6) / rc, NS = 14, pos = [], uvs = [], idx = [];
+      for (let j = 0; j <= NS; j++) {
+        const a = l.a - th / 2 + th * j / NS;
+        for (const [r, v] of [[r1, 0], [r0, 1]]) { pos.push(x + Math.sin(a) * r, yc, z + Math.cos(a) * r); uvs.push(j / NS, 1 - (i + 1 - v) / list.length); }
+        if (j < NS) { const b = j * 2; idx.push(b, b + 2, b + 1, b + 1, b + 2, b + 3); }
+      }
+      const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); g.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2)); g.setIndex(idx);
+      g.setAttribute('normal', new THREE.Float32BufferAttribute(new Array(pos.length).fill(0).map((_, k) => (k % 3 === 1 ? 1 : 0)), 3));
+      parts.push({ geo: g, color: '#ffffff' }); return;
+    }
     const th = L / R, g = new THREE.CylinderGeometry(R, R, H, 14, 1, true, l.a - th / 2, th); g.translate(x, yc, z);
     const uv = g.attributes.uv; for (let q = 0; q < uv.count; q++) uv.setY(q, 1 - (i + 1 - uv.getY(q)) / list.length);
     parts.push({ geo: g, color: '#ffffff' });
@@ -1909,7 +2018,7 @@ function floorCommon(group, cfg, B, mats) {
   world.spawnPoints = { ['floor' + f]: { x: 0, z: 78, yaw: 0 }, default: { x: 0, z: 78, yaw: 0 } };
   // exit portal back to hub (behind the spawn)
   const ex = 0, ez = 86, ey = heightAt(ex, ez);
-  B.add(mats.stone, wuv(T(cyl(1.4, 1.55, 0.25, 24), [ex, ey + 0.1, ez]), 0.5));
+  B.add(mats.stone, wuv(T(cyl(1.4, 1.55, 0.25, 24), [ex, ey + 0.1, ez]), 0.5)); walkDisc(ex, ez, 1.45, ey + 0.225);   // [u6]
   const pv = portalVisual('#ffb35a', 1.1); pv.group.position.set(ex, ey + 0.24, ez); group.add(pv.group);
   const lab = groundInscription(group, 'Return to Emberhold', '#ffe2a8', ex, ez - 2.1, Math.PI, 2.2);   // [u4] engraved in the ground, not floating
   world.portals.push({ pos: new V3(ex, ey, ez), radius: 1.1, target: 'hub', label: 'Emberhold', visual: pv, inscription: lab });
@@ -1923,7 +2032,7 @@ function floorCommon(group, cfg, B, mats) {
   const last = f >= N_FLOORS, next = last ? 'hub' : 'floor' + (f + 1);
   const nname = last ? 'Emberhold' : FLOOR_INFO[f + 1][0];
   const ncol = last ? '#ffb35a' : FLOOR_INFO[f + 1][1];
-  B.add(mats.stone, wuv(T(cyl(1.4, 1.55, 0.25, 24), [0, ny + 0.1, nz]), 0.5));
+  B.add(mats.stone, wuv(T(cyl(1.4, 1.55, 0.25, 24), [0, ny + 0.1, nz]), 0.5)); walkDisc(0, nz, 1.45, ny + 0.225);   // [u6]
   const nv = portalVisual(ncol, 1.1); nv.group.position.set(0, ny + 0.24, nz); group.add(nv.group);
   const nl = groundInscription(group, last ? 'Return to Emberhold' : `${FLOOR_INFO[f + 1][2]} · ${nname}`, ncol, 0, nz + 2.1, 0, 2.2);
   world.portals.push({ pos: new V3(0, ny, nz), radius: 1.1, target: next, label: nname, visual: nv, inscription: nl });
@@ -2012,7 +2121,7 @@ BUILDERS.floor1 = {
     const rocks = scatter(120, 7, (r) => { const x = (r() - 0.5) * 190, z = (r() - 0.5) * 190; if (!inside(x, z) || occupied(x, z, -1.5)) return null; const s = 0.5 + r() * r() * 2.6; return { x, y: heightAt(x, z) - 0.12 * s, z, s, sy: s * (0.6 + r() * 0.4), ry: r() * 6, rx: (r() - 0.5) * 0.2 }; });
     const rg = rockGeo(3, 2, 1, 0.75, 1); areaGeos.push(rg);
     instancedChunks(group, rg, mossyRock('rock', '#b8b2a4', '#4a6a22'), rocks, { cell: 96, maxDist: 125 });
-    rocks.forEach(o => { if (o.s > 0.8) colAddCircle(o.x, o.z, o.s * 0.9); aoStamp(o.x, o.z, o.s * 1.2, 0.55); });
+    walkRocks(rg, rocks, 0.9); rocks.forEach(o => { if (o.s > 0.8) colAddCircle(o.x, o.z, o.s * 0.9).walk = true; aoStamp(o.x, o.z, o.s * 1.2, 0.55); });
     // ---------- ferns (atlas fronds) + GPU grass field
     const fern = fernGeo2(4); areaGeos.push(fern);
     const ferns = scatter(520, 8, (r) => { const x = (r() - 0.5) * 190, z = (r() - 0.5) * 190; if (!inside(x, z) || pathDist(x, z) < 2.8 || Math.hypot(x - ARENA.x, z - ARENA.z) < ARENA.r + 1 || Math.hypot(x, z - PORTAL_NZ) < 5) return null; return { x, y: heightAt(x, z) - 0.03, z, s: 0.7 + r() * 0.8, ry: r() * 6 }; });
@@ -2137,7 +2246,8 @@ function ruin(B, mats, x, z, rot, r) {
     const lx = (k - 1) * 3.2, lz = 3.5; const [cx, cz] = P(lx, lz); const cy = heightAt(cx, cz);
     const fallen = r() < 0.35;
     const g = cyl(0.42, 0.48, fallen ? 3.5 : 2 + r() * 3, 12); cylUV(g, 0.5);   // [tex] cylindrical UVs (planar wuv smeared the sides)
-    if (fallen) { T(g, [0, 0, 0], [Math.PI / 2, r() * 3, 0]); T(g, [cx, cy + 0.3, cz]); }
+    if (fallen) { const ry = r() * 3; T(g, [0, 0, 0], [Math.PI / 2, ry, 0]); T(g, [cx, cy + 0.3, cz]);
+      { const ax = Math.sin(ry) * 1.75, az = Math.cos(ry) * 1.75; walkBar(cx - ax, cz - az, cx + ax, cz + az, 0.45, cy + 0.75, true); const sg = colAddSeg(cx - ax, cz - az, cx + ax, cz + az, 0.4); sg.walk = true; sg.soft = true; } }   // [u6] fallen column = log to vault
     else { g.translate(0, g.parameters.height / 2, 0); T(g, [cx, cy - 0.1, cz]); colAddCircle(cx, cz, 0.55); }
     setColor(g, '#c8c8b8', 0.3); B.add(mats.stone, g);
     if (!fallen) { const cap = wuv(box(1.1, 0.3, 1.1), 0.5); T(cap, [cx, cy - 0.1 + 0.15, cz]); setColor(cap, '#b0b0a0'); B.add(mats.stone, cap); }
@@ -2163,17 +2273,19 @@ BUILDERS.floor2 = {
       return walls + n.fbm(x * 0.05, z * 0.05, 3) * 1.6;
     });
     const lavaD = (x, z) => { const px = x + 10 * n(z * 0.02, 3.3); return Math.abs(px - 26 - 6 * Math.sin(z * 0.05)); };   // lava river parallel to the path (east)
+    const POOLS = [[-10.7, 6.4, 2.4], [-8.4, -9.4, 2.2], [9.9, -8.0, 2.5], [11.0, 6.0, 2.1]].map(([dx, dz, r], i) => ({ x: ARENA.x + dx, z: ARENA.z + dz, r, i }));   // [u6] molten pools in Vharka's caldera
+    const poolD = (x, z) => { let d = 99; for (const p of POOLS) d = Math.min(d, Math.hypot(x - p.x, z - p.z) - p.r); return d; };   // [u6] distance to the nearest pool edge
     const ter = buildTerrain({
       size: 230, res: 128, cx: 0, cz: -3, heightFn: (x, z) => { let h = hFn(x, z); const ld = lavaD(x, z); if (pathDist(x, z) > 9 && Math.hypot(x - ARENA.x, z - ARENA.z) > ARENA.r + 6) h -= (1 - smooth(2, 6, ld)) * 2.2; return h; },
       splatFn: (x, z, y, s) => {
         const pd = pathDist(x, z), rock = smooth(0.45, 0.95, s);
         const path = (1 - smooth(2, 4.5, pd + n(x * 0.3, z * 0.3))) * (1 - rock);
-        const crack = clamp(0.2 + n(x * 0.06 + 7, z * 0.06) * 1.6, 0, 1) * (1 - path) + (1 - smooth(3, 7, lavaD(x, z))) * 1.2;
+        const crack = clamp(0.2 + n(x * 0.06 + 7, z * 0.06) * 1.6, 0, 1) * (1 - path) + (1 - smooth(3, 7, lavaD(x, z))) * 1.2 + (1 - smooth(0.2, 2.2, poolD(x, z))) * 1.1;   // [u6] glowing cracks around the pools
         return [(1 - rock) * (1 - path) * 0.8, path * 1.2, rock * 1.3, crack * (1 - rock * 0.5)];
       },
       layers: [['ash', 0.4], ['dirt', 0.4], ['rock', 0.4], ['basalt', 0.3]], tints: ['#ffffff', '#8e8078', '#8a746c', '#ffffff'],   // [polish] scorched path (was a saturated red 'carpet')
       emissive: { map: 'basalt_e', color: '#ff5a10' }, tint: '#ffffff',
-      grassFn: (x, z, y, s, w) => (w[0] > 0.6 ? 0.22 : 0) * (1 - smooth(0.4, 0.8, s)) * (pathDist(x, z) > 4 ? 1 : 0),
+      grassFn: (x, z, y, s, w) => (w[0] > 0.6 ? 0.22 : 0) * (1 - smooth(0.4, 0.8, s)) * (pathDist(x, z) > 4 ? 1 : 0) * (poolD(x, z) > 1.2 ? 1 : 0),   // [u6] no tufts in/at the pools
     });
     group.add(ter);
     group.add(mountainRing({}, 31, 250, 40, 120, '#2a1210', '#6a2a1a'));
@@ -2202,6 +2314,33 @@ BUILDERS.floor2 = {
       animated.push({ update(dt) { lt.offset.y -= dt * 0.03; } });
       // lava glow points along the river
       const gl = []; for (let z = -96; z <= 96; z += 9) { const cx = 26 + 6 * Math.sin(z * 0.05) - 10 * n(z * 0.02, 3.3); gl.push({ p: [cx, 1.6, z], c: '#ff5a10', s: 5 }); }
+      // [u6] molten pools in Vharka's caldera (one extra draw, same lava material; crust rims go into the batch). Lava burns whoever
+      // stands in it — player, enemies and the boss — on its own tick in enemies.js (world.lavaAt), independent of sword hits.
+      {
+        const pools = POOLS;
+        const pp = [], pu = [], pi = []; const RINGS = 4, SEG = 24;
+        for (const p of pools) {
+          const base = pp.length / 3, edge = (a) => p.r * (1 + 0.07 * Math.sin(3 * a + p.i * 1.7) + 0.04 * Math.sin(7 * a + p.i));
+          pp.push(p.x, heightAt(p.x, p.z) + 0.045, p.z); pu.push(p.x * 0.25, p.z * 0.25);
+          for (let k = 1; k <= RINGS; k++) for (let s = 0; s < SEG; s++) { const a = s / SEG * Math.PI * 2, rr = edge(a) * k / RINGS, x = p.x + Math.cos(a) * rr, z = p.z + Math.sin(a) * rr; pp.push(x, heightAt(x, z) + 0.045, z); pu.push(x * 0.25, z * 0.25); }
+          for (let s = 0; s < SEG; s++) { const s1 = (s + 1) % SEG; pi.push(base, base + 1 + s1, base + 1 + s); }
+          for (let k = 1; k < RINGS; k++) for (let s = 0; s < SEG; s++) { const s1 = (s + 1) % SEG, a0 = base + 1 + (k - 1) * SEG, a1 = base + 1 + k * SEG; pi.push(a0 + s, a0 + s1, a1 + s, a0 + s1, a1 + s1, a1 + s); }
+          // dark basalt crust lip around the pool (low, so it never blocks walking)
+          const lip = new THREE.TorusGeometry(1, 0.2, 5, 32); lip.rotateX(Math.PI / 2); lip.scale(1, 0.3, 1);
+          { const P = lip.attributes.position; for (let v = 0; v < P.count; v++) { const x = P.getX(v), z = P.getZ(v), a = Math.atan2(z, x), rr = Math.hypot(x, z), e = edge(a); const j = 1 + 0.06 * Math.sin(a * 11 + p.i * 3) * (rr > 1 ? 1 : 0); P.setXYZ(v, Math.cos(a) * (e + (rr - 1) * 1.0 * j) , P.getY(v) * (1 + 0.4 * Math.sin(a * 7 + p.i)), Math.sin(a) * (e + (rr - 1) * 1.0 * j)); } lip.computeVertexNormals(); }
+          B.add(mats.stone, setColor(T(lip, [p.x, heightAt(p.x, p.z) + 0.01, p.z]), '#342a28', 0.3));   // rough basalt crust following the pool's edge
+          gl.push({ p: [p.x, heightAt(p.x, p.z) + 0.6, p.z], c: '#ff6a1a', s: p.r * 2.2 });
+          aoStamp(p.x, p.z, p.r * 1.5, 0.35);
+        }
+        const pg = new THREE.BufferGeometry(); pg.setAttribute('position', new THREE.Float32BufferAttribute(pp, 3)); pg.setAttribute('uv', new THREE.Float32BufferAttribute(pu, 2)); pg.setIndex(pi); pg.computeVertexNormals();
+        const poolMesh = new THREE.Mesh(pg, lavaMat); poolMesh.name = 'lavaPools'; group.add(poolMesh);
+        const riverC = (z) => 26 + 6 * Math.sin(z * 0.05) - 10 * n(z * 0.02, 3.3);
+        world.lavaPools = pools;
+        world.lavaAt = (x, z, pad = 0) => {
+          for (let i = 0; i < pools.length; i++) { const p = pools[i], dx = x - p.x, dz = z - p.z, r = p.r * 0.92 + pad; if (dx * dx + dz * dz < r * r) return true; }
+          return z > -100 && z < 100 && Math.abs(x - riverC(z)) < 3.0 + pad && pathDist(x, z) > 9 && Math.hypot(x - ARENA.x, z - ARENA.z) > ARENA.r + 6;
+        };
+      }
       group.add(glowPoints(gl, 6));
       // keep players out of the lava
       for (let i = 0; i < zs.length - 1; i++) { const z0 = zs[i], z1 = zs[i + 1]; const c0 = 26 + 6 * Math.sin(z0 * 0.05) - 10 * n(z0 * 0.02, 3.3), c1 = 26 + 6 * Math.sin(z1 * 0.05) - 10 * n(z1 * 0.02, 3.3); if (pathDist(c0, z0) > 6 && Math.hypot(c0 - ARENA.x, z0 - ARENA.z) > ARENA.r + 4) colAddSeg(c0, z0, c1, z1, 2.6); }
@@ -2226,7 +2365,7 @@ BUILDERS.floor2 = {
     // boulders
     const rg = rockGeo(23, 2, 1, 0.7, 1, 0.32); areaGeos.push(rg);
     const rocks = scatter(110, 23, (r) => { const x = (r() - 0.5) * 190, z = (r() - 0.5) * 190; if (!inside(x, z) || occupied(x, z, -1.5)) return null; const s = 0.5 + r() * r() * 2.8; return { x, y: heightAt(x, z) - 0.15 * s, z, s, sy: s * 0.7, ry: r() * 6 }; });
-    instancedChunks(group, rg, mossyRock('basalt', '#c0b0aa', '#6a625c', 0.6), rocks, { cell: 96, maxDist: 140 }); rocks.forEach(o => { if (o.s > 0.8) colAddCircle(o.x, o.z, o.s * 0.9); aoStamp(o.x, o.z, o.s * 1.2, 0.55); });
+    instancedChunks(group, rg, mossyRock('basalt', '#c0b0aa', '#6a625c', 0.6), rocks, { cell: 96, maxDist: 140 }); walkRocks(rg, rocks, 0.9); rocks.forEach(o => { if (o.s > 0.8) colAddCircle(o.x, o.z, o.s * 0.9).walk = true; aoStamp(o.x, o.z, o.s * 1.2, 0.55); });
     // obsidian shards
     const shard = new THREE.ConeGeometry(0.4, 2.5, 5); shard.translate(0, 1.1, 0); areaGeos.push(shard);
     const shards = scatter(90, 24, (r) => { const x = (r() - 0.5) * 180, z = (r() - 0.5) * 180; if (!inside(x, z) || occupied(x, z)) return null; return { x, y: heightAt(x, z) - 0.2, z, s: 0.5 + r() * 1.2, rx: (r() - 0.5) * 0.6, rz: (r() - 0.5) * 0.6, ry: r() * 6 }; });
@@ -2312,7 +2451,7 @@ BUILDERS.floor3 = {
     // rocks with snow tops
     const rg = rockGeo(33, 2, 1, 0.75, 1); areaGeos.push(rg);
     const rocks = scatter(110, 33, (r) => { const x = (r() - 0.5) * 190, z = (r() - 0.5) * 190; if (!inside(x, z) || occupied(x, z, -1.5)) return null; const s = 0.5 + r() * r() * 3; return { x, y: heightAt(x, z) - 0.15 * s, z, s, sy: s * 0.75, ry: r() * 6 }; });
-    instancedChunks(group, rg, mossyRock('frostrock', '#c8d0dc', '#f4f8ff', 1.2), rocks, { cell: 96, maxDist: 150 }); rocks.forEach(o => { if (o.s > 0.8) colAddCircle(o.x, o.z, o.s * 0.9); aoStamp(o.x, o.z, o.s * 1.2, 0.4); });
+    instancedChunks(group, rg, mossyRock('frostrock', '#c8d0dc', '#f4f8ff', 1.2), rocks, { cell: 96, maxDist: 150 }); walkRocks(rg, rocks, 0.9); rocks.forEach(o => { if (o.s > 0.8) colAddCircle(o.x, o.z, o.s * 0.9).walk = true; aoStamp(o.x, o.z, o.s * 1.2, 0.4); });
     // ice crystal clusters
     const crystal = crystalGeo(34); areaGeos.push(crystal);
     const crys = scatter(70, 35, (r) => { const x = (r() - 0.5) * 180, z = (r() - 0.5) * 180; if (!inside(x, z) || occupied(x, z)) return null; return { x, y: heightAt(x, z) - 0.2, z, s: 0.6 + r() * 1.4, ry: r() * 6 }; });
@@ -2442,7 +2581,7 @@ BUILDERS.floor4 = {
     const rg = rockGeo(43, 2, 1, 0.7, 1); areaGeos.push(rg);
     const rocks = scatter(80, 48, (r) => { const x = (r() - 0.5) * 190, z = (r() - 0.5) * 190; if (!inside(x, z) || occupied(x, z, -1.5)) return null; const s = 0.5 + r() * r() * 2.4; if (nearProp(x, z, s)) return null; return { x, y: heightAt(x, z) - 0.25 * s, z, s, sy: s * 0.6, ry: r() * 6 }; });
     instancedChunks(group, rg, mossyRock('rock', '#a8aa9c', '#6a7a3a', 1.3), rocks, { cell: 96, maxDist: 110 });
-    rocks.forEach(o => { if (o.s > 0.8) colAddCircle(o.x, o.z, o.s * 0.85); aoStamp(o.x, o.z, o.s * 1.2, 0.5); });
+    walkRocks(rg, rocks, 0.85); rocks.forEach(o => { if (o.s > 0.8) colAddCircle(o.x, o.z, o.s * 0.85).walk = true; aoStamp(o.x, o.z, o.s * 1.2, 0.5); });
     // ---------- flooded ruins + sunken bell towers
     for (const [x, z, rot] of ruinSpots) ruin(B, mats, x, z, rot, rng(x * 11 + z));
     const gl = [];
@@ -2593,7 +2732,7 @@ BUILDERS.floor5 = {
     instancedChunks(group, dead, veg, dts, { cell: 96, maxDist: 130, colorFn: (o, i) => ['#a0a0a0', '#8a8a8a', '#b0aca4'][i % 3] }); dts.forEach(o => { colAddCircle(o.x, o.z, 0.3 * o.s); aoStamp(o.x, o.z, 1.5, 0.45); });
     const rg = rockGeo(54, 2, 1, 1.0, 1, 0.34); areaGeos.push(rg);
     const rocks = scatter(110, 55, (r) => { const x = (r() - 0.5) * 190, z = (r() - 0.5) * 190; if (!inside(x, z) || occupied(x, z, -1.0)) return null; const s = 0.6 + r() * r() * 3.2; if (nearProp(x, z, s)) return null; return { x, y: heightAt(x, z) - 0.2 * s, z, s, sy: s * (0.8 + r() * 0.9), ry: r() * 6, rx: (r() - 0.5) * 0.3 }; });
-    instancedChunks(group, rg, mats.crag, rocks, { cell: 96, maxDist: 135 }); rocks.forEach(o => { if (o.s > 0.8) colAddCircle(o.x, o.z, o.s * 0.9); aoStamp(o.x, o.z, o.s * 1.2, 0.55); });
+    instancedChunks(group, rg, mats.crag, rocks, { cell: 96, maxDist: 135 }); walkRocks(rg, rocks, 0.9); rocks.forEach(o => { if (o.s > 0.8) colAddCircle(o.x, o.z, o.s * 0.9).walk = true; aoStamp(o.x, o.z, o.s * 1.2, 0.55); });
     grassField(group, { count: 3600, tile: 42, fade: 20, tint: '#a8ac8c', seed: 57 });
     // ---------- boss arena: the keep's courtyard — crenellated wall blocks, blue storm braziers
     const brz = [];

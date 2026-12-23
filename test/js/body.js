@@ -29,6 +29,7 @@ function localSource() {
   return {
     remote: false, head: () => game.input.head, inp: (h) => game.input[h], combat: () => game.combat, armor: armorNow,
     rigYaw: () => game.rig.rotation.y, hopY: () => game.player?.hopY || 0,
+    footY: () => game.player?.footY, air: () => game.player?.air || 0, loco: () => game.player?.loco,   // [u6] step / vault state
     gripMatrix(hand, out) { const g = game.input[hand].grip; g.updateWorldMatrix(true, false); return out.copy(g.matrixWorld); },
     pointing(hand) { const ui = game.ui; return !!(ui && ((ui.wantsInput && ui.wantsInput(hand)) || (ui.isOpen && ui.isOpen()))); },
   };
@@ -298,9 +299,19 @@ function runInstance(inst, dt) {
   t.fwd.set(-sy, 0, -cy); t.back.set(sy, 0, cy); t.right.set(cy, 0, -sy);
 
   // ---- scale from standing eye height, crouch
-  const gHead = game.world?.heightAt?.(t.head.x, t.head.z) ?? 0;
+  // [u6] ground = walkable tops (stairs, pads, rocks...). Local: the controller's smoothed foot level (no stair jitter in the
+  // eye-height estimate); remote: lowest walkable ground around the head (over a fence/log that's the ground, not its top).
+  const GA = game.world?.groundAt || game.world?.heightAt;
+  const fY = S.footY ? S.footY() : undefined;
+  let gHead;
+  if (fY != null) gHead = fY;
+  else if (GA) { gHead = GA(t.head.x, t.head.z); const vx = st.vel.x, vz = st.vel.z, vl = Math.hypot(vx, vz); if (vl > 0.3) { const k = 0.35 / vl; const gm = Math.min(GA(t.head.x + vx * k, t.head.z + vz * k), GA(t.head.x - vx * k, t.head.z - vz * k)); if (gHead - gm > 0.4) gHead = gm; } }   /* only over a fence/log, not on stairs */
+  else gHead = 0;
   const H = t.head.y - gHead, hop = S.hopY();
-  if (hop < 0.01 && H > 0.9 && H < 2.3) { if (H > st.Hs) st.Hs += (H - st.Hs) * (1 - Math.exp(-dt * 1.5)); else st.Hs -= 0.004 * dt; }
+  const air = S.air ? S.air() + hop : Math.max(0, H - st.Hs - 0.2);   // [u6] lift off the ground (vault arc / hop)
+  const airK = smooth(0.04, 0.22, air), loco = S.loco ? S.loco() : null;
+  st.hsN = (st.hsN || 0) + 1;
+  if (hop < 0.01 && (S.air ? air < 0.02 : (H < st.Hs + 0.15 || st.hsN < 120)) && H > 0.9 && H < 2.3) {   /* [u6] a remote's vault/hop doesn't inflate its height */ if (H > st.Hs) st.Hs += (H - st.Hs) * (1 - Math.exp(-dt * 1.5)); else st.Hs -= 0.004 * dt; }
   const s = clamp(st.Hs / 1.62, 0.88, 1.15);
   const crouch = clamp((st.Hs - hop - H) / (0.55 * s), 0, 1);
 
@@ -317,8 +328,8 @@ function runInstance(inst, dt) {
   const torsoL = D.torso * s;
   const horiz = Math.min(st.hipsOff.length(), torsoL * 0.85);
   t.hips.set(t.top.x + st.hipsOff.x, 0, t.top.z + st.hipsOff.z);
-  const gHips = game.world?.heightAt?.(t.hips.x, t.hips.z) ?? gHead;
-  const hipMax = gHips + (0.02 + (D.thigh + D.shin) * 0.985 + D.ankle) * s + hop * 0.0;
+  const gHips = Math.min(GA ? GA(t.hips.x, t.hips.z) : gHead, gHead + 0.45);   // [u6]
+  const hipMax = gHips + (0.02 + (D.thigh + D.shin) * 0.985 + D.ankle) * s + air * 0.95;   // [u6] airborne: hips go up with the body
   let hipsY = t.top.y - Math.sqrt(Math.max(0, torsoL * torsoL - horiz * horiz));
   hipsY = Math.min(hipsY, hipMax + hop * 0.2);
   hipsY = Math.max(hipsY, gHips + 0.32 * s);
@@ -368,8 +379,33 @@ function runInstance(inst, dt) {
     else { const u = (ph - duty) / (1 - duty); off = stride * (-0.5 + smooth(0, 1, u)); lift = Math.sin(Math.PI * u) * (0.06 + 0.025 * Math.min(sp, 5)) * s; pitch = 0.25 * Math.sin(Math.PI * u) - 0.15 * (1 - u); }
     const am = st.amp;
     t.A.copy(t.hips).addScaledVector(t.right, side * (0.105 + 0.02 * crouch) * s).addScaledVector(t.fwd, (0.02 + 0.06 * crouch) * s).addScaledVector(t.mv, off * am);
-    const gF = game.world?.heightAt?.(t.A.x, t.A.z) ?? gHips;
-    t.A.y = gF + D.ankle * s + lift * am;
+    // [u6] feet on walkable ground: rest on the higher of heel / toe (no toes inside a stair riser); a swinging foot travels
+    // from where it lifted off to the tread it will land on and clears whatever lies between (step, log, pad edge)
+    const fs = st.ft || (st.ft = { L: { sw: false, g0: 0, g: 0 }, R: { sw: false, g0: 0, g: 0 } }), F = fs[n];
+    const fl = 0.1 * s;
+    const gF = GA ? Math.max(GA(t.A.x + t.fwd.x * fl, t.A.z + t.fwd.z * fl), GA(t.A.x - t.fwd.x * fl, t.A.z - t.fwd.z * fl)) : gHips;
+    let fY2 = gF + D.ankle * s + lift * am;
+    if (ph >= duty && am > 0.05 && GA) {
+      const u = (ph - duty) / (1 - duty), rem = (1 - u) * (1 - duty) / freq;
+      if (!F.sw) { F.sw = true; F.g0 = F.g; }
+      const lx = t.A.x + t.mv.x * (stride * 0.5 - off) * am + st.vel.x * rem, lz = t.A.z + t.mv.z * (stride * 0.5 - off) * am + st.vel.z * rem;
+      const gL = Math.max(GA(lx + t.fwd.x * fl, lz + t.fwd.z * fl), GA(lx - t.fwd.x * fl, lz - t.fwd.z * fl));
+      const gM = GA((t.A.x + lx) / 2 + t.mv.x * 0.08, (t.A.z + lz) / 2 + t.mv.z * 0.08);
+      const base = F.g0 + (gL - F.g0) * smooth(0.1, 0.8, u), top = Math.max(gF, gM, gL);
+      const clear = Math.max(0, top + 0.07 - base) * Math.pow(Math.sin(Math.PI * Math.min(1, u * 1.15)), 0.6);
+      fY2 = base + D.ankle * s + Math.max(lift * am, clear);
+      fY2 = Math.max(fY2, gF + D.ankle * s);   // never through a tread
+    } else { F.sw = false; F.g = gF; }
+    t.A.y = fY2;
+    if (airK > 0.001) {   // [u6] vault / hop: knees tuck up, the leading foot reaches over, the trailing one follows
+      const lead = loco && loco.mode === 'vault' ? (side === loco.lead ? 1 : -1) : (side < 0 ? 1 : -1), lt = loco && loco.mode === 'vault' ? loco.t : 0.5;
+      const legL = (D.thigh + D.shin) * s, reach = lead > 0 ? 0.24 * Math.sin(Math.PI * Math.min(1, lt * 1.3)) : -0.06 + 0.2 * smooth(0.45, 1, lt);
+      const tx = t.hips.x + t.right.x * side * 0.12 * s + t.fwd.x * reach * s, tz = t.hips.z + t.right.z * side * 0.12 * s + t.fwd.z * reach * s;
+      const tuckY = t.hips.y - legL * (lead > 0 ? 0.62 : 0.72) + D.ankle * s;
+      t.A.x += (tx - t.A.x) * airK; t.A.z += (tz - t.A.z) * airK;
+      t.A.y += (tuckY - t.A.y) * airK;
+      if (GA) t.A.y = Math.max(t.A.y, GA(t.A.x, t.A.z) + D.ankle * s + 0.03);
+    }
     t.pole.copy(t.fwd).addScaledVector(t.right, side * 0.18);
     ik2(t.Hj, t.A, t.pole, D.thigh * s, D.shin * s, t.K, t.A);
     t.a.subVectors(t.K, t.Hj); t.b.copy(t.pole).negate();

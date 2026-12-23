@@ -682,6 +682,7 @@ function onMsg(m) {
     case 'zn': break;                            // [u3] informational (zones are computed locally from positions)
     case 'pk': onPvpKill(pid, m); break;        // [u3]
     case 'pcode': onPcode(pid, m); break;       // [u5] party leader moved to a private room
+    case 'fin': onFinisher(pid, r, m); break;   // [u6] someone's final-hit finisher
   }
   status.peers = remotes.size;
 }
@@ -1165,6 +1166,35 @@ function setGlow(a, dt) {
   glow.material.opacity = glowA; glow.visible = glowA > 0.01;
 }
 
+/* ======================= [u6] final-hit finisher events ======================= */
+// {t:'fin', e: enemyId} or {t:'fin', v: victimPid}, d = seconds the target stays skewered. The attacker's blade/hand already
+// travel in the pose stream (encodePose uses the guided holder position), so peers only need to animate the target.
+const _fq = { q: null, ax: null, dir: null };
+function sendFinisher(o) {
+  const d = Math.round(Math.max(0.3, Math.min(2, +o.d || 0.9)) * 100) / 100;
+  if (o.v) { const v = remotes.get(o.v); if (v) startHunch(v, d, game.input?.head?.pos); }
+  if (!room || room.closed) return;
+  send(o.e != null ? { t: 'fin', e: o.e, d } : { t: 'fin', v: o.v, d });
+}
+function onFinisher(pid, r, m) {
+  const d = Math.max(0.3, Math.min(2, +m.d || 0.9)), from = r?.head;
+  if (m.e != null) { try { game.enemies?.finisher?.(+m.e, { dur: d, from }); } catch (err) { console.warn('[net] fin', err); } return; }
+  if (!m.v) return;
+  if (m.v === selfPid) { try { game.combat?.finisherVictim?.(d, from); } catch (_) {} return; }
+  const v = remotes.get(m.v); if (v) startHunch(v, d, from);
+}
+function startHunch(v, d, from) { v.finT = v.finD = d; v.finK = v.finK || 0; if (!v.finFrom) v.finFrom = new T.Vector3(); if (from) v.finFrom.copy(from); else v.finFrom.copy(v.head); }
+function finHunch(r, S, dt) {   // bend the remote body over the blade: head drops and pitches toward the attacker, then eases back
+  if (!_fq.q) { _fq.q = new T.Quaternion(); _fq.ax = new T.Vector3(); _fq.dir = new T.Vector3(); }
+  let want = 0;
+  if (r.finT > 0) { r.finT -= dt; const el = r.finD - r.finT; want = Math.min(1, el / 0.25); }
+  r.finK += (want - r.finK) * Math.min(1, dt * (want > r.finK ? 14 : 5)); if (r.finT <= 0 && r.finK < 0.01) { r.finK = 0; return; }
+  const k = r.finK, dir = _fq.dir.subVectors(r.finFrom, S.head.pos); dir.y = 0; if (dir.lengthSq() < 1e-6) return; dir.normalize();
+  S.head.pos.y -= 0.17 * k; S.head.pos.addScaledVector(dir, 0.08 * k);
+  _fq.ax.set(dir.z, 0, -dir.x);   // horizontal axis ⟂ to the attacker direction: pitch the head down toward them
+  S.head.quat.premultiply(_fq.q.setFromAxisAngle(_fq.ax, 0.55 * k));
+}
+
 /* ======================= update ======================= */
 // [u5] compact binary pose packet (92 bytes, little-endian), sent 30 Hz over the unreliable channel; the host relays it.
 //  0 u8 type=1 | 1 u8 sender slot (stamped by host/self) | 2 u16 seq | 4 u32 sender time ms
@@ -1182,7 +1212,8 @@ function encodePose() {
   if (!h?.pos) return null; const hp = h.pos;
   D.setUint8(0, 1); D.setUint8(1, 0); poseSeq = (poseSeq + 1) & 0xffff; D.setUint16(2, poseSeq, true); D.setUint32(4, Math.round(now()) >>> 0, true);
   D.setFloat32(8, hp.x, true); D.setFloat32(12, hp.y, true); D.setFloat32(16, hp.z, true); wq(20, h.quat);
-  wrel(28, l?.pos || hp, hp); wq(34, l?.quat || h.quat); wrel(42, rr?.pos || hp, hp); wq(48, rr?.quat || h.quat);
+  const fo = C?.finisherActive && C.holder ? C.holder.position : null;   // [u6] during a finisher the weapon hand follows the guided blade
+  wrel(28, (fo && C.mainHand === 'left' ? fo : l?.pos) || hp, hp); wq(34, l?.quat || h.quat); wrel(42, (fo && C.mainHand === 'right' ? fo : rr?.pos) || hp, hp); wq(48, rr?.quat || h.quat);
   let f = 0; if (l?.connected && l.grip) f |= 1; if (rr?.connected && rr.grip) f |= 2;
   const pt = (hd) => !!(ui && ((ui.wantsInput && ui.wantsInput(hd)) || (ui.isOpen && ui.isOpen())));
   try { if (pt('left')) f |= 4; if (pt('right')) f |= 8; } catch (_) {}
@@ -1271,6 +1302,7 @@ function updateRemotes(dt) {
       S.holding = !!(f & 16); S.gripped = !!(f & 32); S.hasHolderQuat = !!r.hasHQ;
       if (r.hasHQ) S.holderQuat.set(c[31], c[32], c[33], c[34]);
       const dom = f & 64 ? 'left' : 'right'; if (r.ext && dom !== r.dom) { r.dom = dom; av.setWeapon(r.weapon ? game.economy?.def?.(r.weapon) : null); }
+      if (r.finT > 0 || r.finK) finHunch(r, S, dt);   // [u6] victim of a finisher: hunches over the blade
       try { av.rb.update(dt); } catch (err) { if (!r.bodyErr) { r.bodyErr = 1; console.warn('[net] remote body', err); } }
     } else { try { av.setPose(r.v[0], r.q[0], r.v[1], r.q[1], r.v[2], r.q[2]); } catch (_) {} }
     if (r.tag) r.tag.position.set(r.v[0].x, r.v[0].y + 0.3, r.v[0].z);
@@ -1341,6 +1373,8 @@ const api = {
   // [u5] rooms (Gorilla-Tag style) + unreliable fast channel
   get roomInfo() { return roomInfo(); }, get roomCode() { return privCode; }, makeCode, privateRoom, quickJoin, maxPlayers: ROOM_MAX,
   sendFast, get netsim() { return netsim; }, encodePose, onPose,
+  remoteHp(pid) { const r = remotes.get(pid); return r && r.hasPose ? r.hp : null; },   // [u6] lethal-hit check for finishers
+  sendFinisher,   // [u6]
   stats() { const o = {}; for (const r of remotes.values()) o[r.pid] = { rx: r.rx || 0, lost: r.lost || 0, dupes: r.dupes || 0, u: !!(room?.members?.get?.(r.pid)?.link?.u?.readyState === 'open' || room?.link?.u?.readyState === 'open') }; return { joinMs: status.joinMs, migrateMs: status.migrateMs, room: roomInfo(), remotes: o }; },
 };
 

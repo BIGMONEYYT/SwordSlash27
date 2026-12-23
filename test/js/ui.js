@@ -781,6 +781,8 @@ ui._widgets = (name) => { const P = panels[name]; if (P?.dirty) P.redraw(); retu
 ui._redrawAll = () => { for (const P of Object.values(panels)) if (P.visible) P.redraw(); };
 ui.state = st;
 ui.panels = panels;
+// [u6] other modules (dialogue.js) can add world-locked panels that the laser pointer can click
+ui.addPanel = (name, pxW, pxH, meters, opts) => { const P = new Panel(name, pxW, pxH, meters, opts); panels[name] = P; panelList.push(P); game.scene.add(P.mesh); return P; };
 
 /* ================= pointer / interaction ================= */
 function makePointer(hand) {
@@ -903,6 +905,7 @@ function interactWith(t) {
   const scr = role === 'forge' ? 'forge' : role === 'barter' ? 'social' : role === 'gate' ? 'gate' : 'shop';
   if (main.visible && st.screen === scr && (scr !== 'shop' || st.shop === role)) { ui.close(); haptic(hand, 0.3, 25); return; }
   haptic(hand, 0.5, 35);
+  if (dlg?.interact?.(n)) return;   // [u6] shopkeepers: Y opens their dialogue (first choice = shop/forge; Y again opens it)
   if (role === 'forge') ui.openForge(n);
   else if (role === 'barter') ui.open('social', { near: n.pos });
   else if (role === 'gate') ui.openGate();
@@ -935,6 +938,7 @@ function updateInteract(dt) {
   }
 }
 let keyInteract = false;
+let dlg = null;   // [u6] dialogue.js module
 
 /* [u4] hide billboard text labels in the world (portal / shopkeeper name sprites); player name tags (net.js) stay */
 let labelsDirty = 0;
@@ -1027,6 +1031,7 @@ export function init(g) {
   pointers.left = makePointer('left'); pointers.right = makePointer('right');
   setupMouse();
   setupModeSelect();   // [u3] start-screen mode choice
+  import('./dialogue.js').then((m) => { m.init(g); dlg = m; }).catch((err) => console.warn('[ui] dialogue.js not loaded', err));   // [u6]
 
   g.on?.('toast', (e) => ui.toast(e?.text, e?.kind));
   g.on?.('itemsChanged', () => { if (main.visible) main.dirty = true; });
@@ -1061,6 +1066,7 @@ export function update(dt) {
   if (!game) return;
   updateMenuButtons(dt);   // [u4] ☰ only
   updateInteract(dt);      // [u4] Y / B
+  if (dlg) { try { dlg.update(dt); } catch (err) { if (!dlg._err) { dlg._err = 1; console.warn('[ui] dialogue', err); } } }   // [u6] NPC dialogue (after world.update posed the NPCs)
   if (labelsDirty > 0) { labelsDirty--; hideWorldLabels(); }
   for (const h of ['left', 'right']) updatePointer(pointers[h], dt);
   mouse?.update?.();

@@ -25,7 +25,7 @@ export function init(g) {
   UP_PERP = new THREE.Vector3(1, 0, 0).cross(BLADE_DIR).normalize();
   GRIP_Q = new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().makeBasis(UP_PERP, BLADE_DIR, new THREE.Vector3().crossVectors(UP_PERP, BLADE_DIR)));
   holder = new THREE.Group(); holder.name = 'heldWeapon'; game.scene.add(holder);
-  makeSparks(); makeTrail();
+  makeSparks(); makeTrail(); finInit();   // [u6]
   defineApi(C, {
     get weapon() { return weapon; }, get def() { return def; }, get item() { return item; }, get holder() { return holder; },
     get mainHand() { return mainHand; }, get offHand() { return offHand; },
@@ -34,8 +34,12 @@ export function init(g) {
     base, tip, prevBase, prevTip, guardBase,
     baseDamage, swingFactor, sparks: burst, guards, bladeNear, rebuild: () => { weaponKey = ''; }, update, segSegDist,
     hitEnemy, flashBlade,
+    // [u6] final-hit finisher: active while the blade is guided through a defeated target; timeScale = local slow-motion factor
+    get finisher() { return F; }, get finisherActive() { return !!F?.active; }, get timeScale() { return F ? F.ts : 1; },
+    finisherVictim, startFinisher,
   });
-  game.on('areaChanged', () => { hasPrev = false; hitCd.clear(); clashCd.clear(); resetTrail(); });
+  game.on('areaChanged', () => { hasPrev = false; hitCd.clear(); clashCd.clear(); resetTrail(); finAbort(true); });   // [u6]
+  game.on('playerDied', () => finAbort(false));   // [u6]
   game.on('equip', () => { weaponKey = ''; });
   return C;
 }
@@ -237,10 +241,11 @@ function guards(from, to, margin = 0.14) {
 function update(dt) {
   if (!_tmpColor) _tmpColor = new THREE.Color();
   rebuildIfNeeded();
-  updateSparks(dt);
+  updateSparks(dt * F.ts);   // [u6] sparks/embers in slow motion during a finisher
+  finVictimUpdate(dt);       // [u6]
   const inp = game.input, mh = inp[mainHand], oh = inp[offHand];
   holder.visible = !!(weapon && mh.grip);
-  if (!weapon || !mh.grip) { st.speed = 0; updateTrail(dt); return; }
+  if (!weapon || !mh.grip) { st.speed = 0; finAbort(true); updateTrail(dt); return; }   // [u6] finAbort
   const P = game.player;
   const teleported = P?.teleported; if (P) P.teleported = false;
   if (teleported) { frameSkip = 2; resetTrail(); }   // [u3]
@@ -283,6 +288,7 @@ function update(dt) {
   // blocked: hold the blade at the contact pose for a moment, then spring back
   if (st.blockT > 0) { st.blockT -= dt; holder.quaternion.slerp(blockQuat, Math.min(1, st.blockT / 0.12)); }
   holder.position.copy(mh.pos);
+  if (F.active) finPose(dt, mh);   // [u6] blade guided through the target (blends from / back to the hand)
   holder.updateMatrixWorld(true);
 
   // ---- blade segment + speed (rig-local so walking/turning doesn't count as swinging)
@@ -294,8 +300,9 @@ function update(dt) {
   if (!hasPrev || frameSkip > 0 || dt <= 0) { prevBase.copy(base); prevTip.copy(tip); prevGuardBase.copy(guardBase); prevTipLocal.copy(tipLocal); st.rawSpeed = 0; }
   else st.rawSpeed = tipLocal.distanceTo(prevTipLocal) / dt;
   st.speed = st.speed * 0.35 + st.rawSpeed * 0.65;
+  if (F.active || F.cool > 0) { st.rawSpeed = 0; st.speed = 0; if (!F.active) F.cool -= dt; }   // [u6] guided motion is not a swing
   st.factor = st.limp ? 0.03 * swingFactor() : swingFactor();
-  const skipHits = !hasPrev || frameSkip > 0;
+  const skipHits = !hasPrev || frameSkip > 0 || F.active || F.cool > 0;   // [u6]
   hasPrev = true; if (frameSkip > 0) frameSkip--;
   if (st.speed > 4.5 && (!C._whooshT || game.time - C._whooshT > 0.35)) { C._whooshT = game.time; game.audio?.play?.('whoosh', { pos: tip, vol: Math.min(1, st.speed / 9), pitch: 0.8 + 0.3 * (1 / mass) }); }
 
@@ -376,8 +383,10 @@ function checkHits() {
     const mult = (head ? 1.5 : 1) * (crit ? 1.75 : 1);
     const amount = Math.max(1, Math.round(baseDamage() * f * mult));
     _c.subVectors(tip, prevTip).normalize();
+    const hp0 = e.hp;   // [u6]
     const dealt = hitEnemy(e, amount, { crit: crit || head, part: res.cap.part, pos: clashPt.clone(), dir: _c.clone(), speed: st.speed });
     hitCd.set(e.id, now + 0.38);
+    if (dealt > 0 && dealt >= hp0 && !F.active) { hitCd.set(e.id, now + 3); startFinisher('enemy', e, caps, res.cap); }   // [u6] only the killing hit
     burst(clashPt, 10 + (f * 14 | 0), e.def?.blood || (head ? 0xffe28a : 0xff8a4a), 2.5);
     game.input.haptic(mainHand, 0.3 + 0.6 * f, 45); if (st.gripped) game.input.haptic(offHand, 0.25 + 0.5 * f, 45);
     game.audio?.play?.('hit', { pos: clashPt, vol: 0.4 + 0.6 * f });
@@ -396,8 +405,10 @@ function checkHits() {
         hitCd.set('p' + peer, now + 0.45);
         burst(clashPt, 14, 0xffe0a0, 2.5); game.input.haptic(mainHand, 0.6, 50);
         game.audio?.play?.('hit', { pos: clashPt });
+        const hpP = game.net.remoteHp?.(peer);   // [u6]
         game.net.sendHit?.(peer, amount, { pos: clashPt.clone(), head });
         game.emit('pvpHit', { peerId: peer, damage: amount, pos: clashPt.clone(), head });
+        if (hpP != null && hpP > 0 && amount >= hpP && !F.active) { hitCd.set('p' + peer, now + 3); startFinisher('player', t, caps, res.cap); }   // [u6]
       }
     }
   }
@@ -411,9 +422,140 @@ function checkHits() {
     hitCd.set('p' + t.peerId, now + 0.45);
     burst(clashPt, 14, 0xc01818, 2.5); game.input.haptic(mainHand, 0.6, 50);
     game.audio?.play?.('hit', { pos: clashPt });
+    const hpP = game.net.remoteHp?.(t.peerId);   // [u6]
     game.net.sendPvpHit(t.peerId, amount, { head, pos: clashPt });   // [u5] contact point → victim's lag-compensated check
     game.emit('pvpHit', { peerId: t.peerId, damage: amount, pos: clashPt.clone(), head, open: true });
+    if (hpP != null && hpP > 0 && amount >= hpP && !F.active) { hitCd.set('p' + t.peerId, now + 3); startFinisher('player', t, t.capsules(), res.cap); }   // [u6]
   }
+}
+
+/* ---------------- [u6] final-hit finisher ----------------
+   Only when a successful sword hit KILLS its target (enemy, boss, remote player in PvP/duel): the held blade blends from the
+   hand to a guided path (≤0.15 s), is driven through the target's midsection (body capsule centre) with heavy resistance
+   (bite, grinding stick-slip, rumble ramp), held, pulled back out the same way (stuck, then released) and blends back to
+   the hand. Local slow motion (timeScale) for enemies/sparks. Non-graphic: sparks, embers and dust only.
+   The hand/fingers stay on the grip because body.js poses the 'hold' hand from the weapon's matrix. */
+const FT = { in: 0.12, push: 0.40, hold: 0.18, out: 0.28, back: 0.14 };
+let F = null;
+function finInit() {
+  const V = () => new THREE.Vector3();
+  F = { active: false, t: 0, sc: 1, kind: '', id: null, peer: null, tgt: null, C: V(), C0: V(), d: V(), gS: V(), gE: V(), gO: V(), G: V(), entry: V(),
+    q: new THREE.Quaternion(), r: 0.3, isBoss: false, hapT: 0, fxT: 0, ev: 0, cool: 0, ts: 1, p1: V(), p2: V(), tq: new THREE.Quaternion(), tp: V(),
+    M0: V(), moved: V(), victimT: 0, victimD: 1, victimHapT: 0, from: V(), count: 0 };
+}
+function closestOnSeg(a, b, p, out) { const ab = _e.subVectors(b, a), L = ab.lengthSq(); const k = L > 1e-9 ? THREE.MathUtils.clamp(_f.subVectors(p, a).dot(ab) / L, 0, 1) : 0; return out.copy(a).addScaledVector(ab, k); }
+const ease = (x) => { x = Math.min(1, Math.max(0, x)); return x * x * (3 - 2 * x); };
+const easeOut = (x) => 1 - (1 - x) * (1 - x);
+function finTimes() { const s = F.sc, t1 = FT.in * s, t2 = t1 + FT.push * s, t3 = t2 + FT.hold * s, t4 = t3 + FT.out * s, t5 = t4 + FT.back; return [t1, t2, t3, t4, t5]; }
+/** kind 'enemy' (obj = enemy) | 'player' (obj = net target {peerId, capsules()}); caps = the target's capsules this frame */
+function startFinisher(kind, obj, caps, hitCap) {
+  if (!F || F.active || !weapon || !caps?.length) return false;
+  const inp = game.input, mh = inp[mainHand], head = inp.head;
+  if (!mh?.pos || !head?.pos) return false;
+  // midsection = biggest non-head/non-limb capsule
+  let best = null, bs = -1;
+  for (const c of caps) { if (c.part === 'head' || c.part === 'arm' || c.part === 'weak' || c.part === 'leg') continue; const sc = c.r * (1 + c.a.distanceTo(c.b)); if (sc > bs) { bs = sc; best = c; } }
+  if (!best) best = caps[0];
+  // centre: the body axis point level with my hand (its midsection for people/creatures); a giant whose torso is far above my
+  // reach (tree-golem boss) gets the blade through the part I actually struck instead
+  closestOnSeg(best.a, best.b, mh.pos, F.C).lerp(_a.addVectors(best.a, best.b).multiplyScalar(0.5), 0.6); F.r = Math.max(0.12, best.r);   // biased to the middle (long horizontal bodies: beasts)
+  if (hitCap && hitCap !== best && Math.abs(F.C.y - mh.pos.y) > 0.75) { closestOnSeg(hitCap.a, hitCap.b, mh.pos, F.C); F.r = Math.max(0.1, hitCap.r); }
+  F.C0.copy(F.C); F.M0.addVectors(best.a, best.b).multiplyScalar(0.5); F.moved.set(0, 0, 0);
+  F.isBoss = kind === 'enemy' && !!obj.isBoss;
+  F.sc = F.isBoss ? 1.15 : F.r > 0.6 ? 1.08 : 1;
+  // my weapon-side shoulder (reach limit + where the thrust comes from)
+  _b.set(1, 0, 0).applyQuaternion(head.quat); _b.y = 0; if (_b.lengthSq() < 1e-6) _b.set(1, 0, 0); _b.normalize();
+  const sh = _c.copy(head.pos).addScaledVector(_b, mainHand === 'right' ? 0.18 : -0.18); sh.y -= 0.24;
+  // thrust direction: from the hand's side (between shoulder and hand) through the centre, mostly level
+  const d = F.d.subVectors(F.C, _d.copy(sh).lerp(mh.pos, 0.35));
+  if (d.lengthSq() < 0.0025) d.set(0, 0, -1).applyQuaternion(head.quat);
+  d.normalize(); d.y = Math.max(-0.6, Math.min(0.35, d.y)); d.normalize();
+  // distances along the holder's +Y (blade) axis
+  const gy = weapon.group.position.y, baseD = Math.max(0.04, weapon.base.y + gy);
+  // s = signed distance along d from the centre (negative = toward me)
+  const sHand = _a.subVectors(mh.pos, F.C).dot(d);
+  let sE = -(F.r + baseD + 0.06);                       // guard stops just outside the near surface
+  const w = _d.subVectors(F.C, sh), wd = w.dot(d), disc = wd * wd - w.lengthSq() + 0.68 * 0.68;
+  let sHi = disc >= 0 ? -wd + Math.sqrt(disc) : sHand + 0.05;
+  sHi = Math.max(sHi, sHand + 0.15);                     // the hand is already there (low/far targets): allow a short push past it (arm IK stretches a little)
+  sE = Math.min(sE, sHi);
+  const travel = THREE.MathUtils.clamp(0.22 + F.r * 0.35, 0.26, 0.6);
+  let sS = Math.min(sE - 0.12, Math.max(sE - travel, sHand - 0.04));
+  // keep the grip in front of my head (the blade never passes through me)
+  const sHead = _e.subVectors(head.pos, F.C).dot(d) + 0.2;
+  if (sS < sHead) sS = Math.min(sHead, sE - 0.05);
+  F.gS.copy(F.C).addScaledVector(d, sS); F.gE.copy(F.C).addScaledVector(d, sE); F.gO.copy(F.C).addScaledVector(d, Math.max(sS - 0.1, sHead - 0.05));
+  F.entry.copy(F.C).addScaledVector(d, -F.r);
+  // orientation: blade (+Y) along d, keep the hand's roll (edge direction) projected around it
+  const yx = _a.copy(d), xx = _b.copy(UP_PERP).applyQuaternion(mh.quat);
+  xx.addScaledVector(yx, -xx.dot(yx)); if (xx.lengthSq() < 1e-4) xx.set(0, 1, 0).addScaledVector(yx, -yx.y); xx.normalize();
+  const zz = _c.crossVectors(xx, yx);
+  F.q.setFromRotationMatrix(_m.makeBasis(xx, yx, zz));
+  F.active = true; F.t = 0; F.ev = 0; F.hapT = 0; F.fxT = 0; F.kind = kind; F.tgt = obj; F.count++;
+  F.id = kind === 'enemy' ? obj.id : null; F.peer = kind === 'player' ? obj.peerId : null;
+  const [, , , t4] = finTimes();
+  const holdFor = t4 - FT.out * F.sc * 0.35;              // the target slumps off the blade as it comes out
+  F.from.copy(head.pos);
+  if (kind === 'enemy') { try { game.enemies?.finisher?.(obj.id, { dur: holdFor, from: head.pos, d }); } catch (err) { console.warn('[combat] finisher hook', err); } }
+  try { game.net?.sendFinisher?.(kind === 'enemy' ? { e: obj.id, d: holdFor } : { v: obj.peerId, d: holdFor }); } catch (err) { /* offline */ }
+  game.emit('finisher', { kind, enemyId: F.id, peerId: F.peer, dur: t4, pos: F.C.clone() });
+  return true;
+}
+function finAbort(instant) { if (!F?.active) return; if (instant) { F.active = false; F.ts = 1; F.cool = 0.2; frameSkip = 2; return; } const [, , , t4] = finTimes(); if (F.t < t4) F.t = t4; }
+const PERP1 = { x: 0, y: 0, z: 0 };
+function finPose(dt, mh) {
+  F.t += dt;
+  const [t1, t2, t3, t4, t5] = finTimes(), t = F.t, d = F.d;
+  // remote players keep moving: follow their body, give up if they're gone
+  if (F.kind === 'player' && F.tgt?.capsules && t < t4) {
+    const cs = F.tgt.capsules(); let b = null; for (const c of cs) if (c.part === 'body') { b = c; break; }
+    if (b) { _a.addVectors(b.a, b.b).multiplyScalar(0.5); const mv = _b.subVectors(_a, F.M0); if (mv.length() > 0.7) F.t = t4; else { _c.subVectors(mv, F.moved); F.moved.copy(mv); F.C.add(_c); F.gS.add(_c); F.gE.add(_c); F.gO.add(_c); F.entry.add(_c); } }
+  }
+  let w = 1, G = F.G, trem = 0, hap = 0;
+  if (t < t1) { w = ease(t / t1); G.copy(F.gS); F.ts = 1 - 0.6 * ease(t / t1); }
+  else if (t < t2) {
+    const u = (t - t1) / (t2 - t1);
+    // bite (fast first ~30%), then grinding stick-slip through the body, slowing at the end
+    let f = u < 0.18 ? 0.3 * easeOut(u / 0.18) : 0.3 + 0.7 * (1 - Math.pow(1 - (u - 0.18) / 0.82, 1.7));
+    f += 0.018 * Math.sin(u * 46) * (1 - u) * (u > 0.18 ? 1 : 0);
+    G.lerpVectors(F.gS, F.gE, Math.min(1, Math.max(0, f)));
+    trem = 0.0035 * (0.4 + u); hap = 0.3 + 0.7 * u; F.ts = 0.4;
+    if (F.ev < 1) { F.ev = 1; game.audio?.play?.('hit', { pos: F.entry, pitch: 0.55, vol: 1 }); game.audio?.play?.('grind', { pos: F.entry, vol: 0.9 }); finBurst(18, 3); }
+  } else if (t < t3) {
+    G.copy(F.gE); trem = 0.0025; hap = 0.55 + 0.1 * Math.sin(t * 40); F.ts = 0.4;
+    if (F.ev < 2) { F.ev = 2; game.audio?.play?.('thud', { pos: F.entry, vol: 1 }); finBurst(14, 2); }
+  } else if (t < t4) {
+    const u = (t - t3) / (t4 - t3);
+    const f = u < 0.4 ? 0.16 * (u / 0.4) * (u / 0.4) : 0.16 + 0.84 * easeOut((u - 0.4) / 0.6);
+    G.lerpVectors(F.gE, F.gO, f); trem = u < 0.4 ? 0.003 : 0; hap = u < 0.4 ? 0.6 + 0.4 * u : 0.8 * (1 - u) + 0.15; F.ts = 0.4 + 0.6 * ease(u);
+    if (F.ev < 3) { F.ev = 3; game.audio?.play?.('grind', { pos: F.entry, vol: 0.8, pitch: 1.25 }); }
+    if (F.ev < 4 && u > 0.4) { F.ev = 4; finBurst(16, 2.6); game.audio?.play?.('whoosh', { pos: F.entry, vol: 0.5, pitch: 0.7 }); }
+  } else if (t < t5) { G.copy(F.gO); w = 1 - ease((t - t4) / (t5 - t4)); F.ts = 1; }
+  else { F.active = false; F.ts = 1; F.cool = 0.2; frameSkip = 2; F.tgt = null; game.emit('finisherEnd', { kind: F.kind, enemyId: F.id, peerId: F.peer }); return; }
+  if (trem > 0) {   // fine tremble perpendicular to the thrust (resistance)
+    _a.set(-d.z, 0, d.x); if (_a.lengthSq() < 1e-6) _a.set(1, 0, 0); _a.normalize(); _b.crossVectors(d, _a);
+    G.addScaledVector(_a, Math.sin(t * 83) * trem).addScaledVector(_b, Math.sin(t * 61 + 1.3) * trem);
+  }
+  // haptic rumble ramp (both hands when two-handed)
+  F.hapT -= dt;
+  if (hap > 0 && F.hapT <= 0) { F.hapT = 0.05; game.input.haptic(mainHand, Math.min(1, hap), 60); if (st.gripped) game.input.haptic(offHand, Math.min(1, hap * 0.85), 60); }
+  // sparks / embers / dust at the entry point while the blade moves through
+  F.fxT -= dt;
+  if (hap > 0 && F.fxT <= 0) { F.fxT = 0.07; finBurst(3, 1.2); }
+  // blend hand-follow (holder pose computed this frame from the hand: mh.pos / _q) ↔ guided pose
+  holder.position.lerpVectors(mh.pos, G, w);
+  holder.quaternion.copy(_q).slerp(F.q, w);
+}
+function finBurst(n, speed) {
+  burst(F.entry, n, 0xffc070, speed);                  // warm sparks
+  burst(F.entry, Math.max(1, n >> 1), 0xff6a20, speed * 0.6);   // embers
+  burst(F.entry, Math.max(1, n >> 2), 0x9a8a78, speed * 0.35);  // dust
+}
+/** I'm the victim of another player's finisher (net.js): rumble + sound, my view stays mine */
+function finisherVictim(dur = 0.9, fromPos) { if (!F) return; F.victimT = F.victimD = Math.max(0.3, Math.min(2, dur)); F.victimHapT = 0; game.audio?.play?.('grind', { pos: game.input.head.pos, vol: 0.8 }); game.audio?.play?.('thud', { pos: game.input.head.pos, vol: 0.9 }); }
+function finVictimUpdate(dt) {
+  if (!F || F.victimT <= 0) return; F.victimT -= dt; F.victimHapT -= dt;
+  if (F.victimHapT <= 0) { F.victimHapT = 0.06; const k = 1 - Math.max(0, F.victimT) / F.victimD; const i = 0.35 + 0.6 * Math.sin(Math.PI * Math.min(1, k)); game.input.haptic('left', i, 70); game.input.haptic('right', i, 70); }
 }
 
 // copy properties including getters (Object.assign would freeze getter values)

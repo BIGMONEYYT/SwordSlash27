@@ -79,6 +79,9 @@ const R = {
   block(d, t, p) { return R.clang(d, t, p * 0.8); },
   parry(d, t, p) { R.clang(d, t, p * 1.15); noise(d, t, 'highpass', 5000, 8000, 0.7, 0.002, 0.3, 0.15); return 1.0; },
   hit(d, t, p) { tone(d, t, 'sine', 140 * p, 45 * p, 0.003, 0.18, 0.6); noise(d, t, 'lowpass', 1800, 300, 0.8, 0.002, 0.12, 0.5); return 0.3; },
+  // [u6] finisher: grinding resistance (stuttering low scrape) + heavy thud
+  grind(d, t, p) { for (let i = 0; i < 6; i++) noise(d, t + i * 0.055, 'bandpass', (520 + i * 40) * p, 260 * p, 3, 0.01, 0.07, 0.22 - i * 0.02, brownBuf); tone(d, t, 'sawtooth', 70 * p, 55 * p, 0.03, 0.35, 0.05); return 0.5; },
+  thud(d, t, p) { tone(d, t, 'sine', 95 * p, 38 * p, 0.004, 0.32, 0.75); noise(d, t, 'lowpass', 600, 120, 0.8, 0.003, 0.22, 0.5, brownBuf); return 0.4; },
   hurt(d, t, p) { tone(d, t, 'sine', 110 * p, 50 * p, 0.003, 0.25, 0.6); noise(d, t, 'lowpass', 900, 200, 0.8, 0.002, 0.2, 0.5); tone(d, t, 'sawtooth', 300 * p, 180 * p, 0.005, 0.15, 0.05); return 0.4; },
   whoosh(d, t, p) { noise(d, t, 'bandpass', 350 * p, 1700 * p, 1.6, 0.06, 0.2, 0.35); return 0.3; },
   swing(d, t, p) { return R.whoosh(d, t, p); },
