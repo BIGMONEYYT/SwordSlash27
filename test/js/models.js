@@ -1067,7 +1067,10 @@ function makeCreature(typeId, R, P) {
     update(dt) {
       st.t += dt;
       const sp = st.anim === 'run' ? (P.runCycle ?? 1.6) : (P.walkCycle ?? 1.0);
-      st.cycle += dt * (st.moveSpeed > 0 ? Math.max(0.5, st.moveSpeed / (P.stride || 1.2)) : sp);
+      // [polish] gait cycles/s = ground speed / stride, with the stride measured from the pose itself (calibrateStride):
+      // planted feet now move backward exactly as fast as the body moves forward (no skating / moonwalking).
+      const strd = st.anim === 'run' ? (cal.run || P.stride || 1.2) : (cal.walk || P.stride || 1.2);
+      st.cycle += dt * (st.moveSpeed > 0 ? Math.max(0.35, st.moveSpeed / strd) : sp);
       for (let i = 0; i < bones.length; i++) { bones[i].rotation.set(0, 0, 0); bones[i].position.copy(rest[i]); }
       pose(B, st.anim, st.t, P, st);
       if (P.extra) P.extra(B, st.anim, st.t, P, st);
@@ -1089,10 +1092,42 @@ function makeCreature(typeId, R, P) {
     },
     dispose() { if (!mesh.geometry.userData.shared) mesh.geometry.dispose(); mat.dispose(); root.removeFromParent(); },
   };
+  const cal = calibrateStride(P.cacheKey ?? typeId, root, B, bones, rest, pose, P, st);   // [polish]
   self.update(0);
   return self;
 }
 const _lv = new V3(), _tq = new THREE.Quaternion();
+// [polish] measure how far a foot sweeps (front-to-back, in the creature's own frame) over one walk / run cycle.
+// During stance (half the cycle) the planted foot travels that sweep backwards relative to the body, so the body must
+// advance 2 * sweep per cycle: that is the stride. Cached per creature type (pose code is deterministic).
+const STRIDES = {};
+const _cw = new V3();
+function calibrateStride(key, root, B, bones, rest, pose, P, st) {
+  if (STRIDES[key]) return STRIDES[key];
+  const feet = bones.filter(b => /^(ft|leg)/.test(b.name) && !b.children.some(c => /^(ft|leg)/.test(c.name)));   // leaf leg bones (feet)
+  const out = { walk: 0, run: 0 };
+  if (!feet.length) return (STRIDES[key] = out);
+  const save = { anim: st.anim, cycle: st.cycle, mv: st.moveSpeed };
+  const pos = root.position.clone(), rot = root.quaternion.clone(), scl = root.scale.clone();
+  root.position.set(0, 0, 0); root.quaternion.identity(); root.scale.set(1, 1, 1);
+  for (const an of ['walk', 'run']) {
+    const lo = feet.map(() => 1e9), hi = feet.map(() => -1e9);
+    st.anim = an; st.moveSpeed = 1;
+    for (let i = 0; i < 32; i++) {
+      st.cycle = i / 32;
+      for (let k = 0; k < bones.length; k++) { bones[k].rotation.set(0, 0, 0); bones[k].position.copy(rest[k]); }
+      pose(B, an, 1.0, P, st); if (P.extra) P.extra(B, an, 1.0, P, st);
+      root.updateMatrixWorld(true);
+      feet.forEach((f, k) => { const tp = P.footTip?.(f.name); if (tp) f.localToWorld(_cw.set(tp[0], tp[1], tp[2])); else f.getWorldPosition(_cw); lo[k] = Math.min(lo[k], _cw.z); hi[k] = Math.max(hi[k], _cw.z); });
+    }
+    let sw = 0; feet.forEach((f, k) => { sw += hi[k] - lo[k]; }); sw /= feet.length;
+    out[an] = sw > 0.04 ? 2 * sw : 0;   // 0 -> fall back to the hand-set P.stride
+  }
+  for (let k = 0; k < bones.length; k++) { bones[k].rotation.set(0, 0, 0); bones[k].position.copy(rest[k]); }
+  root.position.copy(pos); root.quaternion.copy(rot); root.scale.copy(scl); root.updateMatrixWorld(true);
+  st.anim = save.anim; st.cycle = save.cycle; st.moveSpeed = save.mv;
+  return (STRIDES[key] = out);
+}
 
 // =====================================================================================
 // ENEMY DEFINITIONS
@@ -1214,7 +1249,7 @@ ENEMY_BUILDERS.ashcrawler = () => {
     R.add('leg' + i + sd, ball(knee, 0.05), c.glow, { glow: 1.2 });
   }
   R.cap('body', [0, 0.1, -0.7], [0, 0.1, 0.3], 0.42, 'body'); R.cap('head', [0, 0, 0], [0, 0, 0.2], 0.2, 'head');
-  return makeCreature('ashcrawler', R, { pose: poseInsect, height: 0.9, radius: 0.7, stride: 0.9, walkCycle: 1.6, runCycle: 2.6 });
+  return makeCreature('ashcrawler', R, { pose: poseInsect, height: 0.9, radius: 0.7, stride: 0.9, walkCycle: 1.6, runCycle: 2.6, footTip: (n) => [n.endsWith('L') ? 0.56 : -0.56, -0.5, (2 - +n[3]) * 0.2] });   // [polish] footTip: leg bones pivot at the hip, the foot is at the leg end
 };
 ENEMY_BUILDERS.cinderimp = () => {
   const R = new Rig(), c = { skin: '#7a1e14', skin2: '#3a0e0a', horn: '#1a1412', glow: '#ffaa3a', wing: '#4a1410', blade: '#2a2224' };
@@ -1463,7 +1498,8 @@ ENEMY_BUILDERS.isveld = () => {
   return makeCreature('isveld', R, Object.assign(P, {
     pose: poseHumanoid, attack: 'slash', attack2: 'thrust', holdR: true, height: 2.95, radius: 0.6, stride: 1.0, walkCycle: 0.9, runCycle: 1.5, armSwing: 0.3,
     durs: { shards: 1.2, blink: 0.6, spikes: 1.5, summon: 1.5 },
-    extra(B, a, t) { B.skirt.rotation.x = -B.hips.rotation.x * 0.7 - (B.thL.rotation.x + B.thR.rotation.x) * 0.25; B.cape.rotation.x = 0.12 + Math.sin(t * 1.7) * 0.04 + (a === 'run' ? 0.5 : a === 'walk' ? 0.2 : 0); B.cape2.rotation.x = 0.1 + Math.sin(t * 1.7 - 0.6) * 0.06; if (a !== 'die') B.hips.position.y += Math.sin(t * 1.4) * 0.015; },
+    extra(B, a, t) { if (a === 'walk' || a === 'run') { const k = a === 'run' ? 0.42 : 0.62; B.thL.rotation.x *= k; B.thR.rotation.x *= k; B.shL.rotation.x *= k; B.shR.rotation.x *= k; }   // [polish] legs stay inside the gown (they poked through when running)
+      B.skirt.rotation.x = -B.hips.rotation.x * 0.7 - (B.thL.rotation.x + B.thR.rotation.x) * 0.25; B.cape.rotation.x = 0.12 + Math.sin(t * 1.7) * 0.04 + (a === 'run' ? 0.5 : a === 'walk' ? 0.2 : 0); B.cape2.rotation.x = 0.1 + Math.sin(t * 1.7 - 0.6) * 0.06; if (a !== 'die') B.hips.position.y += Math.sin(t * 1.4) * 0.015; },
   }));
 };
 
@@ -1686,7 +1722,8 @@ ENEMY_BUILDERS.oldsallow = () => {
   R.add('handL', ball([0, -0.38 * S, 0], 0.04 * S), c.glow, { glow: 4 });
   R.cap('chest', [0, -0.3 * S, 0], [0, 0.25 * S, 0], 0.33 * S, 'body'); R.cap('head', [0, 0.02 * S, 0.02 * S], [0, 0.2 * S, 0.03 * S], 0.16 * S, 'head'); R.cap('robe', [0, -0.05 * S, 0], [0, -0.55 * S, 0], 0.3 * S, 'body');
   return makeCreature('oldsallow', R, Object.assign(P, { pose: poseHumanoid, attack: 'overhead', attack2: 'slam', holdR: true, height: 4.6, radius: 1.5, stride: 1.5, walkCycle: 0.55, runCycle: 0.9, armSwing: 0.5, durs: { slam: 1.8, spikes: 1.6, summon: 1.6 }, lieH: 0.3,
-    extra(B, a, t) { if (a !== 'die') { B.spine.rotation.x += 0.18; B.neck.rotation.x -= 0.2; } B.robe.rotation.x = -B.hips.rotation.x * 0.6 - (B.thL.rotation.x + B.thR.rotation.x) * 0.3; B.bell.rotation.x = Math.sin(t * 1.3) * 0.08 + (a === 'slam' || a === 'spikes' ? Math.sin(t * 9) * 0.25 : 0); B.bell.rotation.z = Math.sin(t * 0.9) * 0.06; } }));
+    extra(B, a, t) { if (a === 'walk' || a === 'run') { const k = a === 'run' ? 0.5 : 0.7; B.thL.rotation.x *= k; B.thR.rotation.x *= k; B.shL.rotation.x *= k; B.shR.rotation.x *= k; }   // [polish] legs stay inside the robe
+      if (a !== 'die') { B.spine.rotation.x += 0.18; B.neck.rotation.x -= 0.2; } B.robe.rotation.x = -B.hips.rotation.x * 0.6 - (B.thL.rotation.x + B.thR.rotation.x) * 0.3; B.bell.rotation.x = Math.sin(t * 1.3) * 0.08 + (a === 'slam' || a === 'spikes' ? Math.sin(t * 9) * 0.25 : 0); B.bell.rotation.z = Math.sin(t * 0.9) * 0.06; } }));
 };
 ENEMY_BUILDERS.caeric = () => {
   const R = new Rig(), c = { plate: '#4a5268', plate2: '#8a96b0', dark: '#1a1e28', cape: '#1a2440', cape2: '#2e4278', gold: '#d8b060', glow: '#a8d4ff', skin: '#c8b4a0', hair: '#d8dce4' };

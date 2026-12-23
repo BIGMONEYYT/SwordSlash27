@@ -24,7 +24,7 @@
 //        rocks over the whole map) do NOT cast themselves; instead gfx.js keeps a shadow-only
 //        "near set" proxy (same geometry/material, on layer 10 which is enabled only during the shadow pass)
 //        holding just the instances within ~26 m of the shadow centre, refilled when the player moves.
-//  * 'fast' gfx setting (state.settings.gfx === 'fast'): shadows off (shadowMap disabled).
+//  * 'fast' gfx setting (state.settings.gfx === 'fast'): [polish] 1024 shadow map (was: shadows off).
 //  * Light mood per area: small multipliers on the world.js lights so sun-lit vs shaded areas read
 //    (hemisphere fill is lowered a bit when shadows are on, so shadows aren't washed out).
 //  * glowSprite(color, size) helper for cheap fake bloom (additive sprite, no post-processing).
@@ -43,17 +43,30 @@ const SMALL_R = 1.2;              // meshes smaller than this (m) only cast when
 const SMALL_NEAR = 7;             // ...within this distance (shop racks, props, enemy weapons): saves shadow-pass draw calls
 
 // per-area mood: multipliers on what world.js sets (sun, hemi when shadows on), + shadow bias tweaks
+// [polish] + optional overrides: sunCol (sun colour), hemiSky/hemiGround, fill [colour, intensity, dir] = the second,
+// shadowless "bounce/sky" light (one persistent DirectionalLight in the scene, so the light count never changes
+// between areas -> no shader recompiles), fog [colour, near, far] (keep it close to the sky horizon), exposure.
 const MOOD = {
-  hub:    { sun: 1.10, hemi: 0.92 },
-  floor1: { sun: 1.10, hemi: 0.78 },
-  floor2: { sun: 1.10, hemi: 0.72 },
-  floor3: { sun: 1.05, hemi: 0.72 },
-  duel:   { sun: 1.10, hemi: 0.92 },
+  // warm late-evening town: low amber sun, cool blue sky fill from the opposite side, warm haze
+  hub:    { sun: 1.06, hemi: 0.80, sunCol: '#ffb36e', hemiSky: '#a6b6d4', hemiGround: '#6e5038', fill: ['#7d93c4', 0.42, [0.6, 0.35, -0.75]], fog: ['#d6a07c', 48, 250], exposure: 0.97 },
+  // forest daylight: neutral-warm sun, soft blue-green skylight
+  floor1: { sun: 1.08, hemi: 0.74, fill: ['#9cb4d8', 0.30, [-0.5, 0.45, 0.6]], exposure: 1.0 },
+  // volcanic canyon: lava bounce from below/front so backlit rock doesn't go black, ash haze
+  floor2: { sun: 1.06, hemi: 0.70, fill: ['#ff7038', 0.55, [0.3, -0.15, 0.9]], exposure: 1.22 },
+  // snowfield: sun warm-white, cold sky fill (snow already bright -> keep exposure low)
+  floor3: { sun: 1.02, hemi: 0.70, fill: ['#9ab8f0', 0.30, [-0.35, 0.5, 0.7]], exposure: 0.9 },
+  // overcast marsh: flat greenish skylight, dim sun, thick low mist
+  floor4: { sun: 0.95, hemi: 0.72, fill: ['#a6bfae', 0.32, [-0.45, 0.5, 0.6]], exposure: 1.06 },
+  // storm bastion: cold moonish key, blue-grey fill (world.js adds lightning flashes on top)
+  floor5: { sun: 1.0, hemi: 0.72, fill: ['#8495c0', 0.36, [0.35, 0.45, 0.6]], exposure: 1.14 },
+  duel:   { sun: 1.10, hemi: 0.92, fill: ['#7d93c4', 0.32, [0.6, 0.35, -0.75]] },
 };
+const MAP_FAST = 1024;            // [polish] spec: 2048 shadow map on 'high', 1024 on 'fast' (shadows stay on)
 
 let G = null, renderer = null, scene = null;
 let sun = null, hemi = null, baseSun = 1, baseHemi = 1, sunDir = new THREE.Vector3(0.5, 0.7, -0.5).normalize();
 let quality = 'high', applied = null;
+let fill = null;                 // [polish] persistent shadowless fill light
 let sweepT = 0, version = 1, areaGroup = null;
 const proxies = [];               // { proxy, mat, srcs[] }
 const small = [];                 // distance-gated small casters
@@ -78,6 +91,9 @@ export function init(game) {
     if (!had) cam.layers.enable(SHADOW_LAYER);
     try { origRender.call(this, lights, sc, cam); } finally { if (!had) cam.layers.disable(SHADOW_LAYER); }
   };
+  // [polish] one persistent fill light (shadowless): constant light count across areas, intensity/colour per MOOD
+  fill = new THREE.DirectionalLight(0x8899cc, 0); fill.name = 'gfxFill'; fill.castShadow = false;
+  fill.position.set(0.6, 0.35, -0.75); scene.add(fill); scene.add(fill.target);
   game.on('areaChanged', onArea);
   game.on('areaLeaving', clearProxies);
   const api = { update, setQuality, refresh: () => onArea({}), glowSprite, stats, get sun() { return sun; } };
@@ -89,13 +105,13 @@ function wantQuality() { return G?.state?.settings?.gfx === 'fast' ? 'fast' : 'h
 
 function setQuality(q) {
   quality = q === 'fast' ? 'fast' : 'high';
-  const on = quality === 'high';
-  renderer.shadowMap.enabled = on;
+  const size = quality === 'high' ? MAP_HIGH : MAP_FAST;   // [polish] fast keeps shadows at 1024 (spec section 3)
+  renderer.shadowMap.enabled = true;
   if (sun) {
-    sun.castShadow = on;
-    if (on && sun.shadow.mapSize.x !== MAP_HIGH) { sun.shadow.mapSize.set(MAP_HIGH, MAP_HIGH); sun.shadow.map?.dispose(); sun.shadow.map = null; }
+    sun.castShadow = true;
+    if (sun.shadow.mapSize.x !== size) { sun.shadow.mapSize.set(size, size); sun.shadow.map?.dispose(); sun.shadow.map = null; }
   }
-  for (const p of proxies) p.proxy.visible = on && p.proxy.count > 0;
+  for (const p of proxies) p.proxy.visible = p.proxy.count > 0;
   applyMood();
   applied = quality;
   // lights hash changes when castShadow toggles -> three recompiles affected programs by itself
@@ -122,24 +138,38 @@ function findLights() {
   baseSun = sun.intensity; baseHemi = hemi ? hemi.intensity : 0;
 
   const sh = sun.shadow;
-  sh.mapSize.set(MAP_HIGH, MAP_HIGH);
+  sh.mapSize.set(wantQuality() === 'fast' ? MAP_FAST : MAP_HIGH, wantQuality() === 'fast' ? MAP_FAST : MAP_HIGH);   // [polish]
   const cam = sh.camera;
   cam.left = -HALF; cam.right = HALF; cam.top = HALF; cam.bottom = -HALF;
   cam.near = 1; cam.far = SUN_DIST + 60;
   cam.updateProjectionMatrix();
   sh.bias = -0.0004;
   sh.normalBias = 0.035;
-  sh.radius = 1;
+  sh.radius = 1.6;   // [polish] slightly softer PCF penumbra (same 4-tap cost)
   sh.autoUpdate = true;
   sun.castShadow = true;
 }
 
+const _col = new THREE.Color();
 function applyMood() {
   if (!sun) return;
   const m = MOOD[G.area] || MOOD.hub;
-  const on = quality === 'high';
-  sun.intensity = baseSun * (on ? m.sun : 1);
-  if (hemi) hemi.intensity = baseHemi * (on ? m.hemi : 1);
+  // [polish] shadows are on in both qualities now -> always apply the shadow-tuned multipliers
+  if (m.sunCol) sun.color.set(m.sunCol);
+  sun.intensity = baseSun * m.sun;
+  if (hemi) {
+    hemi.intensity = baseHemi * m.hemi;
+    if (m.hemiSky) hemi.color.set(m.hemiSky);
+    if (m.hemiGround) hemi.groundColor.set(m.hemiGround);
+  }
+  if (fill) {
+    const f = m.fill;
+    if (f) { fill.color.set(f[0]); fill.intensity = f[1]; fill.position.set(f[2][0], f[2][1], f[2][2]).normalize().multiplyScalar(10); fill.target.position.set(0, 0, 0); }
+    else fill.intensity = 0;
+    fill.updateMatrixWorld(); fill.target.updateMatrixWorld();
+  }
+  if (m.fog && scene.fog) { scene.fog.color.set(m.fog[0]); scene.fog.near = m.fog[1]; scene.fog.far = m.fog[2]; if (scene.background?.isColor) scene.background.copy(_col.set(m.fog[0])); }
+  if (m.exposure) renderer.toneMappingExposure = m.exposure;
 }
 
 /* ---------------- shadow policy ---------------- */
@@ -248,7 +278,7 @@ function refillProxies(cx, cz) {
         k++;
       }
     }
-    proxy.count = k; proxy.instanceMatrix.needsUpdate = true; proxy.visible = k > 0 && quality === 'high';
+    proxy.count = k; proxy.instanceMatrix.needsUpdate = true; proxy.visible = k > 0;
     total += k;
   }
   stats.proxyInstances = total;
@@ -291,7 +321,6 @@ export function update(dt) {
     sweepT = SWEEP_EVERY;
     for (const c of scene.children) if (!c.userData._gfxProxy) sweep(c, c === areaGroup, false);
   }
-  if (quality !== 'high') return;
 
   G.camera.getWorldPosition(_c);
   smallT -= dt;

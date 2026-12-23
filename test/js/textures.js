@@ -116,7 +116,7 @@ export function init(game) {
   const api = { tex, ready, canvasTexture, glowTexture, labelTexture, bannerTexture, signTexture };
   if (game) game.textures = api;
   // warm the common ones
-  ['steel', 'leather', 'wood', 'detail'].forEach(n => tex(n));
+  // [polish] the old warm-up list ('steel','leather','wood','detail') loaded 4 maps nothing uses any more (models use ch_*); removed with the files
   return api;
 }
 export default { init, tex, ready, canvasTexture, glowTexture, labelTexture, bannerTexture, signTexture };

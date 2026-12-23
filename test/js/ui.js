@@ -886,7 +886,7 @@ function glowPlace(t) {
   if (t.kind === 'portal') { const p = t.p; _gp.x = p.pos.x; _gp.z = p.pos.z; _gp.y = Math.max(groundY(p.pos.x, p.pos.z, p.pos.y), p.pos.y || 0); _gp.r = (p.radius || 1) * 1.02; _gp.h = 1.5; _gp.col = 0x9fc4ff; return; }
   const n = t.n; let x = n.pos?.x ?? 0, z = n.pos?.z ?? 0;
   if (n.obj?.getWorldPosition) { n.obj.getWorldPosition(_v[5]); x = _v[5].x; z = _v[5].z; }
-  _gp.x = x; _gp.z = z; _gp.y = groundY(x, z, n.interactPos?.y ?? 0); _gp.r = n.role === 'barter' ? 0.9 : 0.6; _gp.h = n.role === 'barter' ? 1.6 : 2.0; _gp.col = 0xffb453;
+  _gp.x = x; _gp.z = z; _gp.y = groundY(x, z, n.interactPos?.y ?? 0); _gp.r = n.role === 'barter' ? 1.65 : 0.6; _gp.h = n.role === 'barter' ? 2.4 : 2.0;   // [polish] clear the new plinth _gp.col = 0xffb453;
 }
 function interactWith(t) {
   const hand = interactHand();

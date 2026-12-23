@@ -162,7 +162,7 @@ class Batch {
 let areaMats = [];
 function M(kind, params) { const m = new THREE[kind](params); areaMats.push(m); return m; }
 const isFast = () => G?.state?.settings?.gfx === 'fast';
-const HAS_R = new Set(['cobble', 'stonewall', 'plaster', 'planks', 'roof', 'rock', 'frostrock', 'basalt', 'ice', 'timber', 'iron']);   // [tex] +timber, iron
+const HAS_R = new Set(['cobble', 'stonewall', 'plaster', 'planks', 'roof', 'rock', 'frostrock', 'basalt', 'ice', 'timber', 'iron', 'snow']);   // [tex] +timber, iron  [polish] +snow
 function lambert(map, extra = {}) {
   const o = Object.assign({ map: map ? tex(map, { repeat: extra.repeat }) : null }, extra); delete o.repeat;
   if (o.normalMap && typeof o.normalMap === 'string') o.normalMap = isFast() ? null : tex(o.normalMap);
@@ -206,15 +206,17 @@ function aoBox(cx, cz, w, d, rot, k = 0.45) {   // footprint: a few stamps along
 function applyAO(mesh) {
   const ao = mesh?.geometry?.attributes?.ao; if (!ao || !aoStamps.length) { aoStamps = []; return; }
   const n = TER.res, step = TER.size / n, W = n + 1, A = ao.array;
+  const OCC = new Float32Array(A.length);   // [polish] strongest stamp wins (overlapping stamps multiplied down to near-black rings around houses)
   for (let s = 0; s < aoStamps.length; s += 4) {
     const x = aoStamps[s], z = aoStamps[s + 1], r = aoStamps[s + 2], k = aoStamps[s + 3], R = r * 1.7;
     const i0 = Math.max(0, Math.floor((x - R - TER.x0) / step)), i1 = Math.min(n, Math.ceil((x + R - TER.x0) / step));
     const j0 = Math.max(0, Math.floor((z - R - TER.z0) / step)), j1 = Math.min(n, Math.ceil((z + R - TER.z0) / step));
     for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) {
       const d = Math.hypot(TER.x0 + i * step - x, TER.z0 + j * step - z);
-      const f = 1 - smooth(r * 0.55, R, d); if (f > 0) A[j * W + i] *= 1 - k * f;
+      const f = 1 - smooth(r * 0.55, R, d); if (f > 0 && k * f > OCC[j * W + i]) OCC[j * W + i] = k * f;
     }
   }
+  for (let i = 0; i < A.length; i++) A[i] *= 1 - Math.min(OCC[i], 0.5);   // [polish]
   ao.needsUpdate = true; aoStamps = [];
 }
 
@@ -276,6 +278,11 @@ function heightAt(x, z) {
   return c + (b - c) * (1 - tx) + (d - c) * (1 - tz);
 }
 // heightFn(x,z) -> y ; splatFn(x,z,y,slope) -> [a,b,c,d] ; grassFn(x,z,y,slope,splat) -> 0..1 grass-card density (optional)
+// [polish] grass-free discs: floor exit pad + arch (0,86) and next-floor pad (0,PORTAL_NZ); grass cards poked through the stone pads
+function noGrassK(x, z) {
+  if (!world.cfg?.floor) return 1;
+  return smooth(3.4, 6.2, Math.hypot(x, z - 86.6)) * smooth(2.6, 4.4, Math.hypot(x, z - PORTAL_NZ));   // exit pad sits in its arch against the cliff: wider clear zone
+}
 function buildTerrain({ size = 200, res = 128, cx = 0, cz = 0, heightFn, splatFn, layers, macro = 'macro', emissive = null, tint = '#ffffff', tints = null, grassFn = null, nStr = 1.0 }) {
   TER.size = size; TER.res = res; TER.x0 = cx - size / 2; TER.z0 = cz - size / 2;
   const W = res + 1, H = new Float32Array(W * W);
@@ -294,7 +301,7 @@ function buildTerrain({ size = 200, res = 128, cx = 0, cz = 0, heightFn, splatFn
     // cavity AO: lower than the neighbourhood -> darker (soft valley / ditch occlusion)
     let avg = 0, c = 0; for (let dj = -3; dj <= 3; dj += 3) for (let di = -3; di <= 3; di += 3) { const ii = clamp(i + di, 0, res), jj = clamp(j + dj, 0, res); avg += H[jj * W + ii]; c++; }
     ao[k] = 1 - clamp((avg / c - y) * 0.22, 0, 0.32);
-    hd[k * 4] = y; hd[k * 4 + 1] = grassFn ? clamp(grassFn(x, z, y, slope, [spl[k * 4], spl[k * 4 + 1], spl[k * 4 + 2], spl[k * 4 + 3]]), 0, 1) : 0;
+    hd[k * 4] = y; hd[k * 4 + 1] = grassFn ? clamp(grassFn(x, z, y, slope, [spl[k * 4], spl[k * 4 + 1], spl[k * 4 + 2], spl[k * 4 + 3]]), 0, 1) * noGrassK(x, z) : 0;   // [polish] no grass through portal pads
   }
   for (let j = 0; j < res; j++) for (let i = 0; i < res; i++) {
     const a = j * W + i, b = (j + 1) * W + i, c = (j + 1) * W + i + 1, d = j * W + i + 1;
@@ -381,6 +388,11 @@ if (vSplat.z > 0.003) cC = tcol(tC, sc.z, 1.0);
 if (vSplat.w > 0.003) cD = tcol(tD, sc.w, ${emissive ? '0.0' : '1.0'});
 // height blend: the layer whose (weight + texture height) is highest wins with a short, crisp transition (no 50/50 grey mush)
 vec4 hh = vSplat * 1.6 + vec4(lum(cA), lum(cB), lum(cC), lum(cD)) * 0.9 * step(0.003, vSplat);
+${fast ? '' : `// [polish] per-pixel jitter of the layer weights: transitions (cobble->dirt->grass, path edges) follow irregular organic
+// outlines instead of the 1.5 m terrain grid (no straight/staircase seams), still crisp because the height blend decides
+{ vec4 jit = vec4(texture2D(tM, P*0.19).rg, texture2D(tM, P*0.19 + vec2(0.37, 0.11)).rb) - 0.5;
+  jit += (vec4(texture2D(tM, P*0.83).gb, texture2D(tM, P*0.83 + vec2(0.5)).gr) - 0.5) * 0.6;
+  hh += jit * 1.1 * step(0.003, vSplat); }`}
 float hm = max(max(hh.x, hh.y), max(hh.z, hh.w)) - 0.16;
 vec4 w = max(hh - hm, 0.0) * step(0.003, vSplat);
 w /= max(w.x + w.y + w.z + w.w, 1e-4);
@@ -518,92 +530,110 @@ void main(){ vec3 p = position + vel * time * (0.6 + seed*0.8);
 const PAL = { timber: '#5b3b22', timberDark: '#3d2716', plaster: '#efe3cc', stone: '#b9ae9e' };
 // timber-framed house; local frame: front faces +z, origin at ground centre. Returns footprint for collision.
 function house(B, mats, o, r) {
+  // [polish] deep window reveals, framed doors with threshold + steps up to the plinth, sole plates, eave fascia,
+  // bargeboards, half-round ridge tiles, gable tie/collar beams, varied chimneys with caps + pots
   const { w, d } = o, floors = o.floors || 2, fh = 3.0, base = 0.8;
   const parts = [];   // [material, geo]
   const push = (m, g) => parts.push([m, g]);
+  // window with a real reveal: pane at the wall face, frame (jambs/head/sloped sill) standing 16 cm proud, optional shutters
+  const win = (x, yc, zw, sg, ww, wh, shut) => {
+    const out = 0.16;
+    push(mats.window, T(box(ww, wh, 0.04), [x, yc, zw + sg * 0.01]));
+    push(mats.timber, tbox(0.045, wh, 0.05, [x, yc, zw + sg * 0.045])); push(mats.timber, tbox(ww, 0.045, 0.05, [x, yc + wh * 0.1, zw + sg * 0.045]));
+    for (const s of [-1, 1]) push(mats.timber, tbox(0.09, wh + 0.2, out, [x + s * (ww / 2 + 0.045), yc, zw + sg * out / 2]));
+    push(mats.timber, tbox(ww + 0.3, 0.11, out + 0.02, [x, yc + wh / 2 + 0.055, zw + sg * (out + 0.02) / 2]));
+    push(mats.timber, tbox(ww + 0.34, 0.08, out + 0.1, [x, yc - wh / 2 - 0.045, zw + sg * (out + 0.1) / 2], [sg * 0.12, 0, 0]));
+    if (shut) for (const s of [-1, 1]) push(mats.door, tbox(ww / 2 + 0.04, wh + 0.12, 0.04, [x + s * (ww * 0.75 + 0.17), yc, zw + sg * 0.03], [0, 0, 0], 0.75));
+  };
   // stone plinth
   push(mats.stone, wuv(T(box(w + 0.3, base + 0.6, d + 0.3), [0, (base - 0.6) / 2, 0]), 0.5));
-  // ground floor: stone or plaster
+  // ground floor: stone or plaster (plaster gets a sole plate + corner posts)
   const gStone = o.stoneGround ?? r() < 0.45;
   push(gStone ? mats.stone : mats.plaster, wuv(T(box(w, fh, d), [0, base + fh / 2, 0]), 0.5));
+  if (!gStone) {
+    push(mats.timber, tbox(w + 0.1, 0.2, d + 0.1, [0, base + 0.1, 0]));
+    for (const sx of [-1, 1]) for (const sz of [-1, 1]) push(mats.timber, tbox(0.2, fh - 0.2, 0.2, [sx * (w / 2 - 0.04), base + 0.2 + (fh - 0.2) / 2, sz * (d / 2 - 0.04)]));
+  }
   let top = base + fh;
   const jet = 0.35;
   for (let f = 1; f < floors; f++) {
     const ww = w + jet * 2 * f * 0.6, dd = d + jet * 2 * f * 0.6;
     push(mats.plaster, wuv(T(box(ww, fh - 0.3, dd), [0, top + (fh - 0.3) / 2, 0]), 0.5));
-    // floor beam band
+    // floor beam band (bressumer)
     push(mats.timber, tbox(ww + 0.12, 0.26, dd + 0.12, [0, top + 0.05, 0]));
-    // posts + braces on front/back & sides
+    // posts + braces on front/back & sides (stand 8 cm proud of the plaster)
     const hgt = fh - 0.3, y0 = top + 0.15;
+    const np = Math.max(2, Math.round(ww / 1.6));
     for (const side of [1, -1]) {
       const zf = side * (dd / 2 + 0.03);
-      const np = Math.max(2, Math.round(ww / 1.6));
       for (let i = 0; i <= np; i++) { const x = -ww / 2 + ww * i / np; push(mats.timber, tbox(0.18, hgt, 0.1, [x, y0 + hgt / 2, zf])); }
       push(mats.timber, tbox(ww, 0.16, 0.1, [0, y0 + hgt * 0.45, zf]));
-      // diagonal braces in end bays
       for (const sx of [-1, 1]) { const bx = sx * (ww / 2 - ww / np / 2); const L = Math.hypot(ww / np, hgt * 0.45); push(mats.timber, tbox(0.14, L, 0.08, [bx, y0 + hgt * 0.22, zf], [0, 0, sx * Math.atan2(ww / np, hgt * 0.45)])); }
       const xs = side * (ww / 2 + 0.03);
       const nd = Math.max(2, Math.round(dd / 1.6));
       for (let i = 0; i <= nd; i++) { const z = -dd / 2 + dd * i / nd; push(mats.timber, tbox(0.1, hgt, 0.18, [xs, y0 + hgt / 2, z])); }
       push(mats.timber, tbox(0.1, 0.16, dd, [xs, y0 + hgt * 0.45, 0]));
-    }
-    // windows (upper floor)
-    const nwin = Math.max(1, Math.round(ww / 2.4));
-    for (let i = 0; i < nwin; i++) {
-      const x = -ww / 2 + ww * (i + 0.5) / nwin;
-      for (const side of [1, -1]) {
-        push(mats.window, T(box(0.7, 0.9, 0.06), [x, y0 + hgt * 0.62, side * (dd / 2 + 0.05)]));
-        push(mats.timber, tbox(0.05, 0.9, 0.05, [x, y0 + hgt * 0.62, side * (dd / 2 + 0.09)])); push(mats.timber, tbox(0.7, 0.05, 0.05, [x, y0 + hgt * 0.66, side * (dd / 2 + 0.09)]));
-        push(mats.timber, tbox(0.84, 0.08, 0.1, [x, y0 + hgt * 0.62 + 0.48, side * (dd / 2 + 0.07)]));
-        push(mats.timber, tbox(0.9, 0.12, 0.16, [x, y0 + hgt * 0.62 - 0.5, side * (dd / 2 + 0.08)]));
-      }
+      // windows centred in the inner bays (never on a post or a brace)
+      for (let i = 1; i < np - 1; i++) { const x = -ww / 2 + ww * (i + 0.5) / np; win(x, y0 + hgt * 0.62, side * dd / 2, side, Math.min(0.75, ww / np - 0.45), 0.9, r() < 0.3); }
     }
     top += fh - 0.3;
     if (f === floors - 1) { o._tw = ww; o._td = dd; }
   }
   const tw = o._tw || w, td = o._td || d;
-  // ground floor door + windows (front)
-  push(mats.door, tbox(1.2, 2.2, 0.08, [o.doorX ?? 0, base + 1.1, d / 2 + 0.04], [0, 0, 0], 0.75));
-  push(mats.timber, tbox(1.5, 0.2, 0.18, [o.doorX ?? 0, base + 2.28, d / 2 + 0.06]));
+  // ground floor door: slab set into a proud frame, iron straps, stone threshold, steps down to the street
+  const dx = o.doorX ?? 0, dz = d / 2;
+  push(mats.door, tbox(1.1, 2.09, 0.07, [dx, base + 0.06 + 1.045, dz + 0.035], [0, 0, 0], 0.75));
+  for (const s of [-1, 1]) push(mats.timber, tbox(0.14, 2.4, 0.2, [dx + s * 0.62, base + 1.2, dz + 0.1]));
+  push(mats.timber, tbox(1.6, 0.2, 0.24, [dx, base + 2.38, dz + 0.12]));
+  for (const hy of [0.5, 1.75]) push(mats.iron, T(box(0.72, 0.05, 0.012), [dx - 0.16, base + hy, dz + 0.077]));
+  push(mats.stone, wuv(T(box(1.5, base + 0.36, 0.34), [dx, (base - 0.3) / 2 + 0.03, dz + 0.17]), 0.5));   // landing / threshold
+  for (let k = 1; k <= 2; k++) { const tp = base * (3 - k) / 3; push(mats.stone, wuv(T(box(1.5, tp + 0.3, 0.32), [dx, (tp - 0.3) / 2, dz + 0.34 + 0.32 * (k - 0.5)]), 0.5)); }
   for (const sx of [-1, 1]) {
-    if (w > 4.2) { push(mats.window, T(box(0.8, 1.0, 0.06), [sx * w * 0.3, base + 1.6, d / 2 + 0.04])); push(mats.timber, tbox(1.0, 0.12, 0.2, [sx * w * 0.3, base + 1.05, d / 2 + 0.08]));
-      push(mats.timber, tbox(0.05, 1.0, 0.05, [sx * w * 0.3, base + 1.6, d / 2 + 0.08])); push(mats.timber, tbox(0.8, 0.05, 0.05, [sx * w * 0.3, base + 1.7, d / 2 + 0.08])); push(mats.timber, tbox(1.0, 0.1, 0.12, [sx * w * 0.3, base + 2.15, d / 2 + 0.06])); }
+    if (w > 4.2) win(sx * w * 0.3, base + 1.6, dz, 1, 0.8, 1.0, r() < 0.45);
   }
-  // roof (ridge along z or x)
+  // ---- roof (built ridge-along-z, rotated if the ridge runs along x)
   const ridgeZ = o.ridgeZ ?? (r() < 0.5);
   const span = ridgeZ ? tw : td, len = (ridgeZ ? td : tw) + 0.9, rh = span * (o.pitch || 0.62), ov = 0.5;
   const slopeL = Math.hypot(span / 2 + ov, rh * (span / 2 + ov) / (span / 2));
   const ang = Math.atan2(rh, span / 2);
+  const rp = []; const rpush = (m, g) => rp.push([m, g]);
+  const eaveY = top - rh * 2 * ov / span + 0.08;
   for (const s of [1, -1]) {
     const g = wuv(box(slopeL, 0.16, len), 0.5, true);   // [tex] u = along ridge, v = along slope
     if (s > 0) { const uv = g.attributes.uv; for (let q = 0; q < uv.count; q++) uv.setY(q, -uv.getY(q)); }   // [tex] downhill = -v on both slopes
-    T(g, [0, 0, 0], [0, 0, -s * ang]);
-    T(g, [s * (span / 2 + ov - Math.cos(ang) * slopeL / 2) * 1, top + rh - Math.sin(ang) * slopeL / 2 + 0.08, 0]);
-    if (!ridgeZ) T(g, [0, 0, 0], [0, Math.PI / 2, 0]);
-    push(mats.roof, g);
+    const cxs = s * (span / 2 + ov - Math.cos(ang) * slopeL / 2), cys = top + rh - Math.sin(ang) * slopeL / 2 + 0.08;
+    T(g, [0, 0, 0], [0, 0, -s * ang]); T(g, [cxs, cys, 0]); rpush(mats.roof, g);
+    rpush(mats.timber, tbox(0.06, 0.24, len + 0.04, [s * (span / 2 + ov + 0.02), eaveY - 0.05, 0]));   // eave fascia
+    for (const e of [1, -1]) rpush(mats.timber, tbox(slopeL + 0.04, 0.26, 0.06, [cxs, cys - 0.06, e * (len / 2 + 0.03)], [0, 0, -s * ang]));   // bargeboards
   }
-  // gables
+  // gables: plaster triangle + tie beam, king post and collar
   for (const s of [1, -1]) {
     const zz = s * (ridgeZ ? td / 2 : tw / 2);
     let g = tri([-span / 2, top, 0], [span / 2, top, 0], [0, top + rh, 0]);
     if (s < 0) g = tri([span / 2, top, 0], [-span / 2, top, 0], [0, top + rh, 0]);
-    T(g, [0, 0, zz]); if (!ridgeZ) T(g, [0, 0, 0], [0, Math.PI / 2, 0]);
-    wuv(g, 0.5); push(mats.plaster, g);
-    // gable timber
-    let k = tbox(0.14, rh * 0.9, 0.1, [0, top + rh * 0.45, zz + s * 0.03]); if (!ridgeZ) T(k, [0, 0, 0], [0, Math.PI / 2, 0]); push(mats.timber, k);
+    T(g, [0, 0, zz]); wuv(g, 0.5); rpush(mats.plaster, g);
+    rpush(mats.timber, tbox(0.14, rh * 0.9, 0.1, [0, top + rh * 0.45, zz + s * 0.03]));
+    rpush(mats.timber, tbox(span, 0.18, 0.12, [0, top + 0.06, zz + s * 0.04]));
+    rpush(mats.timber, tbox(span * 0.5 - 0.1, 0.14, 0.1, [0, top + rh * 0.5, zz + s * 0.03]));
   }
-  push(mats.timber, tbox(0.22, 0.22, len + 0.1, [0, top + rh + 0.06, 0], [0, ridgeZ ? 0 : Math.PI / 2, 0]));
-  // chimney
-  if (o.chimney ?? r() < 0.7) {
-    const cx = (r() - 0.5) * span * 0.5, cz = (r() - 0.5) * len * 0.5;
-    const ch = T(box(0.8, rh + 1.6, 0.8), [ridgeZ ? cx : cz, top + (rh + 1.6) / 2 + 0.3, ridgeZ ? cz : cx]);
-    push(mats.stone, wuv(ch, 0.5)); push(mats.stone, wuv(T(box(1.0, 0.2, 1.0), [ridgeZ ? cx : cz, top + rh + 2.0, ridgeZ ? cz : cx]), 0.5));
-    o._chimney = [ridgeZ ? cx : cz, top + rh + 2.2, ridgeZ ? cz : cx];
+  { const rg = cylUV(cyl(0.16, 0.16, len + 0.12, 10), 0.5); T(rg, [0, 0, 0], [Math.PI / 2, 0, 0]); T(rg, [0, top + rh + 0.1, 0]); rpush(mats.roof, rg); }   // ridge tiles
+  // chimney (varied size/height, corbel band, cap, 1-2 pots); its foot is inside the roof space, so it never floats
+  if (o.chimney ?? r() < 0.75) {
+    const cw = 0.7 + r() * 0.3, cd = 0.7 + r() * 0.25, H = rh + 1.4 + r() * 0.8;
+    const cx = (r() - 0.5) * span * 0.45, cz = (r() - 0.5) * len * 0.5, y0 = top + 0.3, yt = y0 + H;
+    rpush(mats.stone, wuv(T(box(cw, H, cd), [cx, y0 + H / 2, cz]), 0.5));
+    rpush(mats.stone, wuv(T(box(cw + 0.1, 0.1, cd + 0.1), [cx, yt - 0.35, cz]), 0.5));
+    rpush(mats.stone, wuv(T(box(cw + 0.16, 0.12, cd + 0.16), [cx, yt + 0.06, cz]), 0.5));
+    const pots = r() < 0.5 ? 1 : 2;
+    for (let k = 0; k < pots; k++) rpush(mats.roof, T(cylUV(cyl(0.09, 0.12, 0.36, 8), 0.5), [cx + (pots > 1 ? (k - 0.5) * cw * 0.45 : 0), yt + 0.3, cz]));
+    o._chimney = ridgeZ ? [cx, yt + 0.5, cz] : [cz, yt + 0.5, -cx];
   }
+  for (const [m, g] of rp) { if (!ridgeZ) T(g, [0, 0, 0], [0, Math.PI / 2, 0]); push(m, g); }
   // place in world
-  const y = o.y ?? 0;
-  for (const [m, g] of parts) { T(g, [0, 0, 0], [0, o.rot || 0, 0]); T(g, [o.x, y, o.z]); B.add(m, g); }
-  colAddBox(o.x, o.z, w + 0.4, d + 0.4, o.rot || 0, 0.05); aoBox(o.x, o.z, w + 0.3, d + 0.3, o.rot || 0, 0.5);
+  const y = o.y ?? 0, rot = o.rot || 0;
+  for (const [m, g] of parts) { T(g, [0, 0, 0], [0, rot, 0]); T(g, [o.x, y, o.z]); B.add(m, g); }
+  colAddBox(o.x, o.z, w + 0.4, d + 0.4, rot, 0.05); aoBox(o.x, o.z, w + 0.3, d + 0.3, rot, 0.5);
+  { const c = Math.cos(rot), s = Math.sin(rot), lz = dz + 0.5; colAddBox(o.x + dx * c + lz * s, o.z - dx * s + lz * c, 1.5, 0.95, rot, 0.05); }   // steps
   o.top = top + rh;
   return o;
 }
@@ -724,7 +754,23 @@ function instanced(geo, mat, list, colorFn) {
 
 // spatially chunked instancing: better frustum culling + optional distance culling (grass)
 const distCull = [];
+// [polish] slope grounding: a prop placed at heightAt(centre) floats on the downhill side of a slope. Sink every grounded
+// instance to the LOWEST ground under its footprint (trunk radius for tall things), so no gap shows under rocks/trees/stumps.
+function groundSink(geo, list) {
+  if (!TER.h) return;
+  if (!geo.boundingBox) geo.computeBoundingBox();
+  const bb = geo.boundingBox, h = bb.max.y - bb.min.y; if (h < 0.05) return;
+  const half = Math.max(-bb.min.x, bb.max.x, -bb.min.z, bb.max.z), tall = h > 2.5;
+  for (const o of list) {
+    const s = o.s ?? 1, sx = o.sx ?? s, sy = o.sy ?? s, hc = heightAt(o.x, o.z);
+    if (!(o.y <= hc + 0.05 && o.y > hc - 1.5 * Math.max(sy, 0.3))) continue;   // only things standing on the ground
+    const rf = (tall ? Math.min(half * 0.5, 0.45) : half * 0.62) * sx;
+    let gmin = hc; for (let k = 0; k < 8; k++) { const a = k * Math.PI / 4; gmin = Math.min(gmin, heightAt(o.x + Math.cos(a) * rf, o.z + Math.sin(a) * rf)); }
+    const d = hc - gmin; if (d > 0.03) o.y -= Math.min(d, tall ? 1.2 : 0.5 * h * sy);
+  }
+}
 function instancedChunks(group, geo, mat, list, { cell = 80, maxDist = 0, colorFn = null } = {}) {
+  groundSink(geo, list);   // [polish]
   const chunks = new Map();
   for (const o of list) { const k = Math.floor(o.x / cell) + ',' + Math.floor(o.z / cell); let a = chunks.get(k); if (!a) chunks.set(k, a = []); a.push(o); }
   const out = [];
@@ -1109,6 +1155,7 @@ BUILDERS.hub = {
   },
   async build(group) {
     const n = makeNoise(11), r = rng(2024);
+    fxReset(true);   // [polish] collect flames / embers for one draw each
     world.spawnPoints = { hub: { x: 0, z: 9, yaw: 0 }, default: { x: 0, z: 9, yaw: 0 } };
     // ---------- terrain: plateau town, cliff drop to the south, hills behind
     const plaza = (x, z) => Math.hypot(x, z);
@@ -1150,8 +1197,8 @@ BUILDERS.hub = {
     // ---------- houses around the plaza (ring), facing the centre
     const ring = [
       { a: -2.55, d: 24, w: 7, dd: 6, floors: 3 }, { a: -2.15, d: 23, w: 6, dd: 6 }, { a: -1.75, d: 24, w: 7.5, dd: 6.5, floors: 3 },
-      { a: -1.3, d: 25, w: 6, dd: 6 }, { a: -0.9, d: 24, w: 7, dd: 6, floors: 3 }, { a: -0.55, d: 23, w: 6.5, dd: 6 },
-      { a: -3.3, d: 23, w: 6.5, dd: 6 }, { a: 0.2, d: 22, w: 6, dd: 5.5 }, { a: 2.85, d: 22, w: 6, dd: 5.5 }, { a: 0.62, d: 21, w: 5.5, dd: 5 }, { a: 2.5, d: 21, w: 5.5, dd: 5 },
+      { a: -1.3, d: 25, w: 6, dd: 6 }, { a: -0.92, d: 24, w: 7, dd: 6, floors: 3 }, { a: -0.5, d: 23.5, w: 6.5, dd: 6 },   // [polish] east pair no longer share a roof
+      { a: -3.3, d: 23, w: 6.5, dd: 6 }, { a: 0.2, d: 22, w: 6, dd: 5.5 }, { a: 0.62, d: 21, w: 5.5, dd: 5 }, { a: 2.55, d: 21, w: 5.5, dd: 5 },   // [polish] west house that was built INTO its neighbour removed
     ];
     const chimneys = [];
     for (const h of ring) {
@@ -1178,21 +1225,20 @@ BUILDERS.hub = {
       colAddCircle(x, z, 2.7);
     }
     // ---------- plaza: central Barter Stone + notice board, benches, well
+    const glows = [];
     {
-      const st = monolith(41, 1.1, 2.3, 0.7); T(st, [0, 0.3, 0], [0, 0.4, 0]); B.add(mats.rock, st);
-      for (const s of [1, -1]) B.add(mats.rune, T(box(0.06, 0.9, 0.02), [s * 0.18 * Math.cos(0.4) + 0.36 * Math.sin(0.4), 1.4, -s * 0.18 * Math.sin(0.4) + 0.36 * Math.cos(0.4) - 0.02], [0, 0.4, 0]));
-      const base = T(cylUV(cyl(1.6, 1.8, 0.4, 24), 0.5), [0, 0.2, 0]); setColor(base, '#cfc6b8'); B.add(mats.rock, base);
+      barterStone(B, mats, glows);   // [polish] carved glowing runes (no placeholder bars), plinth, baked AO, embers
       // [barter] just the stone: no sign stand in front of it
-      const board = new THREE.Object3D(); board.position.set(0, 1.5, 0.6); group.add(board);
+      const board = new THREE.Object3D(); board.position.set(0, 1.5, 0); group.add(board);   // [polish] interact anchor centred on the stone (Y-prompt glow wraps it)
       colAddCircle(0, 0, 1.6);
       world.npcs.push({ id: 'barter', role: 'barter', name: 'Barter Stone', pos: new V3(0, 0, 0), obj: board, interactPos: new V3(0, 0, 3.2), model: null });
     }
     // lanterns (posts around the plaza) + braziers
-    const glows = [];
     for (let i = 0; i < 10; i++) {
       const a = i / 10 * Math.PI * 2 + 0.31; if (Math.abs(a - Math.PI * 0.5) < 0.25) continue;
       const x = Math.cos(a) * 15.2, z = Math.sin(a) * 15.2;
-      lanternPost(B, mats, x, heightAt(x, z), z, glows);
+      if (Math.hypot(x, z + 13.5) < 7.6) continue;   // [polish] no lamp post standing on the Rift Gate dais
+      lanternPost(B, mats, x, heightAt(x, z), z, glows, Math.atan2(-x, -z));   // [polish] arm + lantern toward the plaza
       colAddCircle(x, z, 0.2);
     }
     // ---------- Rift Gate (north side of the plaza)
@@ -1223,7 +1269,7 @@ BUILDERS.hub = {
     // ---------- valley below: forest (atlas oaks + pines; far away, cheap)
     const veg = vegMaterial({ amp: 0.8 });
     {
-      const vals = scatter(170, 77, (rr) => { const x = (rr() - 0.5) * 210, z = 28 + rr() * 100; const y = heightAt(x, z); if (y > -38) return null; return { x, y: y - 0.3, z, s: 0.9 + rr() * 0.8, ry: rr() * 6 }; });
+      const vals = scatter(125, 77, (rr) => { const x = (rr() - 0.5) * 210, z = 28 + rr() * 100; const y = heightAt(x, z); if (y > -38) return null; return { x, y: y - 0.3, z, s: 1.0 + rr() * 0.9, ry: rr() * 6 }; });   // [polish] fewer, larger far trees: pays for the hub detail (-~12k tris in the cliff views)
       const oak = oakGeo(5, { H: 9, cards: 34, leafCol: '#d8e0c0' }), pine = pineGeo(6, { H: 13, leafCol: '#c8d4b8' });
       areaGeos.push(oak, pine);
       instancedChunks(group, oak, veg, vals.filter((o, i) => i % 3), { cell: 90 }); instancedChunks(group, pine, veg, vals.filter((o, i) => !(i % 3)), { cell: 90 });
@@ -1244,16 +1290,20 @@ BUILDERS.hub = {
       const r = rng(77);
       for (const [x, z, kind] of P) {
         const y = heightAt(x, z);
-        if (kind === 0) { barrel(B, mats, x, y, z, r); barrel(B, mats, x + 0.75, y, z + 0.25, r); if (r() < 0.6) barrel(B, mats, x + 0.35, y + 1.02, z + 0.1, r); colAddCircle(x + 0.35, z + 0.1, 0.9); }
-        else { crate(B, mats, x, y, z, 0.8, r() * 0.6); crate(B, mats, x + 0.9, y, z + 0.2, 0.7, r()); crate(B, mats, x + 0.4, y + 0.8, z + 0.05, 0.6, r()); colAddCircle(x + 0.45, z + 0.1, 0.95); }
+        // [polish] each piece on its own ground height; the stacked barrel rests on both lids; crates never interpenetrate
+        if (kind === 0) { const y1 = heightAt(x, z), y2 = heightAt(x + 0.75, z + 0.25); barrel(B, mats, x, y1, z, r); barrel(B, mats, x + 0.75, y2, z + 0.25, r); if (r() < 0.6) barrel(B, mats, x + 0.375, Math.max(y1, y2) + 0.945, z + 0.125, r); colAddCircle(x + 0.35, z + 0.1, 0.9); }
+        else { const y1 = heightAt(x, z), y2 = heightAt(x + 1.0, z + 0.15); crate(B, mats, x, y1, z, 0.8, (r() - 0.5) * 0.3); crate(B, mats, x + 1.0, y2, z + 0.15, 0.7, (r() - 0.5) * 0.3); crate(B, mats, x, y1 + 0.8, z, 0.6, 0.35 + (r() - 0.5) * 0.3); colAddCircle(x + 0.5, z + 0.1, 1.0); }
         aoStamp(x + 0.4, z + 0.1, 1.2, 0.5);
       }
       // [u4] wagons were wedged between the houses left/right of spawn: parked in the open by the west and east road exits
       cart(B, mats, -19.0, heightAt(-19.0, -6.0), -6.0, Math.PI / 2, r); cart(B, mats, 19.4, heightAt(19.4, -5.7), -5.7, -Math.PI / 2, r);
-      for (const x of [-3.7, 3.7]) wallTorch(B, mats, x, heightAt(0, -13.5) + 0.6 + 2.5, -14.85, 0, glows);
+      // [polish] gate torches now sit on the moved pillars (riftGate)
     }
     // chimney smoke-ish glow + forge glow
     group.add(glowPoints(glows, 1.2));
+    buildFX(group);   // [polish] all hub flames (1 draw) + embers / pad motes (1 draw)
+    { const rd = mats.runeDecal, rn = mats.rune, base = rn.color.clone();
+      animated.push({ update() { const t = TIME.value; rd.emissiveIntensity = 1.12 + 0.1 * Math.sin(t * 2.3) + 0.05 * Math.sin(t * 7.1); rn.color.copy(base).multiplyScalar(0.94 + 0.04 * Math.sin(t * 9.0) + 0.02 * Math.sin(t * 23.0)); } }); }
     // banners on poles around the gate
     banners(group, [[-8.4, -9.6, '#7a1f1f', 'flame'], [8.4, -9.6, '#7a1f1f', 'flame'],   /* [u4] moved off the enlarged dais */ [-9.5, 14.3, '#1f3f6a', 'gate'], [9.5, 14.3, '#1f3f6a', 'gate']], B, mats);
     B.build(group);
@@ -1277,7 +1327,7 @@ function hubMats() {
     door: { __tint: '#9a7a60', mat: planks }, wood: { __tint: '#d8c0a0', mat: timber }, planks,
     window, iron, gold: { __tint: '#e0a848', mat: iron },
     cloth: pbr(null, { map: tex('fabric'), vertexColors: true, side: THREE.DoubleSide, roughness: 0.95 }),
-    rune, rock: pbr('rock', { vertexColors: true, color: '#e0d8cc' }),
+    rune, rock: pbr('rock', { vertexColors: true, color: '#e0d8cc' }), runeDecal: runeDecalMat(),   // [polish] carved glowing runes
     soil: { __tint: '#5a4a38', mat: pbr('dirt', { vertexColors: true }) },
   };
 }
@@ -1333,6 +1383,17 @@ function fence(B, mats, ax, az, bx, bz, r) {
   colAddSeg(ax, az, bx, bz, 0.12);
 }
 function wallTorch(B, mats, x, y, z, rot, glows) {
+  if (FX.on) {   // [polish] hub: wall plate + bracket + ring, torch with a live flame and embers (flame sits in the cup, clear of the wall)
+    B.add(mats.iron, T(box(0.16, 0.26, 0.03), [x, y - 0.1, z - 0.165]), '#3a3a3e');
+    B.add(mats.iron, T(box(0.04, 0.04, 0.2), [x, y - 0.12, z - 0.07]), '#3a3a3e');
+    B.add(mats.iron, T(new THREE.TorusGeometry(0.045, 0.012, 4, 10).rotateX(Math.PI / 2), [x, y - 0.06, z + 0.015]), '#3a3a3e');
+    const st = cylUV(cyl(0.032, 0.024, 0.55, 6), 1.5, true); T(st, [0, 0, 0], [0.3, 0, 0]); T(st, [x, y, z]); B.add(mats.wood, st, '#4a3020');
+    B.add(mats.iron, T(cyl(0.07, 0.045, 0.12, 8, true), [x, y + 0.27, z + 0.08]), '#2a2a2e');
+    B.add(mats.rune, T(new THREE.SphereGeometry(0.06, 8, 4, 0, Math.PI * 2, 0, Math.PI / 2), [x, y + 0.31, z + 0.08], [0, 0, 0], [1, 0.5, 1]));
+    addFlame([x, y + 0.31, z + 0.085], 0.3, 0.09, 0.9); addEmbers([x, y + 0.45, z + 0.09], { r: 0.04, h: 1.0, n: 4, sz: 0.022, sp: 0.5 });
+    glows.push({ p: [x, y + 0.45, z + 0.09], c: '#ff9a40', s: 1.25 });
+    return;
+  }
   B.add(mats.iron, T(box(0.06, 0.06, 0.35), [x, y - 0.1, z - 0.15]), '#3a3a3e');
   const st = cylUV(cyl(0.035, 0.025, 0.5, 6), 1.5, true); T(st, [0, 0, 0], [0.35, 0, 0]); T(st, [x, y, z]); B.add(mats.wood, st, '#4a3020');
   B.add(mats.iron, T(cyl(0.07, 0.05, 0.12, 6, true), [x, y + 0.25, z + 0.08]), '#2a2a2e');
@@ -1341,75 +1402,126 @@ function wallTorch(B, mats, x, y, z, rot, glows) {
 }
 
 function lathe(profile, seg = 10) { return new THREE.LatheGeometry(profile.map(p => new THREE.Vector2(p[0], p[1])), seg); }
-function lanternPost(B, mats, x, y, z, glows) {
-  B.add(mats.iron, T(cyl(0.07, 0.1, 3.2, 8), [x, y + 1.6, z]));
-  B.add(mats.iron, T(cyl(0.22, 0.26, 0.25, 8), [x, y + 0.12, z]));
-  B.add(mats.iron, T(box(0.05, 0.05, 0.7), [x, y + 3.1, z + 0.3]));
-  // lantern cage
-  B.add(mats.iron, T(new THREE.ConeGeometry(0.24, 0.22, 6), [x, y + 3.25, z + 0.6]));
-  B.add(mats.rune, T(cyl(0.13, 0.11, 0.32, 6), [x, y + 2.98, z + 0.6]));
-  for (let k = 0; k < 4; k++) { const a = k / 4 * Math.PI * 2 + Math.PI / 4; B.add(mats.iron, T(box(0.025, 0.36, 0.025), [x + Math.cos(a) * 0.15, y + 2.98, z + 0.6 + Math.sin(a) * 0.15])); }
-  glows.push({ p: [x, y + 2.98, z + 0.6], s: 1.5 });
+function lanternPost(B, mats, x, y, z, glows, yaw = 0) {
+  // [polish] stone footing, tapered octagonal iron post with collars + finial, braced arm, hook, framed lantern (arm points along yaw)
+  const parts = [], P = (m, g, c) => parts.push([m, g, c]);
+  P(mats.stone, setColor(flatGeo(cylUV(cyl(0.2, 0.25, 0.4, 8), 0.5)), '#c8beb0', 0.35).translate(0, 0.1, 0));
+  P(mats.iron, T(cyl(0.05, 0.07, 3.0, 6, true), [0, 1.8, 0]), '#3c3c40');
+  for (const hy of [0.36, 3.22]) P(mats.iron, T(cyl(0.085, 0.085, 0.06, 6), [0, hy, 0]), '#3c3c40');
+  P(mats.iron, T(new THREE.ConeGeometry(0.06, 0.24, 6), [0, 3.37, 0]), '#3c3c40');
+  P(mats.iron, T(box(0.045, 0.045, 0.66), [0, 3.12, 0.33]), '#3c3c40');
+  P(mats.iron, T(box(0.03, 0.03, 0.46), [0, 2.95, 0.17], [-0.78, 0, 0]), '#3c3c40');
+  P(mats.iron, T(box(0.015, 0.12, 0.015), [0, 3.04, 0.6]), '#3c3c40');
+  // lantern: base plate, glass, 4 corner bars, roof cap + ring
+  P(mats.iron, T(cyl(0.13, 0.11, 0.04, 6), [0, 2.6, 0.6]), '#2e2e32');
+  P(mats.rune, T(cyl(0.1, 0.09, 0.28, 6, true), [0, 2.76, 0.6]));
+  for (let k = 0; k < 4; k++) { const a = k / 4 * Math.PI * 2 + Math.PI / 4; P(mats.iron, T(box(0.022, 0.34, 0.022), [Math.cos(a) * 0.115, 2.76, 0.6 + Math.sin(a) * 0.115]), '#2e2e32'); }
+  P(mats.iron, T(new THREE.ConeGeometry(0.18, 0.15, 6), [0, 2.99, 0.6]), '#2e2e32');
+  const c = Math.cos(yaw), s = Math.sin(yaw);
+  for (const [m, g, col] of parts) { T(g, [0, 0, 0], [0, yaw, 0]); T(g, [x, y, z]); B.add(m, g, col); }
+  glows.push({ p: [x + 0.6 * s, y + 2.76, z + 0.6 * c], s: 1.35 });
 }
 function banners(group, list, B, mats) {
+  // [polish] crossbar + cloth share the banner's facing (toward the plaza centre) and hang in front of the pole; stone footing;
+  // cloth 1:2 like its texture (no stretch) and it sways from the bar down (the generic windMaterial only moves y > 0)
   for (const [x, z, col, emb] of list) {
-    const y = heightAt(x, z);
+    const y = heightAt(x, z), yaw = Math.atan2(-x, -z), fx = Math.sin(yaw), fz = Math.cos(yaw);
+    B.add(mats.stone, setColor(flatGeo(cylUV(cyl(0.22, 0.28, 0.45, 8), 0.5)), '#c8beb0', 0.35).translate(x, y + 0.1, z));
     B.add(mats.timber, T(cylUV(cyl(0.08, 0.1, 5.5, 8), 0.7, true), [x, y + 2.75, z]));
     B.add(mats.gold, T(new THREE.SphereGeometry(0.13, 10, 8), [x, y + 5.55, z]));
-    B.add(mats.timber, tbox(1.4, 0.08, 0.08, [x, y + 5.15, z]));
-    const g = new THREE.PlaneGeometry(1.2, 2.6, 4, 8); const P = g.attributes.position;
-    for (let i = 0; i < P.count; i++) { const yy = P.getY(i); if (yy < -1.0) { const xx = P.getX(i); P.setY(i, yy + Math.abs(xx) * 0.0 - (1 - Math.abs(xx) / 0.6) * -0.0 + (Math.abs(xx) < 0.05 ? 0.35 : 0)); } }
-    g.translate(0, -1.3, 0);
-    const m = new THREE.Mesh(g, windMaterial(M('MeshLambertMaterial', { map: bannerTexture(col, '#d9a441', emb), side: THREE.DoubleSide }), 0.04));
+    B.add(mats.timber, T(tbox(1.4, 0.08, 0.08, [0, 0, 0]), [0, 0, 0], [0, yaw, 0]).translate(x + fx * 0.13, y + 5.15, z + fz * 0.13));
+    for (const sx of [-1, 1]) B.add(mats.gold, T(new THREE.SphereGeometry(0.05, 8, 6), [0, 0, 0]).translate(x + fx * 0.13 + Math.cos(yaw) * sx * 0.72, y + 5.15, z + fz * 0.13 - Math.sin(yaw) * sx * 0.72));
+    const g = new THREE.PlaneGeometry(1.2, 2.4, 4, 10); const P = g.attributes.position;
+    for (let i = 0; i < P.count; i++) { const yy = P.getY(i); if (yy < -1.0 && Math.abs(P.getX(i)) < 0.05) P.setY(i, yy + 0.32); }   // swallow-tail notch
+    g.translate(0, -1.2, 0);
+    const mat = M('MeshLambertMaterial', { map: bannerTexture(col, '#d9a441', emb), side: THREE.DoubleSide });
+    mat.onBeforeCompile = (sh) => { sh.uniforms.time = TIME; sh.vertexShader = sh.vertexShader.replace('#include <common>', '#include <common>\nuniform float time;')
+      .replace('#include <begin_vertex>', `#include <begin_vertex>
+ float hang = clamp(-position.y / 2.4, 0.0, 1.0);
+ transformed.z += (sin(time*1.7 + position.y*1.9 + position.x*1.3) * 0.07 + sin(time*3.1 + position.y*3.3) * 0.025) * hang * hang;
+ transformed.x += sin(time*1.3 + position.y*1.2) * 0.03 * hang * hang;`); };
+    mat.customProgramCacheKey = () => 'bannerCloth';
+    const m = new THREE.Mesh(g, mat);
     m.material.userData.tex = m.material.map;
-    m.position.set(x, y + 5.1, z + 0.06); m.lookAt(0, y + 5.1, 0); group.add(m);
-    colAddCircle(x, z, 0.15);
+    m.position.set(x + fx * 0.13, y + 5.1, z + fz * 0.13); m.rotation.y = yaw; group.add(m);
+    colAddCircle(x, z, 0.2);
   }
 }
 function riftGate(group, B, mats, x, z, glows) {
+  // [polish] thick voussoir ring with bevelled joints, iron straps + inner iron rim, carved glowing runes, footings
+  // into the dais, flanking pillars carrying braziers; merged pad visuals (rings / columns / motes) + riser inscriptions
   const y = heightAt(x, z);
-  // dais steps   [u4] enlarged so all 5 floor pads sit fully on the top step (top r 6.0, pads on an r 4.2 arc, pad r 1.15)
-  B.add(mats.stone, T(cylUV(cyl(7.0, 7.4, 0.3, 40), 0.5), [x, y + 0.15, z]));
-  B.add(mats.stone, T(cylUV(cyl(6.0, 6.4, 0.3, 40), 0.5), [x, y + 0.45, z]));
+  // dais: two steps with vertical risers (top r 6.0). The lower one reaches below the ground (no gap on uneven cobbles).
+  B.add(mats.stone, T(cylUV(cyl(7.0, 7.06, 0.5, 48), 0.5), [x, y + 0.05, z]));
+  B.add(mats.stone, T(cylUV(cyl(6.0, 6.0, 0.3, 48), 0.5), [x, y + 0.45, z]));
+  B.add(mats.stone, T(cylUV(cyl(7.08, 7.08, 0.05, 48), 0.5), [x, y + 0.28, z]));   // worn nosing on the lower step
   aoStamp(x, z, 7.6, 0.25);
-  const top = y + 0.6;
-  // ring of wedge stones
-  const R = 3.3, N = 18;
-  for (let i = 0; i < N; i++) {
-    const a = i / N * Math.PI * 2; if (Math.sin(a) < -0.86) continue;   // open at the bottom (ground)
-    const g = box(1.2, 0.95, 1.0); wuv(g, 0.5);
-    T(g, [0, 0, 0], [0, 0, a + Math.PI / 2]); T(g, [x + Math.cos(a) * R, top + R + Math.sin(a) * R, z - 2.2]); setColor(g, i % 2 ? '#c8bca8' : '#a89c8a'); B.add(mats.stone, g);
-    // glowing rune insets on the front
-    const rg = box(0.45, 0.25, 0.05); T(rg, [0, 0, 0], [0, 0, a + Math.PI / 2]); T(rg, [x + Math.cos(a) * R, top + R + Math.sin(a) * R, z - 1.68]); B.add(mats.rune, rg);
+  const top = y + 0.6, gz = z - 2.2, Ri = 2.72, Ro = 3.86, D = 1.0, cy = top + 3.05, Rm = (Ri + Ro) / 2, NV = 17;
+  const sector = (a0, a1) => {
+    const g = 0.016, i0 = Ri + 0.035, o0 = Ro - 0.035, sh = new THREE.Shape();
+    sh.moveTo(Math.cos(a0 + g) * i0, Math.sin(a0 + g) * i0); sh.lineTo(Math.cos(a0 + g) * o0, Math.sin(a0 + g) * o0);
+    sh.absarc(0, 0, o0, a0 + g, a1 - g, false); sh.lineTo(Math.cos(a1 - g) * i0, Math.sin(a1 - g) * i0); sh.absarc(0, 0, i0, a1 - g, a0 + g, true);
+    const eg = new THREE.ExtrudeGeometry(sh, { depth: D - 0.07, bevelEnabled: true, bevelThickness: 0.035, bevelSize: 0.035, bevelSegments: 1, curveSegments: 2 });
+    eg.translate(0, 0, -(D - 0.07) / 2); return eg;
+  };
+  for (let i = 0; i < NV; i++) {
+    const a0 = Math.PI / 2 + (i - 0.5) / NV * Math.PI * 2, a1 = a0 + Math.PI * 2 / NV, am = (a0 + a1) / 2;
+    let ymax = -1e9; for (let k = 0; k <= 4; k++) { const a = lerp(a0, a1, k / 4); ymax = Math.max(ymax, cy + Math.sin(a) * Ro, cy + Math.sin(a) * Ri); }
+    if (ymax < top + 0.02) continue;   // fully inside the dais
+    const g = sector(a0, a1); g.computeVertexNormals(); wuv(g, 0.5);
+    setColor(g, ['#cbbfad', '#b6aa98', '#c2b6a2'][i % 3]);
+    T(g, [x, cy, gz]); B.add(mats.stone, g);
+    const yc = cy + Math.sin(am) * Rm;
+    if (yc > top + 0.45 && i !== 0) for (const back of [false, true]) {   // one carved glyph per stone, front + back
+      const q = decalQuad(1 + (i * 5) % 15, 0.5); T(q, [0, 0, 0], [0, 0, am - Math.PI / 2]); if (back) T(q, [0, 0, 0], [0, Math.PI, 0]);
+      T(q, [x + Math.cos(am) * Rm, yc, gz + (back ? -1 : 1) * (D / 2 + 0.003)]); B.add(mats.runeDecal, q);
+    }
   }
-  // keystone + pillars
-  B.add(mats.stone, wuv(T(box(1.6, 1.4, 1.3), [x, top + R * 2 + 0.3, z - 2.2]), 0.5));
+  // keystone (proud of the ring) with the sigil
+  B.add(mats.stone, wuv(T(box(1.0, 1.4, D + 0.3), [x, cy + Rm + 0.05, gz]), 0.5), '#bcb09c');
+  for (const back of [false, true]) { const q = decalQuad(0, 0.62); if (back) T(q, [0, 0, 0], [0, Math.PI, 0]); T(q, [x, cy + Rm + 0.05, gz + (back ? -1 : 1) * ((D + 0.3) / 2 + 0.003)]); B.add(mats.runeDecal, q); }
+  // iron plates over four joints + an iron rim round the opening (front and back)
+  for (const k of [3, 6, 11, 14]) {
+    const a = Math.PI / 2 + (k - 0.5) / NV * Math.PI * 2; if (cy + Math.sin(a) * Rm < top + 0.4) continue;
+    for (const f of [1, -1]) { const st = box(0.13, Ro - Ri - 0.04, 0.03); T(st, [0, 0, 0], [0, 0, a - Math.PI / 2]); T(st, [x + Math.cos(a) * Rm, cy + Math.sin(a) * Rm, gz + f * (D / 2 + 0.012)]); B.add(mats.iron, st, '#6a645c'); }   // flat iron plates over the joints
+  }
+  for (const s of [1, -1]) { const t = new THREE.TorusGeometry(Ri + 0.02, 0.04, 4, 32); T(t, [x, cy, gz + s * (D / 2 - 0.03)]); B.add(mats.iron, t, '#3e3c3a'); }
+  // footings where the ring enters the dais
+  for (const s of [-1, 1]) B.add(mats.stone, wuv(T(box(1.5, 0.45, D + 0.4), [x + s * 1.25, top + 0.2, gz]), 0.5), '#a89c8a');
+  // flanking pillars (clear of the ring) with a brazier on top and a torch on the front face
+  const PX = Ro + 0.9;
   for (const s of [-1, 1]) {
-    B.add(mats.stone, wuv(T(box(1.4, 3.6, 1.4), [x + s * (R + 0.4), top + 1.8, z - 2.2]), 0.5));
-    B.add(mats.stone, wuv(T(box(1.7, 0.4, 1.7), [x + s * (R + 0.4), top + 0.2, z - 2.2]), 0.5));
-    colAddBox(x + s * (R + 0.4), z - 2.2, 1.5, 1.5, 0, 0.05);
-    glows.push({ p: [x + s * (R + 1.6), top + 2.2, z - 1.2], s: 1.6 });
-    lanternBrazier(B, mats, x + s * (R + 1.6), top, z - 1.2);
+    const px = x + s * PX;
+    B.add(mats.stone, wuv(T(box(1.65, top - y + 0.45, 1.65), [px, y + (top - y + 0.45) / 2 - 0.05, gz]), 0.5));
+    B.add(mats.stone, wuv(T(box(1.2, 3.3, 1.2), [px, top + 0.4 + 1.65, gz]), 0.5));
+    B.add(mats.stone, wuv(T(box(1.5, 0.3, 1.5), [px, top + 3.85, gz]), 0.5));
+    colAddBox(px, gz, 1.7, 1.7, 0, 0.05);
+    brazier(B, mats, px, top + 4.0, gz, glows, false);
+    wallTorch(B, mats, px, top + 2.5, gz + 0.6 + 0.15, 0, glows);
   }
-  colAddSeg(x - R, z - 2.2, x + R, z - 2.2, 0.5);
+  colAddSeg(x - Ro, gz, x + Ro, gz, 0.6);
   // swirling portal surface
-  const disc = new THREE.Mesh(new THREE.CircleGeometry(R - 0.45, 48), swirlMaterial('#ff7a2a', '#ffd27a'));
-  disc.position.set(x, top + R, z - 2.2); disc.renderOrder = 5; group.add(disc);
-  glows.push({ p: [x, top + R, z - 2.0], c: '#ff9a4a', s: 7 });
-  // portal pads (floors 1..5) on an arc in front of the gate.   [u4] every podium fully on the top step (r 6.0): arc r 4.2, pad r 1.15
-  const PR = 4.2, PAD = 1.15;
+  const disc = new THREE.Mesh(new THREE.CircleGeometry(Ri - 0.01, 64), riftSurfaceMat('#ff6a1a', '#ffd27a'));
+  disc.position.set(x, cy, gz); disc.renderOrder = 5; group.add(disc);
+  glows.push({ p: [x, cy, gz + 0.3], c: '#ff8a3a', s: 5.5 });
+  addEmbers([x, top + 0.4, gz + 0.2], { r: 2.0, h: 5.2, n: 40, sz: 0.035, sp: 0.5, col: '#ffb060' });
+  // portal pads (floors 1..5) on an arc in front of the gate; every podium fully on the top step (r 6.0)
+  const PR = 4.2, PAD = 1.15, pads = [], labels = [];
   for (let i = 1; i <= N_FLOORS; i++) {
     const [name, col, num] = FLOOR_INFO[i], id = 'floor' + i;
     const a = (i - (N_FLOORS + 1) / 2) * (Math.PI * 0.2);      // -72..+72 deg around the front (+z) of the dais
     const px = x + Math.sin(a) * PR, pz = z + Math.cos(a) * PR, py = top;
-    B.add(mats.stone, T(cylUV(cyl(PAD, PAD + 0.08, 0.2, 28), 0.5), [px, py + 0.1, pz]));
-    const pv = portalVisual(col, 0.95, { colH: 2.6 }); pv.group.position.set(px, py + 0.2, pz); group.add(pv.group);
-    // name engraved into the dais in front of the pad (flat, world-anchored; read while walking up to it)
-    const ix = x + Math.sin(a) * (PR + PAD + 0.32), iz = z + Math.cos(a) * (PR + PAD + 0.32);
-    const lab = inscription(`${num} · ${name}`, col, 1.7); lab.rotation.order = 'YXZ'; lab.rotation.set(-Math.PI / 2, a, 0); lab.position.set(ix, py + 0.012, iz); group.add(lab);
-    world.portals.push({ pos: new V3(px, py, pz), radius: 1.0, target: id, label: name, visual: pv, inscription: lab });   // [u4] engraved (not a floating labelObj)
-    animated.push({ update(dt) { pv.ring.rotation.y += dt * 0.25; } });
+    const pg = latheUV(lathe([[0, 0], [PAD + 0.08, 0], [PAD + 0.08, 0.12], [PAD + 0.02, 0.2], [PAD - 0.08, 0.235], [0, 0.235]], 24), 0.5);
+    setColor(pg, '#d8d0c2', 0.3); B.add(mats.stone, T(pg, [px, py - 0.01, pz]));
+    pads.push({ x: px, y: py + 0.232, z: pz, r: PAD * 0.95, col, grp: i });
+    addEmbers([px, py + 0.25, pz], { r: 0.8, h: 2.5, n: 14, sz: 0.035, sp: 0.42, col, grp: i });
+    labels.push({ text: `${num} · ${name}`, col, a });
+    const pi = i;
+    world.portals.push({ pos: new V3(px, py, pz), radius: 1.1, target: id, label: name,   // [polish] trigger = the glowing circle on the pad
+      visual: { setLocked: (locked) => { FX_ON.value[pi] = locked ? 0 : 1; setLab?.(pi - 1, locked); } } });
   }
+  padVisuals(group, pads);
+  const setLab = riserLabels(group, x, y + 0.45, z, 6.012, labels);
 }
 function lanternBrazier(B, mats, x, y, z) {
   B.add(mats.iron, T(cyl(0.06, 0.06, 1.8, 6), [x, y + 0.9, z]));
@@ -1417,77 +1529,344 @@ function lanternBrazier(B, mats, x, y, z) {
   B.add(mats.rune, T(new THREE.SphereGeometry(0.28, 10, 6), [x, y + 1.98, z], [0, 0, 0], [1, 0.45, 1]));
 }
 function stall(group, B, mats, s, glows) {
+  // [polish] posts meet the awning (front 2.67 m, back 4.3 m), rafters + rails carry the cloth, plank back wall,
+  // painted name board fixed between the back posts (no floating label), mannequins instead of sphere stacks,
+  // forge chimney behind the awning, live coal fire.
   const y = heightAt(s.x, s.z);
   const face = s.x < 0 ? Math.PI / 2 : -Math.PI / 2;     // counter faces the plaza centre
   const c = Math.cos(face), sn = Math.sin(face);
   const L = (lx, lz) => [s.x + lx * c + lz * sn, s.z - lx * sn + lz * c];   // local -> world (local +z = toward plaza)
   const add = (m, g, lx, ly, lz, rot = 0) => { T(g, [0, 0, 0], [0, face + rot, 0]); const [wx, wz] = L(lx, lz); T(g, [wx, y + ly, wz]); B.add(m, g); return g; };
-  // counter
-  add(mats.planks || mats.timber, grainUV(box(3.6, 1.0, 0.8), 0.75), 0, 0.5, 1.0);   // [tex] board front, grain along the counter
+  const pm = mats.planks || mats.timber;
+  // counter: plank body, overhanging top, plinth rail
+  add(pm, setColor(grainUV(box(3.6, 1.0, 0.8), 0.75), '#ffffff', 0.25), 0, 0.5, 1.0);
   add(mats.wood, grainUV(box(3.8, 0.1, 1.0), 0.7), 0, 1.05, 1.0);
-  // posts + awning
-  for (const sx of [-1.8, 1.8]) for (const sz of [-1.2, 1.4]) add(mats.timber, grainUV(box(0.16, 3.0, 0.16), 0.7), sx, 1.5, sz);
+  add(mats.timber, grainUV(box(3.7, 0.12, 0.86), 0.7), 0, 0.06, 1.0);
+  // awning geometry: plane tilted 0.32 rad, centre (y 3.0, z 0.4); height at local z: 3.0 - (z - 0.4) * 0.331
+  const awY = (lz) => 3.0 - (lz - 0.4) * 0.3311, ZF = 1.4, ZB = -1.2, hf = awY(ZF) - 0.02;
+  for (const sx of [-1.8, 1.8]) {
+    add(mats.timber, grainUV(box(0.16, hf, 0.16), 0.7), sx, hf / 2, ZF);
+    add(mats.timber, grainUV(box(0.16, 4.3, 0.16), 0.7), sx, 2.15, ZB);
+    const Lr = Math.hypot(ZF - ZB, awY(ZB) - awY(ZF)), th = Math.atan2(awY(ZB) - awY(ZF), ZF - ZB);   // rafter under the cloth
+    add(mats.timber, T(grainUV(box(0.08, 0.08, Lr), 0.7), [0, 0, 0], [th, 0, 0]), sx, (awY(ZF) + awY(ZB)) / 2 - 0.07, (ZF + ZB) / 2);
+  }
+  add(mats.timber, grainUV(box(3.76, 0.12, 0.12), 0.7), 0, hf - 0.06, ZF);
+  add(mats.timber, grainUV(box(3.44, 0.12, 0.12), 0.7), 0, awY(ZB) - 0.08, ZB);
   const aw = new THREE.PlaneGeometry(4.2, 3.2, 8, 1); aw.rotateX(-Math.PI / 2 + 0.32);
-  const stripes = new Float32Array(aw.attributes.position.count * 3); const c1 = new THREE.Color(s.color), c2 = new THREE.Color('#efe3cc');
-  for (let i = 0; i < aw.attributes.position.count; i++) { const k = Math.floor((aw.attributes.position.getX(i) + 2.1) / 0.525 + 0.001); const cc = (k % 2) ? c1 : c2; stripes.set([cc.r, cc.g, cc.b], i * 3); }
+  const c1 = new THREE.Color(s.color), c2 = new THREE.Color('#efe3cc');
   const awG = aw.toNonIndexed(); // flat-coloured stripes
   const sc = new Float32Array(awG.attributes.position.count * 3);
   for (let t = 0; t < awG.attributes.position.count; t += 3) { let mx = 0; for (let k = 0; k < 3; k++) mx += awG.attributes.position.getX(t + k); mx /= 3; const kk = Math.floor((mx + 2.1) / 0.525); const cc = (kk % 2) ? c1 : c2; for (let k = 0; k < 3; k++) sc.set([cc.r, cc.g, cc.b], (t + k) * 3); }
   awG.setAttribute('color', new THREE.BufferAttribute(sc, 3)); wuv(awG, 0.6);
-  add(mats.cloth, awG, 0, 3.0, 0.15);
-  // sign board over the stall
+  add(mats.cloth, awG, 0, 3.0, 0.4);
+  // plank back wall (not for the forge: its stone hearth + chimney close the back)
+  if (s.role !== 'forge') add(pm, setColor(grainUV(box(3.44, 2.4, 0.06), 0.75), '#d8c8b0', 0.3), 0, 1.2, ZB);
+  // painted name board fixed between the back posts, above the awning
+  add(pm, setColor(grainUV(box(3.44, 0.74, 0.08), 0.75), '#8a6a4a'), 0, 3.93, ZB);
   const sign = new THREE.Mesh(new THREE.PlaneGeometry(2.6, 0.65), M('MeshLambertMaterial', { map: signTexture([s.name], { w: 512, h: 128, font: 'bold 50px Georgia, serif' }) }));
-  const [sx, sz] = L(0, 1.75); sign.position.set(sx, y + 3.45, sz); sign.rotation.y = face; group.add(sign);
-  add(mats.planks || mats.timber, grainUV(box(2.8, 0.8, 0.08), 0.75), 0, 3.45, 1.7);
-  // lantern hanging at the corner
-  { const [lx, lz] = L(1.75, 1.45); glows.push({ p: [lx, y + 2.45, lz], s: 1.2 }); B.add(mats.rune, T(cyl(0.1, 0.08, 0.24, 6), [lx, y + 2.45, lz])); B.add(mats.iron, T(new THREE.ConeGeometry(0.16, 0.14, 6), [lx, y + 2.63, lz])); }
+  const [sx0, sz0] = L(0, ZB + 0.046); sign.position.set(sx0, y + 3.93, sz0); sign.rotation.y = face; group.add(sign);
+  // lantern hanging from the front rail
+  { const [lx, lz] = L(1.45, ZF); glows.push({ p: [lx, y + hf - 0.42, lz], s: 1.15 }); B.add(mats.rune, T(cyl(0.09, 0.08, 0.22, 8), [lx, y + hf - 0.42, lz])); B.add(mats.iron, T(new THREE.ConeGeometry(0.15, 0.13, 8), [lx, y + hf - 0.25, lz])); B.add(mats.iron, T(box(0.015, 0.14, 0.015), [lx, y + hf - 0.13, lz])); B.add(mats.iron, T(cyl(0.1, 0.1, 0.02, 8), [lx, y + hf - 0.54, lz])); }
   // collision: counter + back
   { const [cx, cz] = L(0, 1.0); colAddBox(cx, cz, 3.8, 0.9, face, 0.05); aoBox(cx, cz, 3.8, 0.9, face, 0.35); }
-  for (const sx2 of [-1.8, 1.8]) { const [px, pz] = L(sx2, 1.4); colAddCircle(px, pz, 0.15); }
+  for (const sx2 of [-1.8, 1.8]) { const [px, pz] = L(sx2, ZF); colAddCircle(px, pz, 0.15); }
+  { const [bx, bz] = L(0, ZB); colAddBox(bx, bz, 3.8, 0.25, face, 0.05); }
   // props per shop
   if (s.role === 'forge') {
-    // stone forge with glowing coals + anvil + chimney
     add(mats.stone, wuv(box(1.6, 1.0, 1.2), 0.5), 1.0, 0.5, -0.5);
     add(mats.rune, box(1.2, 0.08, 0.8), 1.0, 1.02, -0.5);
-    add(mats.stone, wuv(box(1.0, 4.0, 0.9), 0.5), 1.0, 3.0, -0.8);
-    const [fx, fz] = L(1.0, -0.5); glows.push({ p: [fx, y + 1.2, fz], c: '#ff6a1a', s: 2.6 });
+    add(mats.stone, wuv(box(1.3, 1.4, 0.42), 0.5), 1.0, 1.7, -1.2);            // hood over the back of the hearth
+    add(mats.stone, wuv(box(1.0, 5.2, 0.8), 0.5), 1.0, 2.6, -1.78);             // chimney behind the awning line
+    add(mats.stone, wuv(box(1.16, 0.14, 0.96), 0.5), 1.0, 5.25, -1.78);
+    const [fx, fz] = L(1.0, -0.5); glows.push({ p: [fx, y + 1.25, fz], c: '#ff6a1a', s: 2.2 });
+    for (let k = 0; k < 4; k++) { const [qx, qz] = L(0.55 + k * 0.3, -0.45 + (k % 2) * 0.2); addFlame([qx, y + 1.06, qz], 0.22 + (k % 2) * 0.08, 0.1, 0.8); }
+    addEmbers([fx, y + 1.15, fz], { r: 0.4, h: 1.6, n: 12, sz: 0.03, sp: 0.6 });
     const anv = [box(0.7, 0.22, 0.28), box(0.3, 0.3, 0.2), box(0.5, 0.12, 0.36)];
     add(mats.iron, anv[0], -0.7, 0.95, 0.2); add(mats.iron, anv[1], -0.7, 0.7, 0.2); add(mats.iron, anv[2], -0.7, 0.5, 0.2);
     add(mats.wood, cylUV(cyl(0.3, 0.34, 0.45, 12), 0.7, true), -0.7, 0.22, 0.2);
-    const fl = new THREE.PointLight('#ff7a2a', 6, 9, 2); fl.position.set(fx, y + 1.6, fz); group.add(fl);
-    animated.push({ update() { fl.intensity = 5 + Math.sin(TIME.value * 13) * 0.6 + Math.sin(TIME.value * 7.3) * 0.8; } });
+    const fl = new THREE.PointLight('#ff7a2a', 5, 9, 2); fl.position.set(fx, y + 1.6, fz); group.add(fl);
+    animated.push({ update() { fl.intensity = 4.4 + Math.sin(TIME.value * 13) * 0.5 + Math.sin(TIME.value * 7.3) * 0.7; } });
   } else if (s.role === 'weaponShop' || s.role === 'beginnerShop') {
-    // weapon rack with real weapons from the shop list (merged into batches)
-    add(mats.timber, grainUV(box(2.4, 0.12, 0.12), 0.7), 0, 1.7, -0.9);
-    add(mats.timber, grainUV(box(2.4, 0.12, 0.12), 0.7), 0, 0.5, -0.9);
+    // weapon rack against the back wall with real weapons from the shop list (merged into batches)
+    for (const ry of [1.7, 0.5]) add(mats.timber, grainUV(box(2.4, 0.12, 0.12), 0.7), 0, ry, -1.1);
+    for (const sx2 of [-1.25, 1.25]) add(mats.timber, grainUV(box(0.1, 1.5, 0.1), 0.7), sx2, 0.95, -1.1);
     const ids = (G?.data?.SHOPS?.[s.role === 'weaponShop' ? 'weapons' : 'beginner'] || []).filter(id => G.data.ITEMS[id]?.kind === 'weapon').slice(0, 5);
     const defs = ids.length ? ids.map(id => G.data.ITEMS[id]) : ['sword', 'axe', 'greatsword', 'dagger'].map((t, i) => ({ id: 'rack' + i, type: t, rarity: s.role === 'weaponShop' ? 'rare' : 'common' }));
     defs.forEach((d, i) => {
       const w = buildWeapon(d); const lx = -0.95 + i * (1.9 / Math.max(1, defs.length - 1));
-      const wl = L(lx, -0.82); w.group.position.set(wl[0], y + (d.type === 'spear' ? 0.25 : d.type === 'dagger' ? 1.0 : 0.62), wl[1]);
+      const wl = L(lx, -0.98); w.group.position.set(wl[0], y + (d.type === 'spear' ? 0.25 : d.type === 'dagger' ? 1.0 : 0.62), wl[1]);
       w.group.rotation.set(0, face + 0.15, 0); w.group.scale.setScalar(d.type === 'spear' ? 0.9 : 1);
       group.add(w.group); w.group.updateMatrixWorld(true);
       w.group.traverse(o => { if (o.isMesh) { o.matrixAutoUpdate = false; } });
       world._disposables.push(w);
     });
-    // crates & barrels for the outfitter
-    if (s.role === 'beginnerShop') { add(mats.planks || mats.wood, wuv(box(0.7, 0.7, 0.7), 0.9), -2.4, 0.35, 0.5, 0.3); add(mats.planks || mats.wood, cylUV(cyl(0.35, 0.35, 0.9, 16), 2.5 / Math.PI / 0.7, true), -2.3, 0.45, -0.5); }
+    if (s.role === 'beginnerShop') { add(pm, wuv(box(0.7, 0.7, 0.7), 0.9), -2.4, 0.35, 0.5, 0.3); const [bx, bz] = L(-2.35, -0.5); barrel(B, mats, bx, heightAt(bx, bz), bz, rng(5)); }
   } else if (s.role === 'armorShop') {
-    // two armour stands (torso + pauldrons) + shields on the back wall
+    // two mannequins (cross foot, post, cuirass, pauldrons, helm, tabard) + shields hung on the back wall
     for (const lx of [-1.0, 0.8]) {
-      add(mats.timber, grainUV(box(0.08, 1.6, 0.08), 0.7), lx, 0.8, -0.7);
-      add(mats.iron, new THREE.SphereGeometry(0.32, 12, 10).scale(1, 1.35, 0.7), lx, 1.45, -0.7);
-      add(mats.iron, new THREE.SphereGeometry(0.16, 10, 8), lx - 0.32, 1.78, -0.7); add(mats.iron, new THREE.SphereGeometry(0.16, 10, 8), lx + 0.32, 1.78, -0.7);
-      add(mats.cloth, setColor(cyl(0.3, 0.38, 0.5, 12), '#1f3f6a'), lx, 0.95, -0.7);
+      for (const r2 of [0, Math.PI / 2]) add(mats.timber, grainUV(box(0.55, 0.06, 0.08), 0.7), lx, 0.03, -0.55, r2);
+      add(mats.timber, grainUV(box(0.07, 1.2, 0.07), 0.7), lx, 0.6, -0.55);
+      add(mats.iron, lathe([[0.0, 0], [0.21, 0], [0.25, 0.14], [0.28, 0.38], [0.26, 0.52], [0.15, 0.6], [0.07, 0.63], [0, 0.63]], 10).scale(1, 1, 0.68), lx, 1.12, -0.55);
+      for (const sx2 of [-1, 1]) add(mats.iron, new THREE.SphereGeometry(0.13, 8, 4, 0, Math.PI * 2, 0, Math.PI / 2).scale(1.15, 0.7, 1), lx + sx2 * 0.27, 1.64, -0.55, sx2 * 0.0);
+      add(mats.timber, grainUV(box(0.06, 0.12, 0.06), 0.7), lx, 1.79, -0.55);
+      add(mats.iron, new THREE.SphereGeometry(0.135, 10, 6).scale(1, 1.15, 1.08), lx, 1.98, -0.55);
+      add(mats.cloth, setColor(cyl(0.26, 0.32, 0.5, 12, true), '#1f3f6a'), lx, 0.95, -0.55);
     }
-    for (const lx of [-1.4, 0, 1.4]) { const sh = cyl(0.42, 0.42, 0.06, 16); sh.rotateX(Math.PI / 2); add(mats.planks || mats.wood, setColor(wuv(sh, 0.9), lx === 0 ? '#c8a060' : '#7a2a24'), lx, 2.25, -1.1); add(mats.gold, new THREE.SphereGeometry(0.1, 8, 6), lx, 2.25, -1.06); }
+    for (const lx of [-1.4, 0, 1.4]) { const sh = cyl(0.42, 0.42, 0.06, 16); sh.rotateX(Math.PI / 2); add(mats.planks || mats.wood, setColor(wuv(sh, 0.9), lx === 0 ? '#c8a060' : '#7a2a24'), lx, 2.0, ZB + 0.06); add(mats.gold, new THREE.SphereGeometry(0.1, 8, 6), lx, 2.0, ZB + 0.1); }
   }
-  // NPC behind the counter
+  // NPC behind the counter (no floating name label: the painted board names the shop)
   const npc = buildNPC(s.role);
   const [nx, nz] = L(0, 0.15); npc.root.position.set(nx, y, nz); npc.root.rotation.y = face; group.add(npc.root);
   const [ix, iz] = L(0, 2.3);
   world.npcs.push({ id: s.role, role: s.role, name: s.npc, shop: s.name, pos: new V3(nx, y + 1.6, nz), obj: npc.root, interactPos: new V3(ix, y, iz), model: npc });
-  const lab = sprite(s.npc, s.name, '#ffe2a8', 0.3); lab.position.set(nx, y + 2.35, nz); group.add(lab);
+}
+
+// =====================================================================================================
+// [polish] Helper 1 — hub architecture & props: carved rune decals, flames + embers (ONE draw call each for the
+// whole hub), Barter Stone, Rift Gate ring + merged pad visuals, braziers. Static parts go into the area Batch.
+// =====================================================================================================
+const FX = { on: false, flames: [], embers: [] };
+function fxReset(on) { FX.on = on; FX.flames = []; FX.embers = []; }
+function addFlame(p, h = 0.3, w = 0.16, k = 1) { FX.flames.push({ p, h, w, k }); }
+function addEmbers(p, o = {}) { FX.embers.push({ p, r: o.r ?? 0.08, h: o.h ?? 1.2, n: o.n ?? 6, col: o.col || '#ffa040', sz: o.sz ?? 0.03, sp: o.sp ?? 0.45, grp: o.grp ?? 0 }); }
+const FX_ON = { value: [1, 1, 1, 1, 1, 1, 1, 1] };   // per-group on/off (0 = fires, 1..5 = Rift Gate pads)
+// camera-facing (around Y) procedural flame tongues, additive, flicker in the shader
+function flameMesh(list) {
+  const n = list.length, pos = new Float32Array(n * 12), crn = new Float32Array(n * 8), sd = new Float32Array(n * 8), idx = [], r = rng(99);
+  const C = [[-1, 0], [1, 0], [1, 1], [-1, 1]];
+  list.forEach((f, i) => {
+    const s = r() * 100;
+    for (let k = 0; k < 4; k++) { const j = i * 4 + k; pos.set(f.p, j * 3); crn[j * 2] = C[k][0] * f.w; crn[j * 2 + 1] = C[k][1] * f.h; sd[j * 2] = s; sd[j * 2 + 1] = f.k; }
+    const b = i * 4; idx.push(b, b + 1, b + 2, b, b + 2, b + 3);
+  });
+  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(pos, 3)); g.setAttribute('crn', new THREE.BufferAttribute(crn, 2)); g.setAttribute('sd', new THREE.BufferAttribute(sd, 2)); g.setIndex(idx);
+  const mat = new THREE.ShaderMaterial({ uniforms: { time: TIME }, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide,
+    vertexShader: `attribute vec2 crn; attribute vec2 sd; uniform float time; varying vec2 vUv; varying float vS, vK;
+void main(){ vec4 b = modelMatrix*vec4(position,1.0); vec3 tc = cameraPosition - b.xyz; vec3 rt = normalize(vec3(tc.z, 0.0, -tc.x) + vec3(1e-4, 0.0, 0.0));
+ float fl = 1.0 + 0.12*sin(time*11.0 + sd.x) + 0.07*sin(time*23.0 + sd.x*1.7);
+ vec3 p = b.xyz + rt*crn.x + vec3(0.0, crn.y*fl, 0.0);
+ vUv = vec2(crn.x > 0.0 ? 1.0 : 0.0, crn.y > 0.0 ? 1.0 : 0.0); vS = sd.x; vK = sd.y;
+ gl_Position = projectionMatrix*viewMatrix*vec4(p,1.0); }`,
+    fragmentShader: `uniform float time; varying vec2 vUv; varying float vS, vK;
+void main(){ float y = vUv.y; float x = vUv.x*2.0-1.0;
+ x += sin(y*7.0 - time*8.0 + vS)*0.14*y + sin(y*13.0 - time*13.0 + vS*2.3)*0.05*y;
+ float wd = mix(0.8, 0.02, pow(y, 0.75)) * (0.92 + 0.08*sin(time*17.0 + vS));
+ float body = smoothstep(wd, wd*0.3, abs(x)) * smoothstep(0.0, 0.14, y);
+ float core = smoothstep(wd*0.6, 0.0, abs(x)) * (1.0 - smoothstep(0.1, 0.5, y));
+ vec3 c = mix(vec3(0.9,0.22,0.03), vec3(1.0,0.58,0.16), body) + vec3(1.0,0.82,0.5)*core*0.7;
+ float a = body * (1.0 - y*0.4) * (0.88 + 0.12*sin(time*29.0 + vS*3.1));
+ gl_FragColor = vec4(c * a * vK * 0.85, 1.0); }` });
+  areaMats.push(mat);
+  const m = new THREE.Mesh(g, mat); m.frustumCulled = false; m.renderOrder = 12; shadowHint(m, false, false); return m;
+}
+// rising embers / motes for every fire + the pad columns (GPU-animated, one Points draw)
+function emberPoints(list) {
+  let n = 0; for (const e of list) n += e.n;
+  const pos = new Float32Array(n * 3), prm = new Float32Array(n * 4), col = new Float32Array(n * 3), sz = new Float32Array(n * 2), r = rng(7);
+  let j = 0; const c = new THREE.Color();
+  for (const e of list) { c.set(e.col); for (let k = 0; k < e.n; k++, j++) { pos.set(e.p, j * 3); prm.set([r(), e.r, e.h, e.sp], j * 4); col.set([c.r, c.g, c.b], j * 3); sz[j * 2] = e.sz * (0.7 + r() * 0.6); sz[j * 2 + 1] = e.grp; } }
+  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(pos, 3)); g.setAttribute('prm', new THREE.BufferAttribute(prm, 4)); g.setAttribute('color', new THREE.BufferAttribute(col, 3)); g.setAttribute('sz', new THREE.BufferAttribute(sz, 2));
+  const mat = new THREE.ShaderMaterial({ uniforms: { time: TIME, on: FX_ON }, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+    vertexShader: `attribute vec4 prm; attribute vec3 color; attribute vec2 sz; uniform float time; uniform float on[8]; varying vec3 vC; varying float vA;
+float h1(float x){ return fract(sin(x*127.1)*43758.5453); }
+void main(){ float u = time*prm.w/prm.z + prm.x*7.0; float t = fract(u); float cy = floor(u) + prm.x*31.0;
+ float a = h1(cy)*6.2831, rr = prm.y*sqrt(h1(cy+3.7));
+ vec3 p = position + vec3(cos(a)*rr, t*prm.z, sin(a)*rr) + vec3(sin(time*1.3 + cy), 0.0, cos(time*1.1 + cy*1.7))*0.12*t;
+ vec4 mv = modelViewMatrix*vec4(p,1.0); gl_Position = projectionMatrix*mv;
+ float o = on[int(sz.y + 0.5)];
+ vA = smoothstep(0.0, 0.08, t) * (1.0 - t) * o; vC = color;
+ gl_PointSize = o * sz.x * (1.0 - 0.45*t) * 700.0 / max(0.3, -mv.z); }`,
+    fragmentShader: `varying vec3 vC; varying float vA; void main(){ float d = length(gl_PointCoord - 0.5); float a = smoothstep(0.5, 0.05, d) * vA; if (a < 0.01) discard; gl_FragColor = vec4(vC * a * 1.2, 1.0); }` });
+  areaMats.push(mat);
+  const p = new THREE.Points(g, mat); p.frustumCulled = false; p.renderOrder = 12; shadowHint(p, false, false); return p;
+}
+function buildFX(group) {
+  if (FX.flames.length) group.add(flameMesh(FX.flames));
+  if (FX.embers.length) group.add(emberPoints(FX.embers));
+  fxReset(false);
+}
+// --- carved rune atlas (4 x 4 original glyphs, cell 0 = trade sigil): albedo (alpha-cut channel), normal (bevelled
+// groove from a height field), emissive (glowing core). Built once on a canvas, cached for the session.
+let _runeAtlas = null;
+function runeAtlas() {
+  if (_runeAtlas) return _runeAtlas;
+  const S = 512, C = 128, r = rng(4242), glyphs = [];
+  for (let gi = 0; gi < 16; gi++) {
+    const st = [];
+    if (gi === 0) {   // sigil: ring + crossed staves + two hooks (the "bargain" mark)
+      const ring = []; for (let k = 0; k <= 24; k++) { const a = k / 24 * Math.PI * 2; ring.push([0.5 + Math.cos(a) * 0.33, 0.5 + Math.sin(a) * 0.33]); } st.push(ring);
+      st.push([[0.5, 0.1], [0.5, 0.9]]); st.push([[0.26, 0.3], [0.74, 0.7]]); st.push([[0.74, 0.3], [0.26, 0.7]]);
+      st.push([[0.5, 0.1], [0.38, 0.2]]); st.push([[0.5, 0.9], [0.62, 0.8]]);
+    } else {
+      const x0 = 0.5 + (r() < 0.3 ? (r() - 0.5) * 0.2 : 0); st.push([[x0, 0.12], [x0, 0.88]]);   // stave
+      const nb = 2 + Math.floor(r() * 2);
+      for (let b = 0; b < nb; b++) {
+        const y = 0.18 + r() * 0.55, dir = r() < 0.5 ? -1 : 1, kind = r();
+        if (kind < 0.4) st.push([[x0, y], [x0 + dir * 0.3, y + 0.2]]);
+        else if (kind < 0.7) st.push([[x0, y], [x0 + dir * 0.3, y + 0.14], [x0, y + 0.28]]);
+        else st.push([[x0 - 0.28, y], [x0 + 0.28, y + 0.22]]);
+      }
+      if (r() < 0.3) st.push([[x0 - 0.22, 0.88], [x0 + 0.22, 0.88]]);
+    }
+    glyphs.push(st);
+  }
+  const layer = (lw, blur) => {
+    const c = document.createElement('canvas'); c.width = c.height = S; const g = c.getContext('2d');
+    g.fillStyle = '#000'; g.fillRect(0, 0, S, S); if (blur) g.filter = `blur(${blur}px)`;
+    g.lineCap = 'round'; g.lineJoin = 'round'; g.lineWidth = lw; g.strokeStyle = '#fff';
+    glyphs.forEach((st, gi) => { const ox = (gi % 4) * C, oy = Math.floor(gi / 4) * C;
+      for (const s of st) { g.beginPath(); s.forEach(([u, v], k) => k ? g.lineTo(ox + u * C, oy + v * C) : g.moveTo(ox + u * C, oy + v * C)); g.stroke(); } });
+    return g.getImageData(0, 0, S, S).data;
+  };
+  const outer = layer(17, 2), inner = layer(7, 1), glow = layer(10, 3);
+  const H = new Float32Array(S * S); for (let i = 0; i < S * S; i++) H[i] = -(0.65 * outer[i * 4] + 0.35 * inner[i * 4]) / 255;
+  const mk = (fill, srgb) => canvasTexture(S, S, (g) => { const im = g.createImageData(S, S); fill(im.data); g.putImageData(im, 0, 0); }, srgb);
+  const albedo = mk((d) => { for (let i = 0; i < S * S; i++) { const o = outer[i * 4] / 255, n = inner[i * 4] / 255, k = 1 - n;
+    d[i * 4] = 40 + 62 * k; d[i * 4 + 1] = 34 + 56 * k; d[i * 4 + 2] = 30 + 48 * k; d[i * 4 + 3] = o > 0.3 ? 255 : 0; } }, true);
+  const normal = mk((d) => { for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
+    const i = y * S + x, xl = Math.max(0, x - 1), xr = Math.min(S - 1, x + 1), yu = Math.max(0, y - 1), yd = Math.min(S - 1, y + 1);
+    const du = (H[y * S + xr] - H[y * S + xl]) * 3.0, dv = (H[yu * S + x] - H[yd * S + x]) * 3.0, L = Math.hypot(du, dv, 1);
+    d[i * 4] = (-du / L * 0.5 + 0.5) * 255; d[i * 4 + 1] = (-dv / L * 0.5 + 0.5) * 255; d[i * 4 + 2] = (1 / L * 0.5 + 0.5) * 255; d[i * 4 + 3] = 255; } }, false);
+  const emissive = mk((d) => { for (let i = 0; i < S * S; i++) { const n = inner[i * 4] / 255, gl = glow[i * 4] / 255;
+    d[i * 4] = Math.min(255, 255 * (n * 1.0 + gl * 0.55)); d[i * 4 + 1] = Math.min(255, 255 * (n * 0.72 + gl * 0.25)); d[i * 4 + 2] = Math.min(255, 255 * (n * 0.4 + gl * 0.05)); d[i * 4 + 3] = 255; } }, true);
+  for (const t of [albedo, normal, emissive]) { t.minFilter = THREE.LinearMipmapLinearFilter; t.generateMipmaps = true; }
+  _runeAtlas = { albedo, normal, emissive };
+  return _runeAtlas;
+}
+function runeDecalMat() {
+  const A = runeAtlas();
+  const p = { map: A.albedo, emissiveMap: A.emissive, emissive: '#ffffff', emissiveIntensity: 1.15, alphaTest: 0.5, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 };
+  const m = isFast() ? M('MeshLambertMaterial', p) : M('MeshStandardMaterial', { ...p, normalMap: A.normal, normalScale: new THREE.Vector2(1.4, 1.4), roughness: 0.9, metalness: 0 });
+  m.userData.noShadow = true; return m;
+}
+// one glyph quad (faces +z, upright = +y) mapped to atlas cell 0..15
+function decalQuad(cell, size) {
+  const g = new THREE.PlaneGeometry(size, size), uv = g.attributes.uv, u0 = (cell % 4) / 4, v0 = 1 - (Math.floor(cell / 4) + 1) / 4;
+  for (let i = 0; i < uv.count; i++) uv.setXY(i, u0 + uv.getX(i) * 0.25, v0 + uv.getY(i) * 0.25);
+  return g;
+}
+const flatGeo = (g) => { const o = g.toNonIndexed(); o.computeVertexNormals(); g.dispose(); return o; };
+// --- Barter Stone: dressed monolith on a two-tier octagonal plinth; two columns of carved glowing runes + sigil on both faces
+function barterStone(B, mats, glows) {
+  const w = 1.15, h = 2.4, d = 0.74, ROT = 0.4, Y0 = 0.56, n = makeNoise(41);
+  const kx = (t) => 1 - 0.16 * t, kz = (t) => 1 - 0.1 * t;
+  const g = new THREE.BoxGeometry(w, h, d, 6, 14, 4); g.translate(0, h / 2, 0);
+  const P = g.attributes.position, cr = 0.075;
+  for (let i = 0; i < P.count; i++) {
+    let x = P.getX(i), y = P.getY(i), z = P.getZ(i); const t = y / h;
+    const ex = Math.abs(x) - (w / 2 - cr), ez = Math.abs(z) - (d / 2 - cr);
+    if (ex > 0 && ez > 0) { x -= Math.sign(x) * ex * 0.5; z -= Math.sign(z) * ez * 0.5; }   // chamfered arrises
+    const fx = Math.pow(Math.abs(x) / (w / 2), 4), fz = Math.pow(Math.abs(z) / (d / 2), 4);
+    x += Math.sign(x) * fx * (n(y * 1.7, z * 2.3 + 5) * 0.045 + n(y * 6, z * 6) * 0.012);   // hewn sides
+    z += Math.sign(z) * fz * n(x * 1.3 + 2, y * 1.1) * 0.01;                                  // dressed faces stay flat
+    if (y > h - 0.001) { y -= 0.04 + 0.16 * Math.max(0, n(x * 2.6 + 1, z * 3.1)); x *= 0.94; z *= 0.92; }   // broken crown
+    if (y < 0.001) { x *= 1.03; z *= 1.03; }
+    P.setXYZ(i, x * kx(t), y, z * kz(t));
+  }
+  g.computeVertexNormals(); wuv(g, 0.42);
+  { const col = new Float32Array(P.count * 3); for (let i = 0; i < P.count; i++) { const x = P.getX(i), y = P.getY(i), z = P.getZ(i);
+      const k = lerp(0.48, 1, smooth(0, 0.7, y)) * (0.9 + 0.12 * n(x * 3 + 1, y * 2.2 + z)) * (y > h - 0.3 ? 0.9 : 1); col[i * 3] = k; col[i * 3 + 1] = k * 0.97; col[i * 3 + 2] = k * 0.93; }
+    g.setAttribute('color', new THREE.BufferAttribute(col, 3)); }
+  T(g, [0, 0, 0], [0, ROT, 0]); T(g, [0, Y0, 0]); B.add(mats.rock, g);
+  // carved runes (two columns where the old orange bars were) + the trade sigil, on the front and the back face
+  const dec = (cell, lx, ly, size, back) => {
+    const t = ly / h, q = decalQuad(cell, size), zf = (d / 2) * kz(t) + 0.003;
+    if (back) T(q, [0, 0, 0], [0, Math.PI, 0]);
+    T(q, [0, 0, 0], [back ? 0.0154 : -0.0154, 0, 0]);
+    T(q, [lx * kx(t) * (back ? -1 : 1), ly, back ? -zf : zf]);
+    T(q, [0, 0, 0], [0, ROT, 0]); T(q, [0, Y0, 0]); B.add(mats.runeDecal, q);
+  };
+  for (const back of [false, true]) {
+    for (const side of [-1, 1]) for (let k = 0; k < 5; k++) dec(1 + ((k * 4 + (side > 0 ? 3 : 0) + (back ? 7 : 0)) % 15), side * 0.25, 0.62 + k * 0.255, 0.21, back);
+    dec(0, 0, 1.98, 0.36, back);
+  }
+  const cs = Math.cos(ROT), sn = Math.sin(ROT);
+  for (const s of [-1, 1]) { const lx = s * 0.25, lz = 0.42; glows.push({ p: [lx * cs + lz * sn, Y0 + 1.2, -lx * sn + lz * cs], c: '#ff8a3a', s: 0.9 }); addEmbers([lx * cs + lz * sn, Y0 + 0.7, -lx * sn + lz * cs], { r: 0.06, h: 1.9, n: 4, sz: 0.022, sp: 0.22, col: '#ff9a4a' }); }
+  // plinth: two octagonal tiers of dressed blocks, darker (baked AO) at the foot
+  const t1 = flatGeo(cylUV(cyl(1.42, 1.52, 0.42, 8), 0.5)); setColor(t1, '#d2c8b8', 0.4); B.add(mats.stone, T(t1, [0, 0.11, 0], [0, ROT + Math.PI / 8, 0]));
+  const t2 = flatGeo(cylUV(cyl(0.98, 1.06, 0.3, 8), 0.5)); setColor(t2, '#c8bead', 0.3); B.add(mats.stone, T(t2, [0, 0.47, 0], [0, ROT, 0]));
+  aoStamp(0, 0, 2.0, 0.45);
+}
+// --- Rift Gate surface: spiral vortex with a deep core and a hot rim (hub only)
+function riftSurfaceMat(c1, c2) {
+  const m = new THREE.ShaderMaterial({ uniforms: { time: TIME, a: { value: new THREE.Color(c1) }, b: { value: new THREE.Color(c2) } }, transparent: true, depthWrite: false, side: THREE.DoubleSide,
+    vertexShader: `varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix*modelViewMatrix*vec4(position,1.0); }`,
+    fragmentShader: `uniform float time; uniform vec3 a, b; varying vec2 vUv;
+void main(){ vec2 p = vUv*2.0-1.0; float r = length(p); if (r > 1.0) discard; float ang = atan(p.y, p.x);
+  float tw = ang + r*4.2 - time*0.7; float s = sin(tw*5.0 + sin(r*9.0 - time*1.3)*0.8)*0.5+0.5; float s2 = sin(ang*9.0 - r*20.0 + time*2.4)*0.5+0.5;
+  float s3 = sin(tw*2.0 - r*3.0 + time*0.5)*0.5+0.5;
+  float arms = smoothstep(0.25, 1.0, s) * (0.6 + 0.4*s3);
+  vec3 c = mix(a*0.3, a*0.92, 0.18 + arms*0.6 + s2*0.14) * (0.55 + 0.45*r) + b*pow(r, 6.0)*0.8 + b*smoothstep(0.3, 0.0, r)*0.18;
+  c *= 0.86 + 0.14*sin(time*1.7 + r*6.0);
+  gl_FragColor = vec4(c, smoothstep(1.0, 0.9, r) * (0.93 + 0.07*arms)); }` });   // nearly opaque: a vortex, not a window
+  areaMats.push(m); return m;
+}
+// --- merged Rift Gate pad visuals: 5 spinning rune rings (1 draw) + 5 soft light columns (1 draw); per-pad lock via FX_ON
+function padVisuals(group, pads) {
+  const ringG = [], colG = [];
+  pads.forEach((p, i) => {
+    const c = new THREE.Color(p.col);
+    const rg = new THREE.CircleGeometry(p.r, 40).rotateX(-Math.PI / 2); rg.translate(p.x, p.y, p.z);
+    const cg = new THREE.CylinderGeometry(p.r * 0.86, p.r * 0.92, 2.7, 24, 1, true); cg.translate(p.x, p.y + 1.35, p.z);
+    for (const gg of [rg, cg]) { const k = gg.attributes.position.count; const cc = new Float32Array(k * 3), id = new Float32Array(k), ce = new Float32Array(k * 3);
+      for (let q = 0; q < k; q++) { cc.set([c.r, c.g, c.b], q * 3); id[q] = p.grp; ce.set([p.x, p.y, p.z], q * 3); }
+      gg.setAttribute('color', new THREE.BufferAttribute(cc, 3)); gg.setAttribute('aId', new THREE.BufferAttribute(id, 1)); gg.setAttribute('aC', new THREE.BufferAttribute(ce, 3)); }
+    ringG.push({ geo: rg }); colG.push({ geo: cg });
+  });
+  const merge = (list) => { const g = mergeParts(list, { colors: false }); return g; };
+  const keep = (g, src) => { for (const nm of ['color', 'aId', 'aC']) { const arr = []; src.forEach(s => arr.push(...s.geo.attributes[nm].array)); g.setAttribute(nm, new THREE.BufferAttribute(new Float32Array(arr), nm === 'aId' ? 1 : 3)); } return g; };
+  const rgM = keep(merge(ringG), ringG), cgM = keep(merge(colG), colG);
+  const ringMat = new THREE.ShaderMaterial({ uniforms: { time: TIME, on: FX_ON, map: { value: runeCircleTexture() } }, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+    vertexShader: `attribute vec3 color; attribute float aId; attribute vec3 aC; uniform float time; uniform float on[8]; varying vec2 vUv; varying vec3 vCol; varying float vOn;
+void main(){ vUv = uv; vCol = color; vOn = on[int(aId + 0.5)]; vec3 p = position - aC; float an = time*0.25 + aId; float c = cos(an), s = sin(an);
+ p.xz = mat2(c, -s, s, c) * p.xz; p += aC; gl_Position = projectionMatrix*modelViewMatrix*vec4(p,1.0); }`,
+    fragmentShader: `uniform sampler2D map; varying vec2 vUv; varying vec3 vCol; varying float vOn; void main(){ float a = texture2D(map, vUv).a; vec3 c = mix(vec3(0.16,0.17,0.2), vCol, vOn); gl_FragColor = vec4(c * a * (0.5 + 0.4*vOn), 1.0); }` });
+  const colMat = new THREE.ShaderMaterial({ uniforms: { time: TIME, on: FX_ON }, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide,
+    vertexShader: `attribute vec3 color; attribute float aId; uniform float on[8]; varying vec2 vUv; varying vec3 vCol; varying float vOn, vF;
+void main(){ vUv = uv; vCol = color; vOn = on[int(aId + 0.5)]; vec4 wp = modelMatrix*vec4(position,1.0); vec3 nn = normalize(mat3(modelMatrix)*normal); vF = abs(dot(nn, normalize(cameraPosition - wp.xyz)));
+ gl_Position = projectionMatrix*viewMatrix*wp; }`,
+    fragmentShader: `uniform float time; varying vec2 vUv; varying vec3 vCol; varying float vOn, vF;
+void main(){ if (vOn < 0.5) discard; float y = vUv.y; float core = pow(vF, 2.2);
+ float st = 0.62 + 0.38*sin(vUv.x*31.4 + y*5.0 - time*1.7)*sin(vUv.x*18.8 - y*3.0 + time*1.1);
+ float a = pow(1.0 - y, 1.7) * smoothstep(0.0, 0.08, y) * core * st * (0.8 + 0.2*sin(y*14.0 - time*3.0));
+ gl_FragColor = vec4(vCol * a * 0.5, 1.0); }` });
+  areaMats.push(ringMat, colMat);
+  const rings = new THREE.Mesh(rgM, ringMat); rings.renderOrder = 12; rings.frustumCulled = false; shadowHint(rings, false, false); group.add(rings);
+  const cols = new THREE.Mesh(cgM, colMat); cols.renderOrder = 13; cols.frustumCulled = false; shadowHint(cols, false, false); group.add(cols);
+}
+// --- floor names engraved into the vertical riser of the dais' top step (one atlas, one draw; dimmed when locked)
+function riserLabels(group, x, yc, z, R, list) {
+  const rowH = 128, tex = canvasTexture(1024, rowH * list.length, (g, w) => {
+    list.forEach((l, i) => { const cy = i * rowH + rowH / 2 + 4; g.save(); g.font = 'bold 76px Georgia, serif'; const tw = g.measureText(l.text).width, sc = Math.min(1, (w - 40) / tw);
+      g.translate(w / 2, cy); g.scale(sc, 1); g.textAlign = 'center'; g.textBaseline = 'middle';
+      g.lineJoin = 'round'; g.strokeStyle = 'rgba(18,12,8,0.92)'; g.lineWidth = 14; g.strokeText(l.text, 0, 0);   // carved channel
+      g.shadowColor = l.col; g.shadowBlur = 14; g.fillStyle = l.col; g.fillText(l.text, 0, 0);
+      g.shadowBlur = 0; g.fillStyle = 'rgba(255,248,230,0.55)'; g.fillText(l.text, 0, 0); g.restore(); });
+  });
+  const parts = [], L = 2.3, H = 0.24;
+  list.forEach((l, i) => {
+    const th = L / R, g = new THREE.CylinderGeometry(R, R, H, 14, 1, true, l.a - th / 2, th); g.translate(x, yc, z);
+    const uv = g.attributes.uv; for (let q = 0; q < uv.count; q++) uv.setY(q, 1 - (i + 1 - uv.getY(q)) / list.length);
+    parts.push({ geo: g, color: '#ffffff' });
+  });
+  const geo = mergeParts(parts, { colors: true });
+  const mat = M('MeshBasicMaterial', { map: tex, transparent: true, vertexColors: true, depthWrite: false, toneMapped: false, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 });
+  mat.userData.noShadow = true;
+  const m = new THREE.Mesh(geo, mat); m.renderOrder = 4; shadowHint(m, false, false); group.add(m);
+  const per = geo.attributes.position.count / list.length;
+  return (i, locked) => { const C = geo.attributes.color, k = locked ? 0.3 : 1; for (let q = i * per; q < (i + 1) * per; q++) C.setXYZ(q, k, k, k); C.needsUpdate = true; };
+}
+// brazier: iron bowl with glowing coals and live flames; legs = tripod on the ground, or a short pedestal on a pillar top
+function brazier(B, mats, x, y, z, glows, legs = true) {
+  if (legs) for (let k = 0; k < 3; k++) { const a = k / 3 * Math.PI * 2 + 0.3, lg = cyl(0.025, 0.035, 1.0, 6); T(lg, [0, 0, 0], [0.22 * Math.cos(a), 0, -0.22 * Math.sin(a)]); T(lg, [x + Math.sin(a) * 0.17, y + 0.47, z + Math.cos(a) * 0.17]); B.add(mats.iron, lg, '#3a3a3e'); }
+  else B.add(mats.iron, T(lathe([[0.2, 0], [0.22, 0.05], [0.1, 0.1], [0.07, 0.3], [0.14, 0.36], [0, 0.36]], 10), [x, y, z]), '#3a3a3e');
+  const by = y + (legs ? 0.92 : 0.36);
+  B.add(mats.iron, T(lathe([[0.0, 0], [0.18, 0.01], [0.33, 0.1], [0.43, 0.26], [0.47, 0.3], [0.44, 0.31], [0.38, 0.22], [0.0, 0.16]], 14), [x, by, z]), '#45403c');
+  B.add(mats.rune, T(new THREE.SphereGeometry(0.36, 12, 6, 0, Math.PI * 2, 0, Math.PI / 2), [x, by + 0.17, z], [0, 0, 0], [1, 0.3, 1]));
+  for (let k = 0; k < 3; k++) { const a = k / 3 * Math.PI * 2; addFlame([x + Math.sin(a) * 0.12, by + 0.2, z + Math.cos(a) * 0.12], 0.42 + k * 0.06, 0.15, 0.9); }
+  addFlame([x, by + 0.22, z], 0.6, 0.2, 1.0);
+  addEmbers([x, by + 0.45, z], { r: 0.2, h: 1.8, n: 10, sz: 0.03, sp: 0.55 });
+  glows.push({ p: [x, by + 0.55, z], c: '#ff8a3a', s: 1.7 });
 }
 
 // ----------------------------------------------------------------------------------- FLOORS (shared layout)
@@ -1621,7 +2000,7 @@ BUILDERS.floor1 = {
     // ---------- trees: broadleaf oaks + tall pines (atlas cards, wind)
     const inside = (x, z) => Math.hypot(x, (z + 3) * 0.92) < 92;
     const oaks = scatter(140, 5, (r) => { const x = (r() - 0.5) * 200, z = (r() - 0.5) * 200; if (!inside(x, z) || occupied(x, z)) return null; return { x, y: heightAt(x, z) - 0.15, z, s: 0.85 + r() * 0.55, ry: r() * 6 }; });
-    const pines = scatter(115, 6, (r) => { const x = (r() - 0.5) * 230, z = (r() - 0.5) * 230; if (occupied(x, z)) return null; return { x, y: heightAt(x, z) - 0.2, z, s: 0.85 + r() * 0.7, ry: r() * 6 }; });
+    const pines = scatter(115, 6, (r) => { const x = (r() - 0.5) * 230, z = (r() - 0.5) * 230; if (occupied(x, z, 2.5)) return null;   /* [polish] low pine boughs hung across the path at head height */ return { x, y: heightAt(x, z) - 0.2, z, s: 0.85 + r() * 0.7, ry: r() * 6 }; });
     const veg = vegMaterial();
     const oak = oakGeo(12, { H: 9, cards: 64, cardScale: 0.88 }), pine = pineGeo(13, { H: 14, leafCol: '#e4ecd8' });
     areaGeos.push(oak, pine);
@@ -1638,7 +2017,7 @@ BUILDERS.floor1 = {
     const fern = fernGeo2(4); areaGeos.push(fern);
     const ferns = scatter(520, 8, (r) => { const x = (r() - 0.5) * 190, z = (r() - 0.5) * 190; if (!inside(x, z) || pathDist(x, z) < 2.8 || Math.hypot(x - ARENA.x, z - ARENA.z) < ARENA.r + 1 || Math.hypot(x, z - PORTAL_NZ) < 5) return null; return { x, y: heightAt(x, z) - 0.03, z, s: 0.7 + r() * 0.8, ry: r() * 6 }; });
     instancedChunks(group, fern, veg, ferns, { cell: 64, maxDist: 55, colorFn: tint }).forEach(m => shadowHint(m, false, true));
-    grassField(group, { count: 6200, tile: 46, fade: 22, tint: '#f0f4dc' });
+    grassField(group, { count: 5000, tile: 46, fade: 22, tint: '#f0f4dc' });
     // ---------- ruins: broken walls + columns along the way
     for (const [x, z, rot] of RUINS1) ruin(B, mats, x, z, rot, rng(x * 7 + z));
     // ---------- woodland camp near the entry: fences, crates, a broken cart, torches
@@ -1792,7 +2171,7 @@ BUILDERS.floor2 = {
         const crack = clamp(0.2 + n(x * 0.06 + 7, z * 0.06) * 1.6, 0, 1) * (1 - path) + (1 - smooth(3, 7, lavaD(x, z))) * 1.2;
         return [(1 - rock) * (1 - path) * 0.8, path * 1.2, rock * 1.3, crack * (1 - rock * 0.5)];
       },
-      layers: [['ash', 0.4], ['dirt', 0.4], ['rock', 0.4], ['basalt', 0.3]], tints: ['#ffffff', '#a89080', '#8a746c', '#ffffff'],
+      layers: [['ash', 0.4], ['dirt', 0.4], ['rock', 0.4], ['basalt', 0.3]], tints: ['#ffffff', '#8e8078', '#8a746c', '#ffffff'],   // [polish] scorched path (was a saturated red 'carpet')
       emissive: { map: 'basalt_e', color: '#ff5a10' }, tint: '#ffffff',
       grassFn: (x, z, y, s, w) => (w[0] > 0.6 ? 0.22 : 0) * (1 - smooth(0.4, 0.8, s)) * (pathDist(x, z) > 4 ? 1 : 0),
     });
@@ -1926,10 +2305,10 @@ BUILDERS.floor3 = {
     const occupied = (x, z, pad = 0) => pathDist(x, z) < 4.5 + pad || Math.hypot(x - ARENA.x, z - ARENA.z) < ARENA.r + 5 + pad || Math.hypot(x, z - 80) < 10 + pad || Math.hypot(x, z - PORTAL_NZ) < 9 + pad || Math.hypot(x - lake.x, z - lake.z) < lake.r + 1 || RES3.some(([rx, rz, rr]) => Math.hypot(x - rx, z - rz) < rr + pad);
     // snowy pines
     const veg = vegMaterial({ amp: 0.7 }), pine = pineGeo(31, { H: 12, snow: 0.9, leafCol: '#d8e4dc' }), pine2 = pineGeo(37, { H: 9, snow: 0.75, leafCol: '#d0dcd4' }); areaGeos.push(pine, pine2);
-    const pines = scatter(220, 32, (r) => { const x = (r() - 0.5) * 230, z = (r() - 0.5) * 230; if (occupied(x, z)) return null; return { x, y: heightAt(x, z) - 0.3, z, s: 0.7 + r() * 0.8, ry: r() * 6 }; });
+    const pines = scatter(220, 32, (r) => { const x = (r() - 0.5) * 230, z = (r() - 0.5) * 230; if (occupied(x, z, 2.5)) return null;   /* [polish] boughs off the path */ return { x, y: heightAt(x, z) - 0.3, z, s: 0.7 + r() * 0.8, ry: r() * 6 }; });
     instancedChunks(group, pine, veg, pines.filter((o, i) => i % 3), { cell: 96, maxDist: 160 }); instancedChunks(group, pine2, veg, pines.filter((o, i) => !(i % 3)), { cell: 96, maxDist: 160 });
     pines.forEach(o => { colAddCircle(o.x, o.z, 0.35 * o.s); aoStamp(o.x, o.z, 2.0 * o.s, 0.35); });
-    grassField(group, { count: 3000, tile: 44, fade: 20, tint: '#b8a888' });   // dry tufts poking through the snow
+    // [polish] no green tufts on the snow: grassField(group, { count: 2200, tile: 44, fade: 20, tint: '#e4e6dc' });   // dry tufts poking through the snow ([polish] frosted, fewer)
     // rocks with snow tops
     const rg = rockGeo(33, 2, 1, 0.75, 1); areaGeos.push(rg);
     const rocks = scatter(110, 33, (r) => { const x = (r() - 0.5) * 190, z = (r() - 0.5) * 190; if (!inside(x, z) || occupied(x, z, -1.5)) return null; const s = 0.5 + r() * r() * 3; return { x, y: heightAt(x, z) - 0.15 * s, z, s, sy: s * 0.75, ry: r() * 6 }; });
@@ -1969,7 +2348,7 @@ BUILDERS.floor3 = {
     }, pbr(null, { color: '#b8e4ff', roughness: 0.1, metalness: 0.2, emissive: '#1a5a9a', emissiveIntensity: 0.4 }), 77);
     { const rc = new THREE.Mesh(new THREE.CircleGeometry(10, 48).rotateX(-Math.PI / 2), M('MeshBasicMaterial', { map: runeCircleTexture(), color: '#5ab8ff', transparent: true, opacity: 0.55, blending: THREE.AdditiveBlending, depthWrite: false })); rc.position.set(ARENA.x, heightAt(ARENA.x, ARENA.z) + 0.05, ARENA.z); rc.renderOrder = 3; group.add(rc); }
     // pale throne at the back of the arena
-    { const tz = ARENA.z - ARENA.r + 3, ty = heightAt(0, tz); B.add(mats.stone, wuv(T(box(3.6, 0.6, 2.6), [0, ty + 0.3, tz]), 0.5)); const back = T(new THREE.CylinderGeometry(0.1, 0.9, 5, 6), [0, ty + 3.0, tz - 0.8]); setColor(back, '#ffffff'); B.add(mats.ice, back); for (const s of [-1, 1]) { const sp = T(new THREE.CylinderGeometry(0.05, 0.45, 3.4, 5), [s * 1.0, ty + 2.2, tz - 0.7], [0, 0, s * 0.2]); setColor(sp, '#e0f4ff'); B.add(mats.ice, sp); } colAddBox(0, tz, 3.6, 2.6, 0, 0.05); }
+    { const tx = 6.0, tz = ARENA.z - ARENA.r + 3, ty = heightAt(tx, tz) - 0.1; B.add(mats.stone, wuv(T(box(3.6, 0.7, 2.6), [tx, ty + 0.35, tz]), 0.5)); const back = T(new THREE.CylinderGeometry(0.1, 0.9, 5, 6), [tx, ty + 3.0, tz - 0.8]); setColor(back, '#ffffff'); B.add(mats.ice, back); for (const s of [-1, 1]) { const sp = T(new THREE.CylinderGeometry(0.05, 0.45, 3.4, 5), [tx + s * 1.0, ty + 2.2, tz - 0.7], [0, 0, s * 0.2]); setColor(sp, '#e0f4ff'); B.add(mats.ice, sp); } colAddBox(tx, tz, 3.6, 2.6, 0, 0.05); }   // [polish] off the gate axis (it blocked the way to the exit gate)
     B.build(group, { cell: 64 });
     COL.bound = { x: 0, z: -3, r: 92 };
   },
@@ -2210,7 +2589,7 @@ BUILDERS.floor5 = {
     }
     // ---------- wind-blasted dead trees + jagged crags
     const veg = vegMaterial({ amp: 1.2 }), dead = deadTreeGeo2(52, { H: 6, col: '#8a8a88' }); areaGeos.push(dead);
-    const dts = scatter(60, 53, (r) => { const x = (r() - 0.5) * 190, z = (r() - 0.5) * 190; if (!inside(x, z) || occupied(x, z)) return null; return { x, y: heightAt(x, z) - 0.2, z, s: 0.7 + r() * 0.6, ry: r() * 6, rz: 0.12 + r() * 0.1 }; });
+    const dts = scatter(60, 53, (r) => { const x = (r() - 0.5) * 190, z = (r() - 0.5) * 190; if (!inside(x, z) || occupied(x, z, 2.2)) return null; return { x, y: heightAt(x, z) - 0.2, z, s: 0.7 + r() * 0.6, ry: r() * 6, rz: 0.12 + r() * 0.1 }; });   // [polish] pad: leaning trunks cleared the gatehouse pillars/walls
     instancedChunks(group, dead, veg, dts, { cell: 96, maxDist: 130, colorFn: (o, i) => ['#a0a0a0', '#8a8a8a', '#b0aca4'][i % 3] }); dts.forEach(o => { colAddCircle(o.x, o.z, 0.3 * o.s); aoStamp(o.x, o.z, 1.5, 0.45); });
     const rg = rockGeo(54, 2, 1, 1.0, 1, 0.34); areaGeos.push(rg);
     const rocks = scatter(110, 55, (r) => { const x = (r() - 0.5) * 190, z = (r() - 0.5) * 190; if (!inside(x, z) || occupied(x, z, -1.0)) return null; const s = 0.6 + r() * r() * 3.2; if (nearProp(x, z, s)) return null; return { x, y: heightAt(x, z) - 0.2 * s, z, s, sy: s * (0.8 + r() * 0.9), ry: r() * 6, rx: (r() - 0.5) * 0.3 }; });
@@ -2228,7 +2607,7 @@ BUILDERS.floor5 = {
     brz.forEach(([x, z]) => gl.push({ p: [x, heightAt(x, z) + 1.7, z], c: '#8fc0ff', s: 3 }));
     { const rc = new THREE.Mesh(new THREE.CircleGeometry(10, 48).rotateX(-Math.PI / 2), M('MeshBasicMaterial', { map: runeCircleTexture(), color: '#5a8aff', transparent: true, opacity: 0.55, blending: THREE.AdditiveBlending, depthWrite: false })); rc.position.set(ARENA.x, heightAt(ARENA.x, ARENA.z) + 0.05, ARENA.z); rc.renderOrder = 3; group.add(rc); }
     // ruined throne dais at the back of the courtyard
-    { const tz = ARENA.z - ARENA.r + 3.2, ty = heightAt(0, tz); B.add(mats.stone, wuv(T(box(5, 0.5, 3), [0, ty + 0.25, tz]), 0.5)); B.add(mats.stone, wuv(T(box(1.6, 3.2, 0.6), [0, ty + 2.1, tz - 0.9]), 0.5)); for (const s of [-1, 1]) B.add(mats.stone, wuv(T(box(0.5, 1.2, 1.4), [s * 0.9, ty + 1.1, tz - 0.3]), 0.5)); colAddBox(0, tz, 5, 3, 0, 0.05); }
+    { const tx = 6.0, tz = ARENA.z - ARENA.r + 3.2, ty = heightAt(tx, tz) - 0.1; B.add(mats.stone, wuv(T(box(5, 0.6, 3), [tx, ty + 0.3, tz]), 0.5)); B.add(mats.stone, wuv(T(box(1.6, 3.2, 0.6), [tx, ty + 2.1, tz - 0.9]), 0.5)); for (const s of [-1, 1]) B.add(mats.stone, wuv(T(box(0.5, 1.2, 1.4), [tx + s * 0.9, ty + 1.1, tz - 0.3]), 0.5)); colAddBox(tx, tz, 5, 3, 0, 0.05); }   // [polish] off the gate axis (it blocked the way to the exit gate)
     group.add(glowPoints(gl, 2));
     // ---------- storm: lightning flashes (ambient pulse + sky/fog flash + distant bolts) and thunder
     {
@@ -2337,7 +2716,8 @@ function zoneMaterials() {
   sign(0, 'rgba(70,10,10,0.92)', '#ff6a50', '⚔ PvP ZONE', 'Players can attack you past here');
   sign(112, 'rgba(10,46,22,0.92)', '#6ee08a', '🛡 SAFE ZONE', 'No player combat');
   y.fillStyle = '#2b2018'; y.fillRect(0, 226, 512, 30);
-  const st = new THREE.CanvasTexture(s); st.colorSpace = THREE.SRGBColorSpace; st.anisotropy = 4;
+  const st = new THREE.CanvasTexture(s); st.colorSpace = THREE.SRGBColorSpace; st.anisotropy = Math.min(16, G?.renderer?.capabilities?.getMaxAnisotropy?.() || 8);   // [polish] was 4 (blurry at grazing angles)
+  rt.anisotropy = st.anisotropy;   // [polish]
   const signs = new THREE.MeshStandardMaterial({ map: st, transparent: true, alphaTest: 0.1, roughness: 0.85, metalness: 0, emissive: 0xffffff, emissiveMap: st, emissiveIntensity: 0.35 });
   return (zoneMats = { ribbon, signs });
 }
