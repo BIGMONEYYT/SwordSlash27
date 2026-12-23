@@ -73,6 +73,7 @@ const debug = {
   step(n = 1) { for (let i = 0; i < n; i++) frame(); },
 };
 
+const xrBlurred = () => renderer.xr.isPresenting && renderer.xr.getSession()?.visibilityState === 'visible-blurred';   // [store]
 const _v = new THREE.Vector3();
 function readHand(h, name, dt) {
   const fake = debug.fake;
@@ -95,6 +96,7 @@ function readHand(h, name, dt) {
     trig = B[0]?.value || 0; sq = B[1]?.value || 0; sp = !!B[3]?.pressed; a = !!B[4]?.pressed; b = !!B[5]?.pressed;
     const ax = gp.axes; sx = ax[2] ?? ax[0] ?? 0; sy = ax[3] ?? ax[1] ?? 0;
   }
+  if (xrBlurred()) { trig = sq = sx = sy = 0; a = b = sp = false; }   // [store] a system menu is open over the game: ignore input
   if (fake) {
     const f = debug.buttons[name] || {};
     trig = f.trigger ?? trig; sq = f.squeeze ?? sq; a = f.a ?? a; b = f.b ?? b; sp = f.stickPress ?? sp;
@@ -241,6 +243,14 @@ function frame() {
     if (name === 'player') checkPortals(dt);
   }
   updateFade();
+  // [store] Quest menu open over the game: keep drawing, but without the player's own hands and weapon
+  if (xrBlurred()) {
+    const hide = [game.body?.mesh, game.combat?.weapon?.group].filter((o) => o && o.visible);
+    for (const o of hide) o.visible = false;
+    renderer.render(scene, camera);
+    for (const o of hide) o.visible = true;
+    return;
+  }
   renderer.render(scene, debug.viewCam || camera);
 }
 
@@ -250,7 +260,7 @@ const bar = document.querySelector('#loadBar > div');
 async function boot() {
   let i = 0;
   for (const name of MODULES) {
-    i++; if (bar) bar.style.width = Math.round((i / MODULES.length) * 100) + '%';
+    i++; bootFrac = i / (MODULES.length + 2); if (bar) bar.style.width = Math.round((i / MODULES.length) * 100) + '%';
     let mod;
     try { mod = await import(`./${name}.js`); }
     catch (e) { console.warn(`[boot] module ${name} not loaded:`, e?.message || e); continue; }
@@ -270,6 +280,7 @@ async function boot() {
   emit('booted', {});
   await loadArea('hub', { instant: true, force: true });
   renderer.setAnimationLoop(frame);
+  game.ready = true; if (xrSession) emit('vrStart', {});   // [store] already in VR (installed app)
   note.textContent = 'Meta Quest';
   setupVR();
 }
@@ -277,22 +288,43 @@ function ensureState() {
   if (game.state) return;
   game.state = game.data?.defaultState ? game.data.defaultState() : { name: 'Wanderer', level: 1, xp: 0, money: 50, unlockedFloor: 1, bossesBeaten: [], inventory: [], equipped: {}, crystals: {}, settings: { turn: 'snap', snapDeg: 30, vol: 0.8, gfx: 'high', dominant: 'right' } };
 }
+/* [store] The installed Quest app has no page to tap: it goes into VR by itself and shows a loading screen there. */
+const IN_APP = window.getDigitalGoodsService !== undefined;
+let xrSession = null, bootFrac = 0;
+const loading = (() => {
+  const sc = new THREE.Scene(); sc.background = new THREE.Color(0x14100d);
+  const cv = document.createElement('canvas'); cv.width = 1024; cv.height = 256; const g = cv.getContext('2d');
+  g.textAlign = 'center'; g.fillStyle = '#fbf1dc'; g.font = '800 104px system-ui, sans-serif'; g.fillText('SWORDSLASH 27', 512, 120);
+  g.fillStyle = '#d8cbb0'; g.font = '500 44px system-ui, sans-serif'; g.fillText('THE FLOORS OF EMBERHOLD', 512, 200);
+  const t = new THREE.CanvasTexture(cv); t.colorSpace = THREE.SRGBColorSpace;
+  const mat = (o) => new THREE.MeshBasicMaterial({ toneMapped: false, fog: false, ...o });
+  const title = new THREE.Mesh(new THREE.PlaneGeometry(2.0, 0.5), mat({ map: t, transparent: true })); title.position.set(0, 1.65, -2.6);
+  const back = new THREE.Mesh(new THREE.PlaneGeometry(1.5, 0.05), mat({ color: 0x3a2f27 })); back.position.set(0, 1.28, -2.6);
+  const geo = new THREE.PlaneGeometry(1.5, 0.05); geo.translate(0.75, 0, 0);
+  const fill = new THREE.Mesh(geo, mat({ color: 0xf3c13c })); fill.position.set(-0.75, 1.28, -2.59); fill.scale.x = 0.001;
+  sc.add(title, back, fill);
+  return { frame() { fill.scale.x += (Math.max(0.02, bootFrac) - fill.scale.x) * 0.12; renderer.render(sc, camera); } };
+})();
+async function enterVR() {
+  if (xrSession) return;
+  try {
+    const session = await navigator.xr.requestSession('immersive-vr', { optionalFeatures: ['local-floor', 'bounded-floor', 'layers'] });
+    xrSession = session;
+    session.addEventListener('end', () => { xrSession = null; menu.style.display = 'flex'; btn.textContent = 'PLAY IN VR'; });
+    let gfx = game.state?.settings?.gfx;
+    if (!gfx) { try { gfx = JSON.parse(localStorage.getItem('ss27rpg-save') || '{}').settings?.gfx; } catch (e) { /* first run */ } }
+    renderer.xr.setFramebufferScaleFactor?.(gfx === 'fast' ? 0.85 : 1.0);
+    await renderer.xr.setSession(session);
+    menu.style.display = 'none'; btn.textContent = 'EXIT VR';
+    if (game.ready) emit('vrStart', {});
+  } catch (e) { console.error(e); note.textContent = 'Could not start VR: ' + (e.message || e); xrSession = null; }
+}
+if (IN_APP && navigator.xr) { renderer.setAnimationLoop(loading.frame); enterVR(); }
 async function setupVR() {
   const xr = navigator.xr;
   const ok = xr && await xr.isSessionSupported('immersive-vr').catch(() => false);
   if (!ok) { btn.disabled = true; note.textContent = 'Open this page in the Meta Quest browser to play in VR.'; return; }
   btn.disabled = false;
-  let session = null;
-  btn.onclick = async () => {
-    if (session) { session.end(); return; }
-    try {
-      session = await xr.requestSession('immersive-vr', { optionalFeatures: ['local-floor', 'bounded-floor', 'layers'] });
-      session.addEventListener('end', () => { session = null; menu.style.display = 'flex'; btn.textContent = 'PLAY IN VR'; });
-      renderer.xr.setFramebufferScaleFactor?.(game.state?.settings?.gfx === 'fast' ? 0.85 : 1.0);
-      await renderer.xr.setSession(session);
-      menu.style.display = 'none'; btn.textContent = 'EXIT VR';
-      emit('vrStart', {});
-    } catch (e) { console.error(e); note.textContent = 'Could not start VR: ' + (e.message || e); session = null; }
-  };
+  btn.onclick = () => { if (xrSession) xrSession.end(); else enterVR(); };
 }
 boot().catch((e) => { console.error('[boot]', e); note.textContent = 'Error while loading: ' + (e.message || e); });
