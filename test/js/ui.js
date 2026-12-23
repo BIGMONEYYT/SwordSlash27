@@ -885,7 +885,7 @@ function updatePointer(ptr, dt) {
     if (Math.abs(sy) > 0.6 && ptr.scrollT <= 0 && hit.P.onScroll) { if (hit.P.onScroll(sy > 0 ? 1 : -1)) { hit.P.dirty = true; haptic(ptr.hand, 0.2, 10); } ptr.scrollT = 0.22; }
   } else {
     setHover(ptr, null, null);
-    if (main.visible) { ptr.line.visible = true; ptr.dot.visible = false; ptr.line.position.copy(ptr.origin); ptr.line.quaternion.copy(src.quat).multiply(_q.tilt); ptr.line.scale.set(1, 1, 0.6); ptr.line.material.color.setHex(0x8a8298); }
+    if (main.visible || modeP?.visible) { ptr.line.visible = true; ptr.dot.visible = false; ptr.line.position.copy(ptr.origin); ptr.line.quaternion.copy(src.quat).multiply(_q.tilt); ptr.line.scale.set(1, 1, 0.6); ptr.line.material.color.setHex(0x8a8298); }
     else ptr.line.visible = ptr.dot.visible = false;
   }
 }
@@ -1073,6 +1073,11 @@ export function init(g) {
   pointers.left = makePointer('left'); pointers.right = makePointer('right');
   setupMouse();
   setupModeSelect();   // [u3] start-screen mode choice
+  if (window.getDigitalGoodsService !== undefined) {   // [mode] installed app
+    modeP = ui.addPanel('mode', 980, 350, 0.95); modeP.setScreen(scr_mode); let asked = false;
+    g.on?.('vrStart', () => { if (!asked) { asked = true; modeWait = 0.6; } });
+    g.on?.('recentred', () => { if (modeP.visible) placeInFront(modeP.mesh, 1.05, -0.12, -0.1); });
+  }
   import('./dialogue.js').then((m) => { m.init(g); dlg = m; }).catch((err) => console.warn('[ui] dialogue.js not loaded', err));   // [u6]
 
   g.on?.('toast', (e) => ui.toast(e?.text, e?.kind));
@@ -1105,7 +1110,29 @@ export function init(g) {
 }
 
 let closeCheckT = 0;
+/* [mode] The installed Quest app goes straight into VR and never shows the start page, so the same choice (Normal / PvP Mode) is offered
+   in VR when the game starts. Picks the mode and closes; can still be changed later in Settings (in the hub). */
+let modeP = null, modeWait = 0;
+function scr_mode(P) {
+  const c = P.ctx, cur = game.net?.gameMode || game.mode || 'normal';
+  P.rect(4, 4, P.W - 8, P.H - 8, 34, 'rgba(24,17,13,0.94)', 'rgba(240,192,96,0.7)', 5);
+  P.text('GAME MODE', P.W / 2, 66, { size: 46, weight: 700, align: 'center' });
+  const b = (id, x, label) => {
+    const on = cur === id, hv = P.isHover('mode:' + id), y = 126, w = 420, h = 170;
+    let fill = hv ? 'rgba(255,255,255,0.26)' : 'rgba(255,255,255,0.12)';
+    if (on) { fill = c.createLinearGradient(0, y, 0, y + h); fill.addColorStop(0, hv ? '#b2822a' : '#8c6418'); fill.addColorStop(1, '#5a3c0c'); }
+    P.rect(x, y, w, h, 34, fill, on || hv ? '#ffd767' : 'rgba(255,255,255,0.45)', 7);
+    P.text(label, x + w / 2, y + h / 2 + 2, { size: 60, weight: 800, align: 'center', color: '#fff8ea', maxW: w - 40 });
+    P.widgets.push({ id: 'mode:' + id, x, y, w, h, onClick: () => { game.net?.setMode?.(id); modeP.show(false); sfx('close'); } });
+  };
+  b('normal', 50, 'Normal'); b('pvp', P.W - 470, 'PvP Mode');
+}
+function updateModeChoice(dt) {
+  if (modeWait > 0) { modeWait -= dt; if (modeWait <= 0) { placeInFront(modeP.mesh, 1.05, -0.12, -0.1); modeP.show(true); sfx('open'); } return; }   // the headset's pose settles first
+  if (modeP?.visible && (main.visible || (game.area && game.area !== 'hub'))) modeP.show(false);
+}
 export function update(dt) {
+  updateModeChoice(dt);
   if (!game) return;
   updateMenuButtons(dt);   // [u4] ☰ only
   updateInteract(dt);      // [u4] Y / B

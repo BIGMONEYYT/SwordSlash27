@@ -250,7 +250,7 @@ function poseFingers(hand, state, dt) {
     const kt = state === 'point' ? 1 : Math.max(sq * 0.85, (inp?.a || inp?.b) ? 0.6 : 0);
     for (let j = 0; j < 4; j++) tT[j] = RELAX.t[j] + (g.thumb[j] - RELAX.t[j]) * kt;
   }
-  const k = dt > 0 ? 1 - Math.exp(-dt * 22) : 1;
+  const k = dt > 0 && !h.snap ? 1 - Math.exp(-dt * 22) : 1; h.snap = false;
   for (let f = 0; f < 4; f++) for (let j = 0; j < 3; j++) h.ang[f][j] += (fT[f][j] - h.ang[f][j]) * k;
   for (let j = 0; j < 4; j++) h.th[j] += (tT[j] - h.th[j]) * k;
   // write bones
@@ -430,7 +430,7 @@ function runInstance(inst, dt) {
     const srcKey = state === 'point' ? 'empty' : state;
     if (!h.has || reset) { h.pos.copy(t.hp.pos); h.quat.copy(t.hp.quat); h.has = true; h.blendT = 0; }
     else {
-      if (srcKey !== h.src) h.blendT = 0.14;
+      if (srcKey !== h.src) { h.blendT = state === 'second' ? 0 : 0.14; if (state === 'second') h.snap = true; }   // [grip] the second hand is on the handle at once
       if (h.blendT > 0) { h.blendT -= dt; const k = 1 - Math.exp(-dt * 28); h.pos.lerp(t.hp.pos, k); h.quat.slerp(t.hp.quat, k); }
       else { h.pos.copy(t.hp.pos); h.quat.copy(t.hp.quat); }
     }

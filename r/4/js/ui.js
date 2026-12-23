@@ -18,6 +18,13 @@ const cap = (s) => (s ? String(s)[0].toUpperCase() + String(s).slice(1) : '');
 const fmt = (n) => (Math.abs(n) >= 10000 ? (n / 1000).toFixed(n >= 100000 ? 0 : 1) + 'k' : String(Math.round(n)));
 
 /* ================= Panel ================= */
+// [shop] menus are depth-tested as if they were 40% nearer (same place and size for the eyes): a counter, post or wall right behind or
+// through the menu can no longer cut a piece out of it, while things really in front of your face still cover it
+export function nearDepth(mat) {
+  mat.onBeforeCompile = (sh) => { sh.vertexShader = sh.vertexShader.replace('#include <project_vertex>', `#include <project_vertex>
+  { vec4 nq = projectionMatrix * vec4( mvPosition.xyz * 0.6, 1.0 ); gl_Position.z = nq.z / nq.w * gl_Position.w; }`); };
+  mat.customProgramCacheKey = () => 'uinear'; return mat;
+}
 class Panel {
   constructor(name, pxW, pxH, meters, opts = {}) {
     this.name = name; this.W = pxW; this.H = pxH; this.mw = meters; this.mh = meters * pxH / pxW;
@@ -29,6 +36,7 @@ class Panel {
     this.mat = new T.MeshBasicMaterial({ map: this.tex, transparent: true, alphaTest: 0.04, toneMapped: false, depthWrite: true, side: T.FrontSide, fog: false });
     this.mesh = new T.Mesh(new T.PlaneGeometry(this.mw, this.mh), this.mat);
     this.mesh.renderOrder = opts.renderOrder ?? 20; this.mesh.visible = false; this.mesh.name = 'ui:' + name; this.mesh.frustumCulled = false;
+    nearDepth(this.mat);
     if (opts.onTop) { this.mat.depthTest = false; this.mat.depthWrite = false; this.mesh.renderOrder = 30; }
     this.interactive = opts.interactive !== false;
     this.widgets = []; this.hover = new Set(); this.dirty = true; this.screen = null; this.onScroll = null; this.confirm = null;
@@ -776,15 +784,19 @@ ui.open = (screen, opts = {}) => {
   if (!wasOpen || opts.reposition !== false) {
     if (opts.near) {   // between player and an NPC
       headPose(_o.hp, _q.hq); const dx = opts.near.x - _o.hp.x, dz = opts.near.z - _o.hp.z; const yaw = Math.atan2(-dx, -dz);
-      main.mesh.position.set(_o.hp.x - Math.sin(yaw) * 0.8, _o.hp.y - 0.1, _o.hp.z - Math.cos(yaw) * 0.8); main.mesh.rotation.set(-0.12, yaw, 0, 'YXZ');
+      const d = Math.max(0.5, Math.min(0.8, Math.hypot(dx, dz) - 0.75));   // [shop] never inside the thing itself (Barter Stone)
+      const y = Math.max(_o.hp.y - 0.1, Math.min(_o.hp.y + 0.3, (opts.over ?? -1e9) + main.mh / 2));   // [shop] bottom edge above the counter, also when seated or small
+      main.mesh.position.set(_o.hp.x - Math.sin(yaw) * d, y, _o.hp.z - Math.cos(yaw) * d); main.mesh.rotation.set(Math.atan2(y - _o.hp.y, d), yaw, 0, 'YXZ');   // faces the eyes
     } else placeInFront(main.mesh, 0.8, -0.12, -0.12);
     headPose(_o.anchor, _q.hq);
   }
   main.show(true); ui.screen = screen; sfx('open');
 };
 ui.close = () => { if (!main.visible) return; main.show(false); ui.screen = null; st.screen = null; sfx('close'); };
-ui.openShop = (roleOrNpc) => { const role = typeof roleOrNpc === 'string' ? roleOrNpc : roleOrNpc?.role; ui.open('shop', { role, near: roleOrNpc?.pos || roleOrNpc?.interactPos }); };
-ui.openForge = (npc) => ui.open('forge', { near: npc?.pos }); ui.openGate = () => ui.open('gate'); ui.openSocial = () => ui.open('social');
+ui.openShop = (roleOrNpc) => { const role = typeof roleOrNpc === 'string' ? roleOrNpc : roleOrNpc?.role; ui.open('shop', { role, near: roleOrNpc?.pos || roleOrNpc?.interactPos, over: counterTop(roleOrNpc) }); };
+/** [shop] height a menu's lower edge must stay above at a stand (counter top 1.1 m) */
+export function counterTop(n) { return n?.interactPos && n.role !== 'barter' ? n.interactPos.y + 1.16 : undefined; }
+ui.openForge = (npc) => ui.open('forge', { near: npc?.pos, over: counterTop(npc) }); ui.openGate = () => ui.open('gate'); ui.openSocial = () => ui.open('social');
 ui.openTrade = () => ui.open('trade');
 ui.toggleBackpack = () => { if (main.visible && st.screen === 'backpack') ui.close(); else ui.open('backpack'); };
 // [u4] no floating text in the view any more: toasts/banners are only logged (ui.log, for tests) + a soft non-text cue
@@ -817,7 +829,7 @@ ui.addPanel = (name, pxW, pxH, meters, opts) => { const P = new Panel(name, pxW,
 /* ================= pointer / interaction ================= */
 function makePointer(hand) {
   const geo = new T.CylinderGeometry(0.0022, 0.0022, 1, 6, 1, true); geo.rotateX(Math.PI / 2); geo.translate(0, 0, -0.5);
-  const line = new T.Mesh(geo, new T.MeshBasicMaterial({ color: 0xffe2a0, transparent: true, opacity: 0.75, toneMapped: false, depthWrite: false, fog: false }));
+  const line = new T.Mesh(geo, nearDepth(new T.MeshBasicMaterial({ color: 0xffe2a0, transparent: true, opacity: 0.75, toneMapped: false, depthWrite: false, fog: false })));
   line.renderOrder = 40; line.visible = false; line.frustumCulled = false;
   const dot = new T.Mesh(new T.SphereGeometry(0.008, 10, 8), new T.MeshBasicMaterial({ color: 0xffffff, toneMapped: false, depthTest: false, fog: false }));
   dot.renderOrder = 41; dot.visible = false;
@@ -873,7 +885,7 @@ function updatePointer(ptr, dt) {
     if (Math.abs(sy) > 0.6 && ptr.scrollT <= 0 && hit.P.onScroll) { if (hit.P.onScroll(sy > 0 ? 1 : -1)) { hit.P.dirty = true; haptic(ptr.hand, 0.2, 10); } ptr.scrollT = 0.22; }
   } else {
     setHover(ptr, null, null);
-    if (main.visible) { ptr.line.visible = true; ptr.dot.visible = false; ptr.line.position.copy(ptr.origin); ptr.line.quaternion.copy(src.quat).multiply(_q.tilt); ptr.line.scale.set(1, 1, 0.6); ptr.line.material.color.setHex(0x8a8298); }
+    if (main.visible || modeP?.visible) { ptr.line.visible = true; ptr.dot.visible = false; ptr.line.position.copy(ptr.origin); ptr.line.quaternion.copy(src.quat).multiply(_q.tilt); ptr.line.scale.set(1, 1, 0.6); ptr.line.material.color.setHex(0x8a8298); }
     else ptr.line.visible = ptr.dot.visible = false;
   }
 }
@@ -1061,6 +1073,11 @@ export function init(g) {
   pointers.left = makePointer('left'); pointers.right = makePointer('right');
   setupMouse();
   setupModeSelect();   // [u3] start-screen mode choice
+  if (window.getDigitalGoodsService !== undefined) {   // [mode] installed app
+    modeP = ui.addPanel('mode', 980, 350, 0.95); modeP.setScreen(scr_mode); let asked = false;
+    g.on?.('vrStart', () => { if (!asked) { asked = true; modeWait = 0.6; } });
+    g.on?.('recentred', () => { if (modeP.visible) placeInFront(modeP.mesh, 1.05, -0.12, -0.1); });
+  }
   import('./dialogue.js').then((m) => { m.init(g); dlg = m; }).catch((err) => console.warn('[ui] dialogue.js not loaded', err));   // [u6]
 
   g.on?.('toast', (e) => ui.toast(e?.text, e?.kind));
@@ -1093,7 +1110,29 @@ export function init(g) {
 }
 
 let closeCheckT = 0;
+/* [mode] The installed Quest app goes straight into VR and never shows the start page, so the same choice (Normal / PvP Mode) is offered
+   in VR when the game starts. Picks the mode and closes; can still be changed later in Settings (in the hub). */
+let modeP = null, modeWait = 0;
+function scr_mode(P) {
+  const c = P.ctx, cur = game.net?.gameMode || game.mode || 'normal';
+  P.rect(4, 4, P.W - 8, P.H - 8, 34, 'rgba(24,17,13,0.94)', 'rgba(240,192,96,0.7)', 5);
+  P.text('GAME MODE', P.W / 2, 66, { size: 46, weight: 700, align: 'center' });
+  const b = (id, x, label) => {
+    const on = cur === id, hv = P.isHover('mode:' + id), y = 126, w = 420, h = 170;
+    let fill = hv ? 'rgba(255,255,255,0.26)' : 'rgba(255,255,255,0.12)';
+    if (on) { fill = c.createLinearGradient(0, y, 0, y + h); fill.addColorStop(0, hv ? '#b2822a' : '#8c6418'); fill.addColorStop(1, '#5a3c0c'); }
+    P.rect(x, y, w, h, 34, fill, on || hv ? '#ffd767' : 'rgba(255,255,255,0.45)', 7);
+    P.text(label, x + w / 2, y + h / 2 + 2, { size: 60, weight: 800, align: 'center', color: '#fff8ea', maxW: w - 40 });
+    P.widgets.push({ id: 'mode:' + id, x, y, w, h, onClick: () => { game.net?.setMode?.(id); modeP.show(false); sfx('close'); } });
+  };
+  b('normal', 50, 'Normal'); b('pvp', P.W - 470, 'PvP Mode');
+}
+function updateModeChoice(dt) {
+  if (modeWait > 0) { modeWait -= dt; if (modeWait <= 0) { placeInFront(modeP.mesh, 1.05, -0.12, -0.1); modeP.show(true); sfx('open'); } return; }   // the headset's pose settles first
+  if (modeP?.visible && (main.visible || (game.area && game.area !== 'hub'))) modeP.show(false);
+}
 export function update(dt) {
+  updateModeChoice(dt);
   if (!game) return;
   updateMenuButtons(dt);   // [u4] ☰ only
   updateInteract(dt);      // [u4] Y / B
