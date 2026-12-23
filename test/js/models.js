@@ -75,8 +75,11 @@ function between(geo, a, b) {
   _q.setFromUnitVectors(new V3(0, 1, 0), d.normalize());
   _m4.compose(A, _q, _s.set(1, 1, 1)); geo.applyMatrix4(_m4); return geo;
 }
-const cyl = (rt, rb, h, seg = 10, hs = 1, open = false) => new THREE.CylinderGeometry(rt, rb, h, seg, hs, open);
-const sph = (r, ws = 12, hs = 8) => new THREE.SphereGeometry(r, ws, hs);
+// [u5] LODK < 1 while building a reduced-detail remote player body (segment counts scaled down; 1 = normal everywhere else)
+let LODK = 1;
+const segK = (n, min = 3) => (LODK === 1 ? n : Math.max(min, Math.round(n * LODK)));
+const cyl = (rt, rb, h, seg = 10, hs = 1, open = false) => new THREE.CylinderGeometry(rt, rb, h, segK(seg), hs, open);
+const sph = (r, ws = 12, hs = 8) => new THREE.SphereGeometry(r, segK(ws, 4), segK(hs, 3));
 const box = (w, h, d) => new THREE.BoxGeometry(w, h, d);
 const cone = (r, h, seg = 8) => new THREE.ConeGeometry(r, h, seg);
 // rounded "capsule-ish" limb between two points with radii r1 -> r2
@@ -105,7 +108,7 @@ function latheUV(g, r, vTile = 1) {
   uv.needsUpdate = true; return g;
 }
 // lathe from [[r, y], ...]
-function lathe(profile, seg = 16) { return new THREE.LatheGeometry(profile.map(p => new THREE.Vector2(Math.max(0.0001, p[0]), p[1])), seg); }
+function lathe(profile, seg = 16) { return new THREE.LatheGeometry(profile.map(p => new THREE.Vector2(Math.max(0.0001, p[0]), p[1])), segK(seg)); }
 // sphere squashed into an ellipsoid
 function ell(rx, ry, rz, ws = 12, hs = 9) { return sph(1, ws, hs).scale(rx, ry, rz); }
 
@@ -1974,14 +1977,15 @@ function weldNormals(g) {   // average normals of coincident vertices (lathe/sph
 }
 // tapered capsule along -Z from 0 to len (joint spheres overlap the neighbours -> smooth knuckles when bent)
 function phalanxGeo(len, r0, r1, seg = 10, flat = 0.88) {
-  const pr = [];
-  for (let i = 0; i <= 4; i++) { const a = -PI / 2 + (i / 4) * PI / 2; pr.push([r0 * Math.cos(a), r0 * Math.sin(a)]); }
-  for (let i = 1; i <= 5; i++) { const a = (i / 5) * PI / 2; pr.push([r1 * Math.cos(a), len + r1 * Math.sin(a) * 1.08]); }
+  const pr = [], n0 = LODK < 1 ? 1 : 4, n1 = LODK < 1 ? 2 : 5;   // [u5] fewer rings for reduced LOD
+  for (let i = 0; i <= n0; i++) { const a = -PI / 2 + (i / n0) * PI / 2; pr.push([r0 * Math.cos(a), r0 * Math.sin(a)]); }
+  for (let i = 1; i <= n1; i++) { const a = (i / n1) * PI / 2; pr.push([r1 * Math.cos(a), len + r1 * Math.sin(a) * 1.08]); }
   const g = lathe(pr, seg); g.rotateX(-PI / 2); g.scale(1, flat, 1);
   return weldNormals(g);
 }
 // loft: rings of ellipses along +Y. st: [{y, rx, rz, cx, cz, c, s, r, m, g}] -> {geo, vcol, surf, pbr, glow}
 function loftGeo(st, N = 14, caps = [true, true]) {
+  N = segK(N, 5);   // [u5]
   const pos = [], idx = [], cols = [], surf = [], pbr = [], glow = [];
   const push = (x, y, z, s) => { pos.push(x, y, z); _bc.set(s.c); cols.push(_bc.r, _bc.g, _bc.b); surf.push(surfId(s.s)); pbr.push(s.r, s.m); glow.push(s.g || 0); };
   for (const s of st) for (let i = 0; i < N; i++) { const a = i / N * PI * 2; push((s.cx || 0) + s.rx * Math.cos(a), s.y, (s.cz || 0) + s.rz * Math.sin(a), s); }
@@ -2023,16 +2027,18 @@ function bodyMat() {   // creature PBR + near-camera dithered fade (never in you
     sh.uniforms.surfA = { value: SURF_U.a.map((v, i) => i === SURF.skin ? new THREE.Vector4(0, 1, 0, 38) : v) };    // fine pores (~1 mm)
     sh.uniforms.surfB = { value: SURF_U.b.map((v, i) => i === SURF.skin ? new THREE.Vector4(0.00006, 0.07, 0.18, 0) : v) };
     sh.uniforms.surfC = { value: SURF_U.c.map((v, i) => i === SURF.skin ? new THREE.Vector4(0, 0, 0, 0) : v) };
-    sh.uniforms.nearFade = { value: m.userData.nearFade };
-    sh.fragmentShader = sh.fragmentShader.replace('#include <common>', '#include <common>\nuniform vec2 nearFade;')
+    sh.uniforms.nearFade = { value: m.userData.nearFade }; sh.uniforms.lodFade = { value: m.userData.lodFade };
+    sh.fragmentShader = sh.fragmentShader.replace('#include <common>', '#include <common>\nuniform vec2 nearFade; uniform vec2 lodFade;')
       .replace('#include <clipping_planes_fragment>', `#include <clipping_planes_fragment>
   if (vGlow < -0.5) discard;
   { float kf = smoothstep(nearFade.x, nearFade.y, length(vViewPosition));
     float dith = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
-    if (kf < 0.999 && kf <= dith) discard; }`);
+    if (kf < 0.999 && kf <= dith) discard;
+    if (lodFade.y != 0.0) { float d2 = fract(dith * 7.31 + 0.137); if (lodFade.y > 0.0 ? d2 >= lodFade.x : d2 < lodFade.x) discard; } }`);   // [u5] LOD cross-fade (complementary dither)
   };
   m.userData.nearFade = new THREE.Vector2(0.1, 0.17);
-  m.customProgramCacheKey = () => 'ss27body1';
+  m.userData.lodFade = new THREE.Vector2(1, 0);   // [u5] x = fade amount, y = +1 fading in / -1 fading out / 0 off
+  m.customProgramCacheKey = () => 'ss27body2';
   return m;
 }
 const mirQ = (q) => q.set(q.x, -q.y, -q.z, q.w);
@@ -2045,6 +2051,7 @@ export function thumbRestQuat(d = PLAYER_HAND.thumb.d, n = PLAYER_HAND.thumb.n) 
 
 // [u4] visible head for OTHER players' bodies (local player keeps the shadow-only head). Head bone space: origin = eyes
 // (HMD), -Z forward, +Y up. Face, ears, eyes, hair + armour-style headgear (hood / leather cap / mail coif + nasal helm / great helm).
+const tor = (r, t, rs, ts, arc) => new THREE.TorusGeometry(r, t, segK(rs, 3), segK(ts, 6), arc);   // [u5] LOD-aware torus
 function playerHeadParts(lk, P) {
   const style = lk.style, SKIN = '#c99272', HAIR = '#3b2a1c', LIP = '#a86a5c';
   const sk = { color: SKIN, surf: 'skin', rough: 0.55, metal: 0 }, hair = { color: HAIR, surf: 'hair', rough: 0.75, metal: 0 };
@@ -2066,21 +2073,22 @@ function playerHeadParts(lk, P) {
     g.setIndex(keep); g.computeVertexNormals(); return g;
   };
   const H = (geo, pos, rot, scl, o) => P(X(geo, pos, rot, scl), 'head', o);
+  const lo = LODK < 0.45, D = (fn) => { if (!lo) fn(); };   // [u5] far LOD: skip the small face details
   const fullHelm = style === 'plate';
   if (!fullHelm) {
     H(ell(0.078, 0.097, 0.099, 20, 14), [0, 0.035, 0.062], [0, 0, 0], 1, sk);                // cranium
     H(ell(0.067, 0.07, 0.074, 18, 12), [0, -0.036, 0.03], [0, 0, 0], 1, sk);                 // face + jaw
-    H(ell(0.026, 0.02, 0.022, 12, 8), [0, -0.087, -0.014], [0, 0, 0], 1, sk);                // chin
-    H(ell(0.06, 0.015, 0.024, 16, 8), [0, 0.019, -0.022], [0, 0, 0], 1, sk);                 // brow ridge
-    H(ell(0.011, 0.03, 0.014, 10, 8), [0, -0.014, -0.041], [-0.35, 0, 0], 1, sk);            // nose bridge
-    H(ell(0.012, 0.0105, 0.011, 10, 8), [0, -0.038, -0.049], [0, 0, 0], 1, sk);              // nose tip
-    H(ell(0.02, 0.0055, 0.008, 12, 6), [0, -0.066, -0.044], [0, 0, 0], 1, { color: LIP, surf: 'skin', rough: 0.45, metal: 0 });
+    D(() => H(ell(0.026, 0.02, 0.022, 12, 8), [0, -0.087, -0.014], [0, 0, 0], 1, sk));                // chin
+    D(() => H(ell(0.06, 0.015, 0.024, 16, 8), [0, 0.019, -0.022], [0, 0, 0], 1, sk));                 // brow ridge
+    D(() => H(ell(0.011, 0.03, 0.014, 10, 8), [0, -0.014, -0.041], [-0.35, 0, 0], 1, sk));            // nose bridge
+    D(() => H(ell(0.012, 0.0105, 0.011, 10, 8), [0, -0.038, -0.049], [0, 0, 0], 1, sk));              // nose tip
+    D(() => H(ell(0.02, 0.0055, 0.008, 12, 6), [0, -0.066, -0.044], [0, 0, 0], 1, { color: LIP, surf: 'skin', rough: 0.45, metal: 0 }));
     for (const s of [-1, 1]) {
-      H(ell(0.02, 0.014, 0.016, 10, 8), [s * 0.035, -0.019, -0.012], [0, 0, 0], 1, sk);       // cheekbone
-      H(ell(0.0105, 0.028, 0.019, 10, 8), [s * 0.077, -0.008, 0.07], [0, 0, s * 0.12], 1, sk);   // ear
+      D(() => H(ell(0.02, 0.014, 0.016, 10, 8), [s * 0.035, -0.019, -0.012], [0, 0, 0], 1, sk));       // cheekbone
+      D(() => H(ell(0.0105, 0.028, 0.019, 10, 8), [s * 0.077, -0.008, 0.07], [0, 0, s * 0.12], 1, sk));   // ear
       H(ell(0.0125, 0.0085, 0.007, 12, 8), [s * 0.031, 0.0, -0.027], [0, 0, 0], 1, { color: '#e6ddd0', surf: 'none', rough: 0.25, metal: 0 });
       H(ell(0.0058, 0.0058, 0.0022, 10, 6), [s * 0.031, 0.0, -0.0335], [0, 0, 0], 1, { color: '#3a2a1c', surf: 'none', rough: 0.2, metal: 0 });
-      H(ell(0.017, 0.0042, 0.006, 10, 6), [s * 0.031, 0.021, -0.044], [0, 0, -s * 0.12], 1, hair);   // eyebrow
+      D(() => H(ell(0.017, 0.0042, 0.006, 10, 6), [s * 0.031, 0.021, -0.044], [0, 0, -s * 0.12], 1, hair));   // eyebrow
     }
   }
   H(cyl(0.05, 0.057, 0.16, 14), [0, -0.12, 0.078], [0, 0, 0], 1, sk);                            // neck
@@ -2090,28 +2098,36 @@ function playerHeadParts(lk, P) {
   } else if (style === 'leather') {
     H(ell(0.083, 0.09, 0.104, 20, 12), [0, 0.042, 0.066], [0, 0, 0], 1, hair);                  // hair under the cap
     H(cap(1, 0, PI * 0.5), [0, 0.045, 0.062], [-0.12, 0, 0], [0.091, 0.1, 0.11], { color: lk.primary, surf: 'leather', rough: 0.6, metal: 0 });
-    H(new THREE.TorusGeometry(0.093, 0.007, 6, 26), [0, 0.04, 0.058], [PI / 2 - 0.12, 0, 0], [1, 1.15, 1], { color: '#2e2018', surf: 'leather', rough: 0.6, metal: 0 });
+    D(() => H(tor(0.093, 0.007, 6, 26), [0, 0.04, 0.058], [PI / 2 - 0.12, 0, 0], [1, 1.15, 1], { color: '#2e2018', surf: 'leather', rough: 0.6, metal: 0 }));
   } else if (style === 'mail' || style === 'scale') {
     const coif = style === 'scale' ? mtl(lk.primary, 'scale') : mtl(lk.secondary || '#9a9aa0', 'mail');
     H(open(), [0, 0.03, 0.064], [0, 0, 0], [0.093, 0.114, 0.112], coif);
     H(cyl(0.08, 0.115, 0.12, 18, 1, true), [0, -0.135, 0.08], [0, 0, 0], 1, coif);
     H(cap(1, 0, PI * 0.47), [0, 0.05, 0.062], [-0.1, 0, 0], [0.1, 0.112, 0.118], mtl(lk.metal || '#9a9aa2'));   // nasal helm
     H(box(0.011, 0.045, 0.006), [0, 0.016, -0.05], [0.1, 0, 0], 1, mtl(lk.metal || '#9a9aa2'));   // nasal
-    H(new THREE.TorusGeometry(0.1, 0.006, 6, 28), [0, 0.054, 0.06], [PI / 2 - 0.1, 0, 0], [1, 1.17, 1], mtl(lk.secondary || '#6a6a70'));
+    D(() => H(tor(0.1, 0.006, 6, 28), [0, 0.054, 0.06], [PI / 2 - 0.1, 0, 0], [1, 1.17, 1], mtl(lk.secondary || '#6a6a70')));
   } else {   // plate: closed great helm
     const pm = mtl(lk.primary), tm = mtl(lk.secondary || '#6a6a70');
     H(cyl(0.104, 0.112, 0.2, 22, 1, true), [0, -0.035, 0.05], [0, 0, 0], 1, pm);
     H(cap(1, 0, PI * 0.5), [0, 0.065, 0.05], [0, 0, 0], [0.104, 0.07, 0.104], pm);
     H(ell(0.098, 0.012, 0.1, 18, 4), [0, -0.135, 0.05], [0, 0, 0], 1, pm);                   // underside
     const dark = { color: '#08080a', surf: 'none', rough: 0.9, metal: 0 }, HR = 0.1065;
-    H(new THREE.CylinderGeometry(HR, HR, 0.014, 18, 1, true, PI - 0.62, 1.24), [0, 0.0, 0.05], [0, 0, 0], 1, dark);   // eye slit (on the helm surface)
-    H(box(0.016, 0.19, 0.012), [0, -0.035, -0.057], [0, 0, 0], 1, tm);                        // centre ridge
-    H(new THREE.TorusGeometry(0.104, 0.007, 6, 28, PI), [0, 0.065, 0.05], [0, PI / 2, 0], [1, 0.72, 1], tm);   // crest band
-    for (let i = 0; i < 4; i++) for (const s of [-1, 1]) { const a = PI + s * (0.2 + i * 0.12); H(ell(0.004, 0.004, 0.003, 6, 4), [Math.sin(a) * HR, -0.06 - (i % 2) * 0.012, 0.05 + Math.cos(a) * HR], [0, a, 0], 1, dark); }   // breaths
+    H(new THREE.CylinderGeometry(HR, HR, 0.014, segK(18), 1, true, PI - 0.62, 1.24), [0, 0.0, 0.05], [0, 0, 0], 1, dark);   // eye slit (on the helm surface)
+    D(() => H(box(0.016, 0.19, 0.012), [0, -0.035, -0.057], [0, 0, 0], 1, tm));                        // centre ridge
+    D(() => H(tor(0.104, 0.007, 6, 28, PI), [0, 0.065, 0.05], [0, PI / 2, 0], [1, 0.72, 1], tm));   // crest band
+    D(() => { for (let i = 0; i < 4; i++) for (const s of [-1, 1]) { const a = PI + s * (0.2 + i * 0.12); H(ell(0.004, 0.004, 0.003, 6, 4), [Math.sin(a) * HR, -0.06 - (i % 2) * 0.012, 0.05 + Math.cos(a) * HR], [0, a, 0], 1, dark); } });   // breaths
     if (lk.glow) H(ell(0.02, 0.006, 0.01), [0, 0.0, -0.064], [0, 0, 0], 1, { color: lk.glow, surf: 'none', rough: 0.3, metal: 0, glow: 2.2 });
   }
 }
-export function buildPlayerBody(armorId, opts = {}) {   // [u4] opts.head: visible head (other players)
+// [u5] opts.lod: 0 full | 1 reduced (8-25 m / crowds: ~1/4 the triangles, same skeleton, simple fingers) | 2 far (~1/15:
+// no finger bones, mitten fists). opts.weapon: [{geo, color, rough, metal, glow, surf}] in the held weapon's group space ->
+// skinned to a flat 'weap' bone (weapon drawn in the body's single draw call; body.js poses the bone).
+const PB_CACHE = new Map();
+export function buildPlayerBody(armorId, opts = {}) {
+  const prevK = LODK, lod = opts.lod | 0; LODK = lod === 1 ? 0.46 : lod >= 2 ? 0.34 : 1;
+  try { return buildPlayerBody0(armorId, opts, lod); } finally { LODK = prevK; }
+}
+function buildPlayerBody0(armorId, opts, lod) {   // [u4] opts.head: visible head (other players)
   const lk = armorLook(armorId), style = lk.style;
   const isPlate = style === 'plate', isMail = style === 'mail' || style === 'scale', isLeather = style === 'leather';
   const SKIN = '#c99272', NAIL = '#cf9d8a';
@@ -2138,6 +2154,7 @@ export function buildPlayerBody(armorId, opts = {}) {   // [u4] opts.head: visib
     bone('thigh' + n, null, [hx, hy, 0], DOWN); bone('shin' + n, null, [hx, hy - D.thigh, 0], DOWN); bone('foot' + n, null, [hx, hy - D.thigh - D.shin, 0]);
     const sx = s * D.shoulder[0], sy = D.hipY + D.shoulder[1];
     bone('upper' + n, null, [sx, sy, 0], DOWN); bone('fore' + n, null, [sx, sy - D.upper, 0], DOWN); bone('hand' + n, null, [sx, sy - D.upper - D.fore, 0], HANDQ);
+    if (lod >= 2) continue;   // [u5] far LOD: no finger bones
     PLAYER_HAND.fingers.forEach((f, fi) => {
       const q0 = new THREE.Quaternion().setFromAxisAngle(new V3(0, 1, 0), f.splay); if (s < 0) mirQ(q0);
       bone(`f${fi}a${n}`, 'hand' + n, [f.p[0] * (s < 0 ? -1 : 1), f.p[1], f.p[2]], q0);
@@ -2147,9 +2164,13 @@ export function buildPlayerBody(armorId, opts = {}) {   // [u4] opts.head: visib
     bone('t0' + n, 'hand' + n, [T.p[0] * (s < 0 ? -1 : 1), T.p[1], T.p[2]], tq);
     bone('t1' + n, 't0' + n, [0, 0, -T.L[0]]); bone('t2' + n, 't1' + n, [0, 0, -T.L[1]]);
   }
+  if (opts.weapon) bone('weap', null, [0, 0, 0]);   // [u5] merged held weapon (far LODs): opts.weapon = () => parts
   const root = new THREE.Group(); for (const b of bones) if (!b.parent) root.add(b);
   root.updateMatrixWorld(true);
-  const BI = (name) => bones.indexOf(by[name]);
+  const BI = (name) => { const b = by[name] || by[name.replace(/^[ft]\d[a-c]?([LR])$/, 'hand$1')]; return bones.indexOf(b); };   // [u5] far LOD: finger weights -> hand
+  // [u5] geometry cache (other players): same armour + LOD + weapon -> one shared geometry, each body its own skeleton
+  const ck = opts.cacheKey || null; let geo = ck ? PB_CACHE.get(ck)?.geo : null;
+  if (!geo) {
 
   // ---------------- parts ----------------
   const parts = [];
@@ -2161,6 +2182,7 @@ export function buildPlayerBody(armorId, opts = {}) {   // [u4] opts.head: visib
     return [[own, 1 - wp - wn], [prev ?? own, wp], [next ?? own, wn]];
   };
 
+  if (opts.weapon) { const wl = typeof opts.weapon === 'function' ? opts.weapon() : opts.weapon; for (const wp of wl || []) P(wp.geo, 'weap', { color: wp.color, rough: wp.rough ?? 0.4, metal: wp.metal ?? 0.5, glow: wp.glow || 0, surf: wp.surf || 'none', w: () => [[BI('weap'), 1]] }); }
   // ---- torso (pelvis space: y up from the hip centre, front = -Z)
   const tBase = [[-0.135, 0.06, 0.05, 0], [-0.12, 0.115, 0.085, 0], [-0.07, 0.158, 0.102, 0], [0.0, 0.172, 0.112, 0.004], [0.1, 0.16, 0.105, 0],
     [0.18, 0.15, 0.1, -0.005], [0.27, 0.16, 0.108, -0.012], [0.35, 0.172, 0.112, -0.016], [0.415, 0.178, 0.102, -0.008], [0.46, 0.152, 0.086, 0.0],
@@ -2219,7 +2241,7 @@ export function buildPlayerBody(armorId, opts = {}) {   // [u4] opts.head: visib
     P(ua.geo, 'upper' + n, { lofted: ua, w: limbW(BI('upper' + n), BI('chest'), BI('fore' + n), -0.03, 0.06, 0.25, 0.31) });
     if (isPlate) {   // pauldron dome + rim
       P(X(ell(0.075, 0.06, 0.075, 14, 8), [0, 0.01, 0]), 'upper' + n, { color: lk.primary, surf: 'metal', rough: 0.3, metal: 0.88, w: () => [[BI('upper' + n), 0.6], [BI('chest'), 0.4]] });
-      P(X(new THREE.TorusGeometry(0.07, 0.006, 6, 18), [0, 0.045, 0], [PI / 2, 0, 0]), 'upper' + n, { color: lk.secondary, surf: 'metal', rough: 0.3, metal: 0.88, w: () => [[BI('upper' + n), 0.7], [BI('chest'), 0.3]] });
+      P(X(tor(0.07, 0.006, 6, 18), [0, 0.045, 0], [PI / 2, 0, 0]), 'upper' + n, { color: lk.secondary, surf: 'metal', rough: 0.3, metal: 0.88, w: () => [[BI('upper' + n), 0.7], [BI('chest'), 0.3]] });
     }
     const faBase = [[-0.025, 0.034, 0.032, 0], [0.0, 0.037, 0.035, 0.003], [0.045, 0.0395, 0.036, -0.004], [0.1, 0.036, 0.03, -0.003], [0.17, 0.0305, 0.023, 0], [0.225, 0.0275, 0.0188, 0], [0.252, 0.027, 0.0176, 0], [0.272, 0.0255, 0.0158, 0], [0.285, 0.018, 0.011, 0]];
     const faC = [];
@@ -2257,6 +2279,11 @@ export function buildPlayerBody(armorId, opts = {}) {   // [u4] opts.head: visib
     P(X(ell(0.0175, 0.0135, 0.031, 12, 8), [-0.021, -0.0115, -0.036], [0, -0.35, 0.25]), hb, { ...hs, tint: skinTint, mirror: mir, w: () => [[BI(hb), 0.55], [BI('t0' + n), 0.45]] });   // thenar
     P(X(ell(0.012, 0.0095, 0.031, 10, 8), [0.024, -0.008, -0.047]), hb, { ...hs, tint: skinTint, mirror: mir, w: () => [[BI(hb), 1]] });                 // hypothenar
     if (gloved) P(X(cyl(0.034, 0.033, 0.03, 14, 1, true), [0, -0.001, 0.008], [PI / 2, 0, 0], [1, 0.68, 1]), hb, { ...leather('#2e2018'), mirror: mir, w: () => [[BI(hb), 0.5], [BI('fore' + n), 0.5]] });
+    if (lod >= 2) {   // [u5] far LOD: closed fist (mitten) + thumb blob around the handle
+      P(X(ell(0.043, 0.03, 0.036, 8, 6), [0.002, -0.026, -0.088]), hb, { ...hs, mirror: mir, w: () => [[BI(hb), 1]] });
+      P(X(ell(0.014, 0.013, 0.028, 6, 4), [-0.03, -0.034, -0.062], [0, -0.5, 0]), hb, { ...hs, mirror: mir, w: () => [[BI(hb), 1]] });
+      continue;
+    }
     if (isPlate) {   // back-of-hand plate + knuckle guard
       P(X(ell(0.04, 0.009, 0.042, 14, 6), [0.001, 0.0145, -0.05], [0.06, 0, 0]), hb, { color: lk.primary, surf: 'metal', rough: 0.3, metal: 0.88, mirror: mir, w: () => [[BI(hb), 1]] });
       P(X(cyl(0.006, 0.006, 0.078, 8), [0.0, 0.012, -0.093], [0, 0, PI / 2]), hb, { color: lk.secondary, surf: 'metal', rough: 0.3, metal: 0.88, mirror: mir, w: () => [[BI(hb), 1]] });
@@ -2265,8 +2292,8 @@ export function buildPlayerBody(armorId, opts = {}) {   // [u4] opts.head: visib
       for (let j = 0; j < 3; j++) {
         const bn = `f${fi}${'abc'[j]}${n}`, r0 = f.R[j], r1 = f.R[j + 1];
         P(phalanxGeo(f.L[j], r0, r1, 10), bn, { ...hs, tint: skinTint, w: () => [[BI(bn), 1]] });
-        if (j === 2 && !gloved) P(X(ell(r1 * 0.74, r1 * 0.26, f.L[2] * 0.5, 12, 6), [0, (r0 + r1) * 0.5 * 0.88 - r1 * 0.1, -f.L[2] * 0.6 - r1 * 0.2], [-0.06, 0, 0]), bn, { color: NAIL, surf: 'none', rough: 0.34, metal: 0, w: () => [[BI(bn), 1]] });
-        if (isPlate) P(X(ell(r0 * 1.12, r0 * 0.62, f.L[j] * 0.5, 10, 6), [0, r0 * 0.5, -f.L[j] * 0.5]), bn, { color: lk.primary, surf: 'metal', rough: 0.3, metal: 0.88, w: () => [[BI(bn), 1]] });
+        if (j === 2 && !gloved && !lod) P(X(ell(r1 * 0.74, r1 * 0.26, f.L[2] * 0.5, 12, 6), [0, (r0 + r1) * 0.5 * 0.88 - r1 * 0.1, -f.L[2] * 0.6 - r1 * 0.2], [-0.06, 0, 0]), bn, { color: NAIL, surf: 'none', rough: 0.34, metal: 0, w: () => [[BI(bn), 1]] });
+        if (isPlate && !lod) P(X(ell(r0 * 1.12, r0 * 0.62, f.L[j] * 0.5, 10, 6), [0, r0 * 0.5, -f.L[j] * 0.5]), bn, { color: lk.primary, surf: 'metal', rough: 0.3, metal: 0.88, w: () => [[BI(bn), 1]] });
       }
     });
     { const T = H.thumb;
@@ -2274,7 +2301,7 @@ export function buildPlayerBody(armorId, opts = {}) {   // [u4] opts.head: visib
         const bn = `t${j}${n}`;
         P(phalanxGeo(T.L[j], T.R[j], T.R[j + 1], 10, 0.9), bn, { ...hs, tint: skinTint, w: () => [[BI(bn), 1]] });
       }
-      if (!gloved) P(X(ell(T.R[3] * 0.8, T.R[3] * 0.26, T.L[2] * 0.5, 12, 6), [0, (T.R[2] + T.R[3]) * 0.5 * 0.9 - T.R[3] * 0.1, -T.L[2] * 0.58 - T.R[3] * 0.2], [-0.06, 0, 0]), 't2' + n, { color: NAIL, surf: 'none', rough: 0.34, metal: 0, w: () => [[BI('t2' + n), 1]] });
+      if (!gloved && !lod) P(X(ell(T.R[3] * 0.8, T.R[3] * 0.26, T.L[2] * 0.5, 12, 6), [0, (T.R[2] + T.R[3]) * 0.5 * 0.9 - T.R[3] * 0.1, -T.L[2] * 0.58 - T.R[3] * 0.2], [-0.06, 0, 0]), 't2' + n, { color: NAIL, surf: 'none', rough: 0.34, metal: 0, w: () => [[BI('t2' + n), 1]] });
       if (isPlate) P(X(ell(T.R[1] * 1.12, T.R[1] * 0.62, T.L[1] * 0.5, 10, 6), [0, T.R[1] * 0.5, -T.L[1] * 0.5]), 't1' + n, { color: lk.primary, surf: 'metal', rough: 0.3, metal: 0.88, w: () => [[BI('t1' + n), 1]] });
     }
   }
@@ -2308,9 +2335,12 @@ export function buildPlayerBody(armorId, opts = {}) {   // [u4] opts.head: visib
     g.applyMatrix4(by[pt.bone].matrixWorld);
     out.push({ geo: g, vcol, pbr, surf, glow, skinIndex: si, skinWeight: sw });
   }
-  const geo = mergeParts(out, { colors: true, extra: { glow: 1, pbr: 2, surf: 1, skinIndex: 4, skinWeight: 4 } });
+  geo = mergeParts(out, { colors: true, extra: { glow: 1, pbr: 2, surf: 1, skinIndex: 4, skinWeight: 4 } });
   geo.clearGroups(); out.forEach(p => p.geo.dispose());
   geo.boundingSphere.radius = 3;
+  if (ck) PB_CACHE.set(ck, { geo, refs: 0 });
+  }   // [u5] end of the cached-geometry block
+  const ce = ck ? PB_CACHE.get(ck) : null; if (ce) ce.refs++;
   const material = bodyMat();
   const mesh = new THREE.SkinnedMesh(geo, material);
   mesh.name = 'playerBody'; mesh.frustumCulled = false;
@@ -2318,25 +2348,84 @@ export function buildPlayerBody(armorId, opts = {}) {   // [u4] opts.head: visib
   mesh.bind(new THREE.Skeleton(bones));
   shadowFlags(mesh, true, true);
   const fingers = {}, thumbs = {};
-  for (const s of ['L', 'R']) {
+  if (lod < 2) for (const s of ['L', 'R']) {
     fingers[s] = PLAYER_HAND.fingers.map((f, fi) => ['a', 'b', 'c'].map(k => by[`f${fi}${k}${s}`]));
     thumbs[s] = [by['t0' + s], by['t1' + s], by['t2' + s]];
   }
+  const noF = lod >= 2;
   return {
-    mesh, bones: by, root, fingers, thumbs, armorId, style, nearFade: material.userData.nearFade,
-    fingerRest: { L: fingers.L.map(a => a[0].quaternion.clone()), R: fingers.R.map(a => a[0].quaternion.clone()) },
-    thumbRest: { L: thumbs.L[0].quaternion.clone(), R: thumbs.R[0].quaternion.clone() },
+    mesh, bones: by, root, fingers: noF ? null : fingers, thumbs: noF ? null : thumbs, armorId, style, nearFade: material.userData.nearFade, lod, lodFade: material.userData.lodFade,
+    fingerRest: noF ? null : { L: fingers.L.map(a => a[0].quaternion.clone()), R: fingers.R.map(a => a[0].quaternion.clone()) },
+    thumbRest: noF ? null : { L: thumbs.L[0].quaternion.clone(), R: thumbs.R[0].quaternion.clone() },
     tris: geo.index.count / 3,
-    dispose() { geo.dispose(); material.dispose(); mesh.removeFromParent(); },
+    dispose() { if (ce) { if (--ce.refs <= 0) { PB_CACHE.delete(ck); geo.dispose(); } } else geo.dispose(); material.dispose(); mesh.removeFromParent(); },
   };
 }
 
+
+// [u5] held weapon -> body parts for the far LODs (geometry in the weapon group's space, one colour per material).
+// lod 1: the real geometry (identical shape -> no pop when the real weapon swaps out); lod 2: one box per mesh part.
+const _avgCol = new Map();
+function texAvg(t) {
+  const k = t?.uuid; if (!k) return null; if (_avgCol.has(k)) return _avgCol.get(k);
+  let c = null;
+  try { const img = t.image; if (img && (img.width || img.videoWidth)) { const cv = document.createElement('canvas'); cv.width = cv.height = 4; const x = cv.getContext('2d'); x.drawImage(img, 0, 0, 4, 4); const d = x.getImageData(0, 0, 4, 4).data; let r = 0, g = 0, b = 0; for (let i = 0; i < 64; i += 4) { r += d[i]; g += d[i + 1]; b += d[i + 2]; } c = new THREE.Color().setRGB(r / 4080, g / 4080, b / 4080, THREE.SRGBColorSpace); } } catch (_) { c = null; }
+  if (c) _avgCol.set(k, c); return c;
+}
+function matLook(m) {
+  const col = (m.color ? m.color.clone() : new THREE.Color(1, 1, 1));
+  const a = texAvg(m.map); if (a) col.multiply(a); else if (m.map) col.multiplyScalar(0.55);
+  const e = m.emissive, ei = (m.emissiveIntensity ?? 1) * (e ? Math.max(e.r, e.g, e.b) : 0);
+  if (ei > 0.15) return { color: e.clone().multiplyScalar(1 / Math.max(e.r, e.g, e.b, 1e-4)), glow: Math.min(2.5, ei), rough: 0.4, metal: 0 };
+  return { color: col, glow: 0, rough: m.roughness ?? 0.5, metal: m.metalness ?? 0 };
+}
+export function weaponLodParts(w, lod = 1) {
+  const out = []; if (!w?.group) return out;
+  const g = w.group, inv = new THREE.Matrix4(), rel = new THREE.Matrix4();
+  g.updateMatrixWorld(true); inv.copy(g.matrixWorld).invert();
+  g.traverse((o) => {
+    if (!o.isMesh || !o.geometry?.attributes?.position || o.visible === false) return;
+    rel.multiplyMatrices(inv, o.matrixWorld);
+    const mats = Array.isArray(o.material) ? o.material : [o.material];
+    const src = o.geometry, groups = Array.isArray(o.material) && src.groups.length ? src.groups : [{ start: 0, count: src.index ? src.index.count : src.attributes.position.count, materialIndex: 0 }];
+    for (const gr of groups) {
+      const m = mats[gr.materialIndex] || mats[0]; if (!m || m.visible === false || m.transparent || m.opacity < 1) continue;   // glow/trail cards stay out
+      let geo;
+      if (lod >= 2) {
+        if (!src.boundingBox) src.computeBoundingBox();
+        const bb = src.boundingBox, sz = new V3(), c = new V3(); bb.getSize(sz); bb.getCenter(c);
+        if (gr !== groups[0]) continue;   // one box per mesh
+        const dims = [sz.x, sz.y, sz.z].sort((a, b) => b - a); if (dims[1] > 0.12) continue;   // a merged multi-part fitting: its box would be a slab
+        geo = new THREE.BoxGeometry(Math.max(sz.x, 0.004), Math.max(sz.y, 0.004), Math.max(sz.z, 0.004)); geo.translate(c.x, c.y, c.z);
+      } else {
+        const idx = src.index ? src.index.array : null, pa = src.attributes.position, na = src.attributes.normal;
+        const n = gr.count, pos = new Float32Array(n * 3), nor = new Float32Array(n * 3);
+        for (let i = 0; i < n; i++) { const v = idx ? idx[gr.start + i] : gr.start + i; pos[i * 3] = pa.getX(v); pos[i * 3 + 1] = pa.getY(v); pos[i * 3 + 2] = pa.getZ(v); if (na) { nor[i * 3] = na.getX(v); nor[i * 3 + 1] = na.getY(v); nor[i * 3 + 2] = na.getZ(v); } }
+        geo = new THREE.BufferGeometry(); geo.setAttribute('position', new THREE.BufferAttribute(pos, 3)); if (na) geo.setAttribute('normal', new THREE.BufferAttribute(nor, 3)); else geo.computeVertexNormals();
+        geo = mergeVertices(geo);
+      }
+      geo.applyMatrix4(rel);
+      out.push({ geo, ...matLook(m) });
+    }
+  });
+  return out;
+}
+function mergeVertices(g) {   // tiny indexer (de-duplicate identical position+normal) so the body assembler gets an indexed geometry
+  const p = g.attributes.position, n = g.attributes.normal, map = new Map(), P = [], N = [], I = [];
+  for (let i = 0; i < p.count; i++) {
+    const k = `${Math.round(p.getX(i) * 1e5)},${Math.round(p.getY(i) * 1e5)},${Math.round(p.getZ(i) * 1e5)},${Math.round(n.getX(i) * 100)},${Math.round(n.getY(i) * 100)},${Math.round(n.getZ(i) * 100)}`;
+    let j = map.get(k); if (j === undefined) { j = P.length / 3; map.set(k, j); P.push(p.getX(i), p.getY(i), p.getZ(i)); N.push(n.getX(i), n.getY(i), n.getZ(i)); }
+    I.push(j);
+  }
+  const o = new THREE.BufferGeometry(); o.setAttribute('position', new THREE.Float32BufferAttribute(P, 3)); o.setAttribute('normal', new THREE.Float32BufferAttribute(N, 3)); o.setIndex(I);
+  g.dispose(); return o;
+}
 
 // =====================================================================================
 // module API
 // =====================================================================================
 export { mergeParts };
-export const api = { buildWeapon, buildEnemy, buildBoss, buildNPC, buildAvatar, buildArmorHands, armorLook, buildPlayerBody, PLAYER_HAND, PLAYER_DIMS };   // [u3] buildPlayerBody
+export const api = { buildWeapon, buildEnemy, buildBoss, buildNPC, buildAvatar, buildArmorHands, armorLook, buildPlayerBody, PLAYER_HAND, PLAYER_DIMS, weaponLodParts };   // [u5] weaponLodParts   // [u3] buildPlayerBody
 export function init(game) {
   G = game || null;
   if (G) G.models = api;

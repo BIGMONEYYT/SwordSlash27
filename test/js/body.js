@@ -42,7 +42,7 @@ export function init(g) {
   for (const ev of ['equip', 'itemsChanged', 'levelUp']) game.on(ev, () => { LOCAL.dirty = true; });
   game.on('areaChanged', () => { LOCAL.st.reset = true; });
   game.on('playerRespawn', () => { LOCAL.st.reset = true; });
-  Object.assign(api, { update, rebuild: () => { LOCAL.dirty = true; }, handPose, info, solveGrip, createRemote });
+  Object.assign(api, { update, rebuild: () => { LOCAL.dirty = true; }, handPose, info, solveGrip, createRemote, remoteStats });   // [u5] remoteStats
   Object.defineProperty(api, 'bodyData', { get: () => LOCAL.B });
   Object.defineProperty(api, 'yaw', { get: () => LOCAL.st.yaw });
   inited = true;
@@ -232,6 +232,7 @@ function handTarget(hand, outPos, outQuat) {   // -> state: 'hold' | 'second' | 
 }
 function handPose(hand) { const h = LOCAL?.st.hand[hand]; return h ? { pos: h.pos, quat: h.quat, state: h.src } : null; }
 function poseFingers(hand, state, dt) {
+  if (!B.fingers) return;   // [u5] far LOD body: mitten fists, no finger bones
   const h = st.hand[hand], inp = I.src.inp(hand), C = I.src.combat(), side = hand === 'left' ? 'L' : 'R';
   let fT, tT;
   if (state === 'hold' || state === 'second') { const g = solveGrip(C.weapon.gripRadius || 0.016); fT = g.fingers; tT = g.thumb; }
@@ -266,6 +267,7 @@ function poseFingers(hand, state, dt) {
 
 /* ---------------- main update ---------------- */
 function update(dt) {
+  if (inited) manageRemotes();   // [u5] remote players' LOD / shadow ranking (before net.js poses them)
   if (!inited || !LOCAL || !ensureBuilt(LOCAL)) return;
   LOCAL.B.mesh.visible = api.visible;
   runInstance(LOCAL, dt);
@@ -438,28 +440,103 @@ function info(inst = LOCAL) {
 // const rb = game.body.createRemote({ armorId });  then every frame write rb.state (head/hands/holding/...) and call rb.update(dt).
 // rb.state = { head:{pos,quat}, hands:{left|right:{connected, pos, quat, trigger, squeeze, point}}, holding, holderQuat, hasHolderQuat,
 //              gripped, visible }.  rb.setArmor(id), rb.setWeapon(itemDef|null, upg, mainHand), rb.reset(), rb.dispose()
+// [u5] 10-player LOD (Quest budget with 9 others in view): 0 = full body + real weapon (< 8 m, at most MAX_FULL nearest
+// players), 1 = reduced body with the weapon merged in (1 draw call, 8-25 m or crowd overflow), 2 = far body (mitten fists,
+// no finger bones, box weapon, posed at 1/3 rate, > 25 m). LOD switches cross-fade (complementary dither, no popping);
+// frustum-culled players aren't posed or drawn; only the nearest MAX_SHADOW players cast shadows. Geometry is shared between
+// players with the same armour/weapon (models.js cache). game.body.remoteStats() -> numbers for tests.
+const LOD_NEAR = 8, LOD_FAR = 25, LOD_HYST = 1, MAX_FULL = 3, MAX_SHADOW = 2, SHADOW_D = 14, FADE_T = 0.35, VIS_D = 70;
+const REMOTES = new Set(); let remoteSeq = 0, buildsThisFrame = 0, buildFrame = -1;
+const _rank = [];
+const byDist = (a, b) => a.dist - b.dist;
+function manageRemotes() {   // once per frame (body.update, before net.js poses the remotes): pick LODs + shadow casters
+  if (!REMOTES.size) return;
+  _rank.length = 0;
+  for (const inst of REMOTES) if (inst.alive && inst.inView) _rank.push(inst); else { inst.wantLod = inst.dist > LOD_FAR ? 2 : 1; inst.cast = false; }
+  _rank.sort(byDist);
+  let full = 0, sh = 0;
+  for (const inst of _rank) {
+    const d = inst.dist, cur = inst.lod;
+    let w = d < LOD_NEAR + (cur === 0 ? LOD_HYST : -LOD_HYST) ? 0 : d > LOD_FAR + (cur === 2 ? -LOD_HYST * 2 : LOD_HYST * 2) ? 2 : 1;
+    if (api.forceLod != null) w = api.forceLod;   // tests
+    else if (w === 0) { if (full >= MAX_FULL) w = 1; else full++; }
+    inst.wantLod = w;
+    inst.cast = w < 2 && d < SHADOW_D && sh < MAX_SHADOW; if (inst.cast) sh++;
+  }
+}
+let _fr = null;
+function viewFrustum() {
+  if (!_fr) _fr = { f: new THREE.Frustum(), m: new THREE.Matrix4(), frame: -1, cam: V(), sph: new THREE.Sphere() };
+  if (_fr.frame === game.frameNo) return _fr; _fr.frame = game.frameNo;
+  const xr = game.renderer?.xr, cam = xr?.isPresenting ? xr.getCamera() : game.camera;
+  cam.updateMatrixWorld?.(); if (cam !== game.camera) game.camera.updateMatrixWorld();
+  _fr.m.multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse); _fr.f.setFromProjectionMatrix(_fr.m);
+  game.camera.getWorldPosition(_fr.cam);
+  return _fr;
+}
+function copyPose(dst, src) {   // fading-out LOD mesh follows the active one (bones by name; finger bones only if both have them)
+  for (const name in dst.bones) {
+    const a = dst.bones[name], b = src.bones[name]; if (!b) continue;
+    a.position.copy(b.position); a.quaternion.copy(b.quaternion); a.scale.copy(b.scale);
+  }
+  dst.mesh.updateMatrixWorld(true);
+}
 function createRemote(opts = {}) {
   const ONE = new THREE.Vector3(1, 1, 1);
   const hand = () => ({ connected: false, grip: true, pos: V(), quat: Q(), trigger: 0, squeeze: 0, a: 0, b: 0, point: false });
   const R = { head: { pos: V(), quat: Q() }, hands: { left: hand(), right: hand() }, holding: false, holderQuat: Q(), hasHolderQuat: false, gripped: false, visible: true };
   let armorId = opts.armorId ?? null, weapon = null, wKey = '', mainHand = 'right', offHand = 'left', twoHanded = false;
   const holder = new THREE.Group(); holder.name = 'remoteWeapon'; holder.visible = false; game.scene.add(holder);
-  const C = { get weapon() { return weapon; }, holder, get mainHand() { return mainHand; }, get offHand() { return offHand; }, get twoHanded() { return twoHanded; }, get gripped() { return R.gripped && twoHanded; } };
+  const holdingNow = () => !!weapon && R.holding;
+  // hands grip the (possibly hidden, far-LOD) weapon: handTarget only needs holder.visible = "is holding"
+  const holderProxy = { get visible() { return holdingNow(); } };
+  const C = { get weapon() { return weapon; }, holder: holderProxy, get mainHand() { return mainHand; }, get offHand() { return offHand; }, get twoHanded() { return twoHanded; }, get gripped() { return R.gripped && twoHanded; } };
   const src = {
     remote: true, head: () => R.head, inp: (h) => R.hands[h], combat: () => C, armor: () => armorId, rigYaw: () => 0, hopY: () => 0,
     gripMatrix(h, out) { const x = R.hands[h]; return out.compose(x.pos, x.quat, ONE); }, pointing: (h) => !!R.hands[h].point,
   };
-  const inst = { B: null, cur: undefined, dirty: true, st: newState(), src, remote: true, visible: true };
-  const tq = Q(), camP = V();
+  const inst = { B: null, Bs: [null, null, null], cur: undefined, dirty: true, st: newState(), src, remote: true, visible: true,
+    idx: remoteSeq++, lod: -1, wantLod: 1, dist: 1e9, inView: true, cast: false, alive: true, fade: null, acc: 0 };
+  REMOTES.add(inst);
+  const tq = Q(), _wp = V(), _wq = Q(), _ws = V();
+  const keyFor = (lod) => (armorId ?? 'none') + '|h|' + lod + (lod > 0 ? '|' + wKey : '');
+  function dropLods() { for (let i = 0; i < 3; i++) { const b = inst.Bs[i]; if (b) { b.dispose(); inst.Bs[i] = null; } } inst.B = null; inst.fade = null; inst.lod = -1; }
+  function getLod(lod, force) {   // built LOD body or null (at most one geometry build per frame unless forced)
+    const k = keyFor(lod); let b = inst.Bs[lod];
+    if (b && b.key === k) return b;
+    if (buildFrame !== game.frameNo) { buildFrame = game.frameNo; buildsThisFrame = 0; }
+    if (!force && buildsThisFrame > 0) return null;
+    const M = game.models; if (!M?.buildPlayerBody) return null;
+    try {
+      buildsThisFrame++;
+      const w = weapon;
+      const nb = M.buildPlayerBody(armorId, { head: true, lod, cacheKey: k, weapon: lod > 0 && w && M.weaponLodParts ? () => M.weaponLodParts(w, lod) : null });
+      nb.key = k; nb.mesh.name = 'remoteBody' + lod; nb.mesh.visible = false; game.scene.add(nb.mesh);
+      if (b) b.dispose(); inst.Bs[lod] = nb; return nb;
+    } catch (e) { console.error('[body] remote build failed', e); return null; }
+  }
+  function setFade(b, k, dir) { if (b?.lodFade) b.lodFade.set(k, dir); }
+  function switchTo(lod, instant) {
+    const nb = getLod(lod, instant || !inst.B); if (!nb) return false;   // not built yet: keep the current LOD this frame
+    const old = inst.B;
+    if (old && old !== nb) copyPose(nb, old);
+    inst.B = nb; inst.cur = armorId;
+    if (old && old !== nb && !instant) { inst.fade = { from: old, t: 0 }; }
+    else { if (old && old !== nb) { old.mesh.visible = false; setFade(old, 1, 0); } inst.fade = null; setFade(nb, 1, 0); }
+    if (inst.fade) { const of = inst.fade.from; setFade(of, 0, -1); setFade(nb, 0, 1); }
+    inst.lod = lod; return true;
+  }
   const self = {
     state: R, holder,
-    get mesh() { return inst.B?.mesh || null; }, get weapon() { return weapon; }, get mainHand() { return mainHand; },
-    setArmor(id) { id = id ?? null; if (id !== armorId) { armorId = id; inst.dirty = true; } },
+    get mesh() { return inst.B?.mesh || null; }, get weapon() { return weapon; }, get mainHand() { return mainHand; }, get lod() { return inst.lod; },
+    setArmor(id) { id = id ?? null; if (id !== armorId) { armorId = id; dropLods(); inst.dirty = true; } },
     setWeapon(def, upg = 0, mh = 'right') {
       mainHand = mh === 'left' ? 'left' : 'right'; offHand = mainHand === 'right' ? 'left' : 'right';
       const key = def ? def.id + ':' + (upg | 0) : '';
       if (key === wKey) return; wKey = key;
       if (weapon) { holder.remove(weapon.group); try { weapon.dispose?.(); } catch (_) {} weapon = null; }
+      if (inst.fade) { inst.fade.from.mesh.visible = false; setFade(inst.fade.from, 1, 0); setFade(inst.B, 1, 0); inst.fade = null; }
+      for (const i of [1, 2]) { const b = inst.Bs[i]; if (b) { if (inst.B === b) { inst.B = null; inst.lod = -1; } b.dispose(); inst.Bs[i] = null; } }   // far LODs carry the weapon: rebuild
       twoHanded = false; if (!def) return;
       try { weapon = game.models?.buildWeapon?.(def, { upg: upg | 0 }) || null; } catch (e) { console.warn('[body] remote weapon', e); }
       if (!weapon?.group) { weapon = null; return; }
@@ -471,23 +548,61 @@ function createRemote(opts = {}) {
     },
     reset() { inst.st.reset = true; },
     update(dt) {
-      if (!inited || !ensureBuilt(inst)) return;
-      // budget: far players aren't drawn (fog), only near ones cast a shadow
-      game.camera.getWorldPosition(camP); const dCam = camP.distanceTo(R.head.pos);
-      const vis = R.visible !== false && dCam < 70; inst.B.mesh.visible = vis;
-      const cast = dCam < 14; if (inst.B.mesh.castShadow !== cast) { inst.B.mesh.castShadow = cast; inst.B.mesh.userData.castShadow = cast; }
-      holder.visible = vis && !!weapon && R.holding;
-      if (!vis) return;
-      if (holder.visible) {
+      if (!inited) return;
+      const fr = viewFrustum();
+      inst.dist = fr.cam.distanceTo(R.head.pos);
+      fr.sph.center.copy(R.head.pos); fr.sph.center.y -= 0.6; fr.sph.radius = 1.7;
+      inst.inView = fr.f.intersectsSphere(fr.sph) || inst.dist < 2.5;
+      const vis = R.visible !== false && inst.dist < VIS_D && inst.inView;
+      // LOD choice (manageRemotes ranked everyone last frame); first frame: by distance
+      let want = inst.lod < 0 ? (inst.dist < LOD_NEAR ? 0 : inst.dist > LOD_FAR ? 2 : 1) : inst.wantLod;
+      if (!inst.B || want !== inst.lod) {
+        if (!inst.B) { if (!switchTo(want, true) && !switchTo(2, true)) return; }
+        else if (!inst.fade) switchTo(want, !vis);
+      }
+      if (inst.fade) {   // advance the cross-fade
+        const f = inst.fade; f.t += dt; const k = Math.min(1, f.t / FADE_T);
+        setFade(inst.B, k, 1); setFade(f.from, k, -1);
+        if (k >= 1 || !vis) { f.from.mesh.visible = false; setFade(f.from, 1, 0); setFade(inst.B, 1, 0); inst.fade = null; }
+      }
+      const B0 = inst.B, M = B0.mesh;
+      M.visible = vis; if (inst.fade) inst.fade.from.mesh.visible = vis;
+      const cast = vis && inst.cast; if (M.castShadow !== cast) { M.castShadow = cast; M.userData.castShadow = cast; }
+      if (inst.fade && inst.fade.from.mesh.castShadow) { inst.fade.from.mesh.castShadow = false; inst.fade.from.mesh.userData.castShadow = false; }
+      // the real weapon only for the full LOD (during a fade: swaps at the half-way point)
+      const holding = holdingNow();
+      const realW = inst.lod === 0 ? !(inst.fade && inst.fade.t < FADE_T * 0.5) : !!(inst.fade && inst.fade.from.lod === 0 && inst.fade.t < FADE_T * 0.5);
+      holder.visible = vis && holding && realW;
+      inst.acc += dt;
+      if (!vis) { if (inst.acc > 0.5) inst.acc = 0.5; return; }
+      if (inst.lod === 2 && !inst.fade && (game.frameNo + inst.idx) % 3 !== 0) return;   // far: posed at 1/3 rate
+      const sdt = inst.acc; inst.acc = 0;
+      if (holding) {
         const mh = R.hands[mainHand];
         holder.position.copy(mh.pos);
         if (R.hasHolderQuat) holder.quaternion.copy(R.holderQuat); else holder.quaternion.copy(tq.copy(mh.quat).multiply(GRIP_Q));
         holder.updateMatrixWorld(true);
       }
-      runInstance(inst, dt);
+      // merged weapon bone follows the held weapon (collapsed when not holding)
+      for (const b of inst.fade ? [B0, inst.fade.from] : [B0]) {
+        const wb = b.bones.weap; if (!wb) continue;
+        if (holding) { weapon.group.matrixWorld.decompose(_wp, _wq, _ws); wb.position.copy(_wp); wb.quaternion.copy(_wq); wb.scale.set(1, 1, 1); }
+        else wb.scale.set(0, 0, 0);
+      }
+      inst.cur = armorId;
+      runInstance(inst, sdt);
+      if (inst.fade) copyPose(inst.fade.from, B0);
     },
-    info: () => info(inst),
-    dispose() { if (weapon) { try { weapon.dispose?.(); } catch (_) {} } holder.removeFromParent(); inst.B?.dispose(); inst.B = null; },
+    info: () => ({ ...(info(inst) || {}), lod: inst.lod, dist: inst.dist, inView: inst.inView, cast: inst.cast, fading: !!inst.fade }),
+    dispose() { inst.alive = false; REMOTES.delete(inst); if (weapon) { try { weapon.dispose?.(); } catch (_) {} } holder.removeFromParent(); dropLods(); },
   };
   return self;
+}
+function remoteStats() {
+  const out = { n: 0, lod: [0, 0, 0], culled: 0, shadows: 0, tris: 0 };
+  for (const inst of REMOTES) {
+    out.n++; if (inst.lod >= 0) out.lod[inst.lod]++; if (!inst.inView) out.culled++;
+    if (inst.B?.mesh.visible) { out.tris += inst.B.tris; if (inst.B.mesh.castShadow) out.shadows++; }
+  }
+  return out;
 }

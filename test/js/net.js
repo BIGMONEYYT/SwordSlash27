@@ -2,7 +2,19 @@
 // Transport: PeerJS (global `Peer`, free public broker) star topology — room host holds the id `ss27rpg-<area>-<n>` and relays.
 //            `?net=bc` = BroadcastChannel transport (two tabs, local testing), `?net=off` = solo.
 // See the API object at the bottom; UI events: net:status net:players net:party net:request net:requestClosed net:trade net:duel
-const MAX_PER_ROOM = 8, SHARDS = 6, POSE_HZ = 15, SNAP_HZ = 10, TIMEOUT = 9000;
+// [u5] Gorilla-Tag-style transport (Helper 1). Rooms: max 10, per mode + area, quick-join fills the fullest public room;
+//   private rooms by code. API (for ui.js "Room" page):
+//     net.roomInfo -> { private:bool, code:'AB12C'|null, label, shard:n|null, count, max:10, isHost, connected, players:[{pid,name,me}] }
+//     net.quickJoin()            leave private room (if any) and quick-join a public room in this area
+//     net.privateRoom(code|null) join/create private room CODE (applies in every area; party members follow); null = back to public
+//     net.roomCode               current private code or null;  net.makeCode() -> new random 5-char code (no 0/O/1/I/L)
+//     event 'net:room' (roomInfo) whenever the room / its players change
+//   Channels: reliable-ordered (JSON events) + unreliable-unordered (binary poses, net.sendFast JSON). Poses: compact binary,
+//   30 Hz, seq + sender ts. Receive hook for the interpolator: if game.netsync exists, net.js calls
+//     game.netsync.push(r, snap /*Float32Array SNAP_N*/, ts /*sender ms*/, seq) and game.netsync.sample(r, out, nowMs) -> bool
+//   (falls back to the built-in 100 ms snapshot interpolation). `?netsim=ping,jitter,loss` (ms, ms, %) simulates a bad network
+//   on everything this page receives (reliable: delayed in order; unreliable: delayed, reordered, dropped).
+const POSE_HZ = 30, SNAP_HZ = 15, TIMEOUT = 6000;   // [u5] 30 Hz binary poses, 15 Hz enemy snapshots (unreliable)
 const DUEL_HP = 200;
 let game = null, T = null, mode = 'off';
 let selfPid = '', room = null, area = null, joining = false, joinSeq = 0;
@@ -17,7 +29,6 @@ const status = { enabled: false, connected: false, room: '', roomLabel: '', isHo
 const AREA_NAMES = { hub: 'Emberhold' };
 const r3 = (x) => Math.round(x * 1000) / 1000;
 const now = () => performance.now();
-let clientPeer = null;
 // [u3] PvP Mode: 'normal' | 'pvp'. Part of every room id, so PvP-Mode players only ever meet PvP-Mode players.
 let gameMode = 'normal';
 const MODE_KEY = 'ss27rpg-mode';
@@ -36,162 +47,470 @@ function myInfo() {
 function setStatus(o) { Object.assign(status, o); status.peers = remotes.size; emit('net:status', status); }
 function areaName(a) { return AREA_NAMES[a] || game.data?.FLOORS?.find((f) => f.id === a)?.name || a; }
 
-/* ======================= transports ======================= */
-// A room: { isHost, hostPid, label, send(msg) (msg.to optional), close() } with callbacks set by net: onMsg(msg), onGone(pid), onHost(), onLost()
-function peerOpts() { return { debug: 0, config: { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }, { urls: 'stun:global.stun.twilio.com:3478' }] } }; }
-function waitPeer(peer, ms = 9000) {
+/* ======================= [u5] transports (Gorilla-Tag-style rooms) ======================= */
+// PeerJS star per room: the room host holds the broker id `<prefix>-<area>-<n>` (public shard n) or `<prefix>-x<CODE>-<area>`
+// (private) and relays. Every player also owns a personal broker id `ss27rpg-p-<pid>` (mePeer) used to probe/join rooms and
+// as the deterministic migration target: when the host leaves, the first member of the host's roster (join order) becomes
+// host on its mePeer immediately (others connect straight to it, < 2 s) and re-claims the room id in the background.
+// Each link = PeerJS reliable-ordered DataConnection (JSON events) + a negotiated unreliable-unordered RTCDataChannel on the
+// same RTCPeerConnection ({ordered:false, maxRetransmits:0}) for binary poses / net.sendFast; if that channel can't open
+// (old browser, mock), poses fall back to the reliable channel (base64).
+const ROOM_MAX = 10, SHARDS = 12, BATCH = 4, HB_MS = 1000, DEAD_MS = 4000, U_ID = 37, FAR2 = 20 * 20;
+const CODE_CHARS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';   // no 0/O, 1/I/L
+let privCode = null, myPeerId = '', mePeer = null, mePeerP = null, netsim = null, hiddenAt = 0;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+function iceServers() {
+  return [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: ['turn:eu-0.turn.peerjs.com:3478', 'turn:us-0.turn.peerjs.com:3478'], username: 'peerjs', credential: 'peerjsp' },   // PeerJS 1.5 default TURN
+    { urls: ['turn:openrelay.metered.ca:80', 'turn:openrelay.metered.ca:443?transport=tcp'], username: 'openrelayproject', credential: 'openrelayproject' },   // fallback (TCP 443 passes strict hotspots); ICE just skips dead servers
+  ];
+}
+function peerOpts() { return { debug: 0, pingInterval: 3000, config: { iceServers: iceServers(), sdpSemantics: 'unified-plan' } }; }
+function waitPeer(peer, ms = 6000) {
   return new Promise((res) => {
     let done = false; const fin = (v) => { if (!done) { done = true; clearTimeout(to); res(v); } };
     const to = setTimeout(() => fin({ err: 'timeout' }), ms);
     peer.on('open', () => fin({ ok: true })); peer.on('error', (e) => fin({ err: e?.type || 'error' }));
   });
 }
-async function getClientPeer() {
-  if (clientPeer && !clientPeer.destroyed && !clientPeer.disconnected) return clientPeer;
-  try { clientPeer?.destroy(); } catch (_) {}
-  for (let i = 0; i < 3; i++) {
-    const p = new window.Peer('ss27rpg-p-' + selfPid + (i ? '-' + Math.random().toString(36).slice(2, 6) : ''), peerOpts());
-    const r = await waitPeer(p); if (r.ok) { clientPeer = p; p.on('disconnected', () => { try { p.reconnect(); } catch (_) {} }); return p; }
-    try { p.destroy(); } catch (_) {}
-    if (r.err !== 'unavailable-id') await sleep(800);
+function cleanCode(c) { c = String(c || '').toUpperCase().replace(/O/g, '0').replace(/[IL]/g, '1').replace(/[^A-Z0-9]/g, ''); c = [...c].filter((ch) => CODE_CHARS.includes(ch)).join(''); return c.length >= 4 && c.length <= 6 ? c : null; }
+function makeCode() { let s = ''; const a = new Uint32Array(5); crypto.getRandomValues(a); for (const v of a) s += CODE_CHARS[v % CODE_CHARS.length]; return s; }
+function roomLabel(areaId, info) { return info.code ? `${modeTag()}Private room ${info.code}` : `${modeTag()}${areaName(areaId)} · Room ${info.shard}`; }
+
+// ---- ?netsim=ping,jitter,loss : everything this page RECEIVES is delayed (ping/2 + rand*jitter ms); unreliable is also dropped
+function parseNetsim() {
+  const q = new URLSearchParams(location.search).get('netsim'); if (!q) return null;
+  const [p, j, l] = q.split(',').map(Number); return { ping: p || 0, jitter: j || 0, loss: (l || 0) / 100, relT: 0 };
+}
+function inbound(reliable, fn) {
+  const S = netsim; if (!S) { fn(); return; }
+  if (!reliable && Math.random() < S.loss) return;
+  const t = now(); let at = t + S.ping / 2 + Math.random() * S.jitter;
+  if (reliable) { at = Math.max(at, S.relT); S.relT = at; }
+  setTimeout(fn, at - t);
+}
+
+// ---- my personal broker peer
+async function getMePeer() {
+  if (mePeer && !mePeer.destroyed) { if (mePeer.disconnected) try { mePeer.reconnect(); } catch (_) {} return mePeer; }
+  if (mePeerP) return mePeerP;
+  mePeerP = (async () => {
+    for (let i = 0; i < 4; i++) {
+      const id = 'ss27rpg-p-' + selfPid + (i ? '-' + Math.random().toString(36).slice(2, 6) : '');
+      const p = new window.Peer(id, peerOpts()); const r = await waitPeer(p, 6000);
+      if (r.ok) { mePeer = p; myPeerId = id; wireMePeer(p); log('mePeer', id); return p; }
+      try { p.destroy(); } catch (_) {}
+      if (r.err !== 'unavailable-id') await sleep(500 * (i + 1));
+    }
+    return null;
+  })();
+  try { return await mePeerP; } finally { mePeerP = null; }
+}
+function wireBroker(p, isAlive) {   // keep the broker websocket up (only needed for discovery / new joins; links are P2P)
+  let tries = 0;
+  const kick = () => {
+    if (p.destroyed || !isAlive()) return; if (!p.disconnected) { tries = 0; return; }
+    try { p.reconnect(); } catch (_) {}
+    setTimeout(kick, Math.min(8000, 700 * 2 ** tries++));
+  };
+  p.on('disconnected', () => setTimeout(kick, 200));
+  p.on('error', (e) => { if (/network|server-error|socket/.test(e?.type || '')) setTimeout(kick, 500); });
+  return kick;
+}
+function wireMePeer(p) {
+  p.on('connection', (conn) => onIncoming(conn));
+  p.kick = wireBroker(p, () => mePeer === p);
+  p.on('close', () => { if (mePeer === p) mePeer = null; });
+}
+// someone connected to my personal id: if I host, accept; otherwise answer probes/hellos (redirect to my host)
+function onIncoming(conn) {
+  if (room && room.isHost && !room.closed && room.accept) { room.accept(wrapLink(conn)); return; }
+  const L = wrapLink(conn);
+  L.onMsg = (m) => {
+    if (room && room.isHost && !room.closed && room.accept) { room.accept(L, m); return; }   // became host meanwhile
+    if (m.t === 'probe') L.send({ t: 'count', n: 0, max: ROOM_MAX, notHost: true });
+    else if (m.t === 'hello') L.send(room && !room.closed && room.hostPeerId ? { t: 'redirect', to: room.hostPeerId } : { t: 'notyet' });
+    else return;
+    setTimeout(() => L.close(), 400);
+  };
+}
+
+// ---- link = reliable PeerJS DataConnection + negotiated unreliable channel
+function b64(buf) { const u = new Uint8Array(buf); let s = ''; for (let i = 0; i < u.length; i++) s += String.fromCharCode(u[i]); return btoa(s); }
+function unb64(s) { const b = atob(s), u = new Uint8Array(b.length); for (let i = 0; i < b.length; i++) u[i] = b.charCodeAt(i); return u.buffer; }
+function wrapLink(conn) {
+  const L = { conn, u: null, last: now(), closed: false, onMsg: null, onBin: null, onClose: null, peer: conn.peer };
+  const fail = () => { if (L.closed) return; L.closed = true; try { L.u?.close(); } catch (_) {} try { conn.close(); } catch (_) {} const f = L.onClose; L.onClose = null; f?.(); };
+  conn.on('data', (m) => {
+    L.last = now(); if (!m || typeof m !== 'object') return;
+    inbound(true, () => {
+      if (L.closed) return;
+      if (m.t === 'pb') { if (typeof m.b === 'string') try { L.onBin?.(unb64(m.b)); } catch (_) {} return; }
+      if (m.t === 'fj') { try { const j = JSON.parse(m.j); if (j && typeof j === 'object') L.onMsg?.(j, true); } catch (_) {} return; }
+      L.onMsg?.(m, false);
+    });
+  });
+  conn.on('close', fail); conn.on('error', () => {});
+  const setupU = () => {
+    const pc = conn.peerConnection; if (L.u || L.closed || !pc?.createDataChannel) return;
+    try {
+      const u = pc.createDataChannel('u', { negotiated: true, id: U_ID, ordered: false, maxRetransmits: 0 });
+      u.binaryType = 'arraybuffer'; L.u = u;
+      u.onmessage = (ev) => {
+        L.last = now(); const d = ev.data;
+        inbound(false, () => {
+          if (L.closed) return;
+          if (typeof d === 'string') { try { const j = JSON.parse(d); if (j && typeof j === 'object') L.onMsg?.(j, true); } catch (_) {} }
+          else if (d instanceof ArrayBuffer) L.onBin?.(d);
+        });
+      };
+      u.onclose = () => { if (L.u === u) L.u = null; };
+    } catch (err) { log('u-channel', err?.message || err); }
+  };
+  if (conn.open) setupU(); else conn.on('open', setupU);
+  L.send = (m) => { if (!L.closed && conn.open) try { conn.send(m); } catch (_) {} };
+  L.sendU = (data) => {   // ArrayBuffer (binary pose) or string (JSON); unreliable when possible
+    if (L.closed) return;
+    const u = L.u;
+    if (u && u.readyState === 'open') { if (u.bufferedAmount < 24000) try { u.send(data); } catch (_) {} return; }   // congested -> drop (never queue stale poses)
+    if (!conn.open || (conn.dataChannel?.bufferedAmount || 0) > 65536) return;
+    try { conn.send(typeof data === 'string' ? { t: 'fj', j: data } : { t: 'pb', b: b64(data) }); } catch (_) {}
+  };
+  L.close = fail;
+  return L;
+}
+function connectTo(peer, id, ms = 3000) {
+  return new Promise((res) => {
+    let done = false; const fin = (v) => { if (!done) { done = true; clearTimeout(to); peer.off?.('error', onErr); res(v); } };
+    let conn; try { conn = peer.connect(id, { serialization: 'json', reliable: true, label: 'r' }); } catch (_) { res({ err: 'error' }); return; }
+    if (!conn) { res({ err: 'error' }); return; }
+    const to = setTimeout(() => { try { conn.close(); } catch (_) {} fin({ err: 'timeout' }); }, ms);
+    const onErr = (e) => { if (e?.type === 'peer-unavailable' && (!e.message || String(e.message).endsWith(' ' + id))) { try { conn.close(); } catch (_) {} fin({ err: 'none' }); } };
+    peer.on('error', onErr);
+    conn.on('open', () => fin({ L: wrapLink(conn) }));
+    conn.on('error', () => fin({ err: 'error' }));
+  });
+}
+function ask(L, msg, types, ms) {
+  return new Promise((res) => {
+    let done = false; const prev = L.onClose;
+    const fin = (v) => { if (done) return; done = true; clearTimeout(to); L.onMsg = null; L.onClose = prev; res(v); };
+    const to = setTimeout(() => fin(null), ms);
+    L.onMsg = (m) => { if (types.includes(m.t)) fin(m); };
+    L.onClose = () => { fin(null); };
+    L.send(msg);
+  });
+}
+const helloMsg = () => ({ t: 'hello', pid: selfPid, peerId: myPeerId, name: me().name || 'Player' });
+
+// ---- host side
+function makeHost(areaId, info, prevRoster) {
+  const R = { isHost: true, hostPid: selfPid, hostPeerId: myPeerId, label: roomLabel(areaId, info), code: info.code || null, shard: info.shard || null, roomId: info.roomId, closed: false, members: new Map(), claim: null, slot: 0, hx: 0, hz: 0 };
+  const prevSlot = new Map((prevRoster || []).map((e) => [e[0], e[2]])); const used = new Set();
+  R.slot = prevSlot.get(selfPid) ?? 0; used.add(R.slot);
+  const freeSlot = (pid) => { const s = prevSlot.get(pid); if (s != null && !used.has(s)) return s; for (let i = 0; i < 64; i++) if (!used.has(i)) return i; return 63; };
+  R.rosterList = () => { const l = [[selfPid, myPeerId, R.slot, me().name || 'Player']]; for (const m of R.members.values()) l.push([m.pid, m.peerId, m.slot, m.name]); return l; };
+  const rosterMsg = () => ({ t: 'roster', host: selfPid, hostPeerId: myPeerId, list: R.rosterList(), code: R.code, shard: R.shard, roomId: R.roomId });
+  R.roster = R.rosterList();
+  const changed = () => { R.roster = R.rosterList(); const m = rosterMsg(); for (const x of R.members.values()) x.link.send(m); R.onRoster?.(); };
+  const relay = (msg, exceptPid) => {
+    if (msg.to) { if (msg.to === selfPid) return; R.members.get(msg.to)?.link.send(msg); return; }
+    for (const m of R.members.values()) if (m.pid !== exceptPid) m.link.send(msg);
+  };
+  const relayU = (data, from, hx, hz) => {   // interest management: far players (> 20 m) are relayed at ~10 Hz instead of 30
+    const t = now();
+    for (const m of R.members.values()) {
+      if (m.pid === from?.pid) continue;
+      if (from) { const dx = m.hx - hx, dz = m.hz - hz; if (dx * dx + dz * dz > FAR2) { const lt = from.relayT.get(m.pid) || 0; if (t - lt < 90) continue; from.relayT.set(m.pid, t); } }
+      m.link.sendU(data);
+    }
+  };
+  const drop = (mem, why) => {
+    if (R.members.get(mem.pid) !== mem) return;
+    R.members.delete(mem.pid); used.delete(mem.slot); mem.link.onClose = null; mem.link.close();
+    log('host drop', mem.pid, why || ''); R.onGone?.(mem.pid); relay({ t: 'bye', from: mem.pid }); changed();
+  };
+  R.accept = (L, firstMsg) => {
+    let mem = null;
+    L.onMsg = (m, viaU) => {
+      if (R.closed) return;
+      if (!mem) {
+        if (m.t === 'probe') { L.send({ t: 'count', n: R.members.size + 1, max: ROOM_MAX, host: selfPid, code: R.code }); return; }
+        if (m.t !== 'hello' || !m.pid) return;
+        const pid = String(m.pid); if (pid === selfPid) return;
+        const old = R.members.get(pid);
+        if (!old && R.members.size >= ROOM_MAX - 1) { L.send({ t: 'full' }); setTimeout(() => L.close(), 300); return; }
+        if (old) { R.members.delete(pid); used.delete(old.slot); old.link.onClose = null; old.link.close(); }   // same player reconnecting: replace, never duplicate
+        mem = { pid, peerId: String(m.peerId || L.peer || ''), name: String(m.name || 'Player').slice(0, 16), slot: 0, link: L, hx: 0, hz: 0, relayT: new Map() };
+        mem.slot = freeSlot(pid); used.add(mem.slot); R.members.set(pid, mem);
+        L.send({ ...rosterMsg(), t: 'welcome', hostPid: selfPid, slot: mem.slot });
+        log('host accept', pid, 'slot', mem.slot); changed(); R.onJoin?.(pid);
+        return;
+      }
+      if (m.t === 'hb') return;
+      if (m.t === 'bye') { drop(mem, 'bye'); return; }
+      m.from = mem.pid;   // stamp sender (no spoofing)
+      if (!m.to || m.to === selfPid) R.onMsg?.(m);
+      if (m.to === selfPid) return;
+      if (viaU) { const s = JSON.stringify(m); if (m.to) R.members.get(m.to)?.link.sendU(s); else for (const x of R.members.values()) if (x !== mem) x.link.sendU(s); }
+      else relay(m, mem.pid);
+    };
+    L.onBin = (buf) => {
+      if (!mem || R.closed || buf.byteLength < PKT) return;
+      const D = new DataView(buf); D.setUint8(1, mem.slot); mem.hx = D.getFloat32(8, true); mem.hz = D.getFloat32(16, true);
+      R.onPose?.(mem.pid, buf); relayU(buf, mem, mem.hx, mem.hz);
+    };
+    L.onClose = () => { if (mem) drop(mem, 'closed'); };
+    if (firstMsg) L.onMsg(firstMsg, false);
+  };
+  const attachClaim = (p) => { R.claim = p; p.on('connection', (conn) => { if (!R.closed) R.accept(wrapLink(conn)); else try { conn.close(); } catch (_) {} }); wireBroker(p, () => R.claim === p && !R.closed); };
+  if (info.claim) attachClaim(info.claim);
+  // migrated host: take the room id back as soon as the broker frees it (new players can then find this room)
+  R.reclaim = async () => {
+    for (let i = 0; i < 40 && !R.closed && !R.claim; i++) {
+      const p = new window.Peer(R.roomId, peerOpts()); const r = await waitPeer(p, 5000);
+      if (R.closed) { try { p.destroy(); } catch (_) {} return; }
+      if (r.ok) { attachClaim(p); log('reclaimed', R.roomId); return; }
+      try { p.destroy(); } catch (_) {} await sleep(1500);
+    }
+  };
+  R.hb = setInterval(() => {
+    if (R.closed) return; const t = now();
+    for (const m of [...R.members.values()]) { if (t - m.link.last > DEAD_MS) drop(m, 'timeout'); else m.link.send({ t: 'hb' }); }
+    if ((R.hbN = (R.hbN || 0) + 1) % 3 === 0) changed();   // periodic roster (heals anyone who missed one)
+    if (R.claim && R.claim.destroyed) { R.claim = null; R.reclaim(); }
+  }, HB_MS);
+  R.send = (msg) => { msg.from = selfPid; relay(msg, null); };
+  R.sendU = (data, to) => {
+    if (typeof data !== 'string') { const D = new DataView(data); D.setUint8(1, R.slot); R.hx = D.getFloat32(8, true); R.hz = D.getFloat32(16, true); relayU(data, null, R.hx, R.hz); return; }
+    if (to) R.members.get(to)?.link.sendU(data); else for (const m of R.members.values()) m.link.sendU(data);
+  };
+  R.close = () => {
+    if (R.closed) return; R.closed = true; clearInterval(R.hb);
+    for (const m of R.members.values()) { m.link.send({ t: 'bye', from: selfPid }); m.link.onClose = null; const L = m.link; setTimeout(() => L.close(), 80); }
+    R.members.clear(); const c = R.claim; R.claim = null; if (c) setTimeout(() => { try { c.destroy(); } catch (_) {} }, 100);
+  };
+  R.count = () => R.members.size;
+  return R;
+}
+
+// ---- client side
+function makeClient(L, w, areaId, info) {
+  const R = { isHost: false, hostPid: w.hostPid || w.host, hostPeerId: w.hostPeerId || L.peer, label: roomLabel(areaId, info), code: info.code || null, shard: info.shard || null, roomId: info.roomId, closed: false, link: L, slot: w.slot | 0, roster: [], slotPid: new Map() };
+  const setRoster = (m) => {
+    if (!Array.isArray(m.list)) return;
+    R.roster = m.list.filter((e) => Array.isArray(e) && e[0]).map((e) => [String(e[0]), String(e[1] || ''), e[2] | 0, String(e[3] || 'Player').slice(0, 16)]);
+    R.slotPid.clear(); for (const e of R.roster) R.slotPid.set(e[2], e[0]);
+    if (m.host) R.hostPid = String(m.host); if (m.hostPeerId) R.hostPeerId = String(m.hostPeerId);
+    const mine = R.roster.find((e) => e[0] === selfPid); if (mine) R.slot = mine[2];
+    R.onRoster?.();
+  };
+  setRoster(w);
+  const lost = (why) => { if (R.closed) return; R.closed = true; clearInterval(R.hb); L.onClose = null; L.close(); log('host lost', why || ''); R.onLost?.(); };
+  L.onMsg = (m) => {
+    if (R.closed) return;
+    if (m.t === 'hb' || m.t === 'welcome' || m.t === 'count') return;
+    if (m.t === 'roster') { setRoster(m); return; }
+    if (m.t === 'bye' && (m.from === R.hostPid || !m.from)) { lost('host bye'); return; }
+    R.onMsg?.(m);
+  };
+  L.onBin = (buf) => { if (R.closed || buf.byteLength < PKT) return; const pid = R.slotPid.get(new Uint8Array(buf, 1, 1)[0]); if (pid && pid !== selfPid) R.onPose?.(pid, buf); };
+  L.onClose = () => lost('closed');
+  R.hb = setInterval(() => { if (R.closed) return; if (now() - L.last > DEAD_MS) { lost('timeout'); return; } L.send({ t: 'hb' }); }, HB_MS);
+  R.send = (m) => { m.from = selfPid; L.send(m); };
+  R.sendU = (data) => { if (typeof data !== 'string') new DataView(data).setUint8(1, R.slot); L.sendU(data); };
+  R.close = () => { if (R.closed) return; R.closed = true; clearInterval(R.hb); L.send({ t: 'bye' }); L.onClose = null; setTimeout(() => L.close(), 80); };
+  R.count = () => Math.max(0, R.roster.length - 1);
+  R.checkAlive = () => { if (!R.closed && now() - L.last > DEAD_MS) lost('timeout'); };
+  return R;
+}
+// hello on an open link -> client room, or follow one redirect
+async function helloJoin(cp, L, areaId, info, depth = 0) {
+  const a = await ask(L, helloMsg(), ['welcome', 'full', 'redirect', 'notyet'], 3000);
+  if (a?.t === 'welcome') return { R: makeClient(L, a, areaId, info) };
+  L.close();
+  if (a?.t === 'redirect' && a.to && depth < 2) { const c = await connectTo(cp, String(a.to), 2500); if (c.L) return helloJoin(cp, c.L, areaId, info, depth + 1); return { err: 'gone' }; }
+  return { err: a?.t || 'gone' };
+}
+
+// ---- quick join (public): claim/probe shards in parallel, join the FULLEST non-full room, else host the lowest free shard
+async function joinPublic(areaId, seq, cp) {
+  const pre = `${roomPrefix()}-${areaId}-`; let tries = 0;
+  for (let b = 0; b < SHARDS; b += BATCH) {
+    const ns = []; for (let n = b + 1; n <= Math.min(SHARDS, b + BATCH); n++) ns.push(n);
+    const claims = new Map(), found = []; let decided = false, brokerTrouble = 0, pending = 0;
+    const settle = Promise.all(ns.map(async (n) => {
+      const id = pre + n;
+      const p = new window.Peer(id, peerOpts()); const r = await waitPeer(p, 5000);
+      if (r.ok) { if (decided) try { p.destroy(); } catch (_) {} else claims.set(n, p); return; }
+      try { p.destroy(); } catch (_) {}
+      if (r.err !== 'unavailable-id') { brokerTrouble++; return; }
+      if (decided) return;
+      pending++; const c = await connectTo(cp, id, 4000); if (!c.L) { pending--; return; }
+      if (decided) { pending--; c.L.close(); return; }
+      const a = await ask(c.L, { t: 'probe' }, ['count'], 2000); pending--;
+      if (decided || !a || a.notHost || !(a.n < ROOM_MAX)) { c.L.close(); return; }
+      found.push({ n, L: c.L, count: a.n });
+    }));
+    await Promise.race([settle, sleep(2600)]);   // decide fast: anything slower than ~2.6 s (ghost ids) is ignored
+    if (!found.length && (pending > 0 || !claims.size)) await Promise.race([settle, sleep(3500)]);   // slow links (TURN): don't split off into an empty room while a real room is still answering
+    decided = true;
+    const release = (keepN) => { for (const [n, p] of claims) if (n !== keepN) try { p.destroy(); } catch (_) {} };
+    if (seq !== joinSeq) { release(-1); for (const f of found) f.L.close(); return null; }
+    found.sort((x, y) => y.count - x.count || x.n - y.n);
+    for (let i = 0; i < found.length; i++) {
+      const f = found[i]; const j = await helloJoin(cp, f.L, areaId, { shard: f.n, roomId: pre + f.n });
+      if (seq !== joinSeq) { j.R?.close(); release(-1); for (const g of found.slice(i + 1)) g.L.close(); return null; }
+      if (j.R) { release(-1); for (const g of found.slice(i + 1)) g.L.close(); log('joined shard', f.n, 'with', f.count); return j.R; }
+    }
+    if (claims.size) {
+      const n = Math.min(...claims.keys()); release(n); log('hosting shard', n);
+      return makeHost(areaId, { shard: n, roomId: pre + n, claim: claims.get(n) });
+    }
+    if (brokerTrouble >= ns.length) { if (++tries > 2) return null; await sleep(1200); b -= BATCH; continue; }   // broker down: retry this batch
   }
   return null;
 }
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-function hostRoom(peer, label) {
-  const conns = new Map();   // pid -> conn
-  const R = { isHost: true, hostPid: selfPid, label, closed: false };
-  const relay = (msg, exceptPid) => {
-    if (msg.to) { if (msg.to === selfPid) return; const c = conns.get(msg.to); if (c?.open) c.send(msg); return; }
-    for (const [pid, c] of conns) if (pid !== exceptPid && c.open) c.send(msg);
-  };
-  peer.on('connection', (conn) => {
-    let pid = null;
-    conn.on('data', (msg) => {
-      if (!msg || typeof msg !== 'object') return;
-      if (!pid) {
-        if (msg.t !== 'hello' || !msg.pid) return;
-        if (conns.size >= MAX_PER_ROOM - 1) { conn.send({ t: 'full' }); setTimeout(() => conn.close(), 300); return; }
-        pid = String(msg.pid); const old = conns.get(pid); if (old && old !== conn) try { old.close(); } catch (_) {}
-        conns.set(pid, conn); conn.send({ t: 'welcome', hostPid: selfPid, peers: [...conns.keys()] }); return;
-      }
-      msg.from = pid;   // stamp sender (no spoofing)
-      if (!msg.to || msg.to === selfPid) R.onMsg?.(msg);
-      if (msg.to !== selfPid) relay(msg, pid);
-    });
-    conn.on('close', () => { if (pid && conns.get(pid) === conn) { conns.delete(pid); R.onGone?.(pid); relay({ t: 'bye', from: pid }); } });
-    conn.on('error', () => {});
-  });
-  peer.on('disconnected', () => { if (!R.closed) try { peer.reconnect(); } catch (_) {} });
-  peer.on('error', (e) => { if (e?.type === 'network' || e?.type === 'server-error') console.warn('[net] host peer', e.type); });
-  R.send = (msg) => { msg.from = selfPid; relay(msg, null); };
-  R.close = () => { R.closed = true; for (const c of conns.values()) try { c.close(); } catch (_) {} try { peer.destroy(); } catch (_) {} };
-  R.count = () => conns.size;
-  return R;
-}
-function clientRoom(conn, hostPid, label) {
-  const R = { isHost: false, hostPid, label, closed: false };
-  conn.on('data', (msg) => { if (msg && typeof msg === 'object' && msg.t !== 'welcome') R.onMsg?.(msg); });
-  conn.on('close', () => { if (!R.closed) { R.closed = true; R.onLost?.(); } });
-  conn.on('error', () => {});
-  R.send = (msg) => { msg.from = selfPid; if (conn.open) conn.send(msg); };
-  R.close = () => { R.closed = true; try { conn.close(); } catch (_) {} };
-  return R;
-}
-function tryJoin(peer, hostId) {
-  return new Promise((res) => {
-    let done = false; const fin = (v) => { if (!done) { done = true; clearTimeout(to); peer.off?.('error', onErr); res(v); } };
-    const conn = peer.connect(hostId, { serialization: 'json', reliable: true });
-    const to = setTimeout(() => { try { conn.close(); } catch (_) {} fin({ err: 'gone' }); }, 9000);
-    const onErr = (e) => { if (e?.type === 'peer-unavailable') fin({ err: 'gone' }); };
-    peer.on('error', onErr);
-    conn.on('open', () => conn.send({ t: 'hello', pid: selfPid }));
-    conn.on('data', (m) => { if (m?.t === 'welcome') fin({ conn, hostPid: m.hostPid }); else if (m?.t === 'full') { fin({ err: 'full' }); try { conn.close(); } catch (_) {} } });
-    conn.on('error', () => fin({ err: 'gone' }));
-  });
-}
-async function joinPeer(areaId, seq) {
-  const cp = await getClientPeer(); if (seq !== joinSeq) return null;
-  if (!cp) { setStatus({ connected: false, text: 'Cannot reach the multiplayer server' }); return null; }
-  let gone = 0;
-  for (let n = 1; n <= SHARDS; n++) {
-    if (seq !== joinSeq) return null;
-    const hostId = `${roomPrefix()}-${areaId}-${n}`; const label = `${modeTag()}${areaName(areaId)} · world ${n}`;
-    setStatus({ text: `Joining ${label}…` });
-    const hp = new window.Peer(hostId, peerOpts()); const r = await waitPeer(hp);
-    if (seq !== joinSeq) { try { hp.destroy(); } catch (_) {} return null; }
-    if (r.ok) return hostRoom(hp, label);
-    try { hp.destroy(); } catch (_) {}
-    if (r.err !== 'unavailable-id') { await sleep(1500); if (++gone < 4) { n--; continue; } return null; }
-    const j = await tryJoin(cp, hostId);
-    if (seq !== joinSeq) { try { j.conn?.close(); } catch (_) {} return null; }
-    if (j.conn) return clientRoom(j.conn, j.hostPid, label);
-    if (j.err === 'full') continue;
-    // id taken but host unreachable (just left / migrating) -> retry this shard a few times
-    if (++gone < 5) { await sleep(600 + Math.random() * 900); n--; continue; }
+async function joinPrivate(areaId, seq, cp, code) {
+  const id = `${roomPrefix()}-x${code}-${areaId}`;
+  for (let i = 0; i < 6; i++) {
+    const p = new window.Peer(id, peerOpts()); const r = await waitPeer(p, 5000);
+    if (seq !== joinSeq) { try { p.destroy(); } catch (_) {} return null; }
+    if (r.ok) { log('hosting private', code); return makeHost(areaId, { code, roomId: id, claim: p }); }
+    try { p.destroy(); } catch (_) {}
+    if (r.err !== 'unavailable-id') { await sleep(1000); continue; }
+    const c = await connectTo(cp, id, 3000); if (seq !== joinSeq) { c.L?.close(); return null; }
+    if (c.L) { const j = await helloJoin(cp, c.L, areaId, { code, roomId: id }); if (seq !== joinSeq) { j.R?.close(); return null; } if (j.R) return j.R; if (j.err === 'full') return { full: true }; }
+    await sleep(400 + Math.random() * 600);
   }
-  setStatus({ text: 'All worlds are full' }); return null;
+  return null;
+}
+async function joinPeerRoom(areaId, seq) {
+  const cp = await getMePeer(); if (seq !== joinSeq) return null;
+  if (!cp) { setStatus({ connected: false, text: 'Cannot reach the multiplayer server' }); return null; }
+  return privCode ? joinPrivate(areaId, seq, cp, privCode) : joinPublic(areaId, seq, cp);
+}
+// ---- host migration: the first member of the old roster (join order) that is still alive becomes host
+async function migrate(old, areaId, seq) {
+  const cp = await getMePeer(); if (!cp || seq !== joinSeq) return null;
+  const info = { code: old.code, shard: old.shard, roomId: old.roomId };
+  const cands = old.roster.filter((e) => e[0] !== old.hostPid);
+  const deadline = now() + 9000;
+  while (now() < deadline) {
+    for (const [pid, peerId] of cands) {
+      if (seq !== joinSeq) return null;
+      if (pid === selfPid) { const R = makeHost(areaId, info, old.roster); R.reclaim(); log('migrated: I host'); return R; }
+      if (!peerId) continue;
+      const c = await connectTo(cp, peerId, 2000); if (seq !== joinSeq) { c.L?.close(); return null; }
+      if (!c.L) continue;   // that candidate is gone too -> next one
+      const a = await ask(c.L, helloMsg(), ['welcome', 'full', 'redirect', 'notyet'], 2500);
+      if (a?.t === 'welcome') { log('migrated to', pid); return makeClient(c.L, a, areaId, info); }
+      c.L.close();
+      if (a?.t === 'redirect' && a.to && a.to !== old.hostPeerId) {   // my link broke but the room is fine: go back to the real host
+        const d = await connectTo(cp, String(a.to), 2500); if (d.L) { const j = await helloJoin(cp, d.L, areaId, info); if (j.R) return j.R; }
+      }
+      break;   // candidate alive but not hosting yet: wait for it (never skip an alive candidate -> no split brain)
+    }
+    await sleep(350);
+  }
+  return null;
 }
 
-function bcRoom(areaId, n) {
+// ---- ?net=bc : BroadcastChannel transport (one browser, many tabs) with the same room rules (10 max, fullest first, codes)
+function bcName(areaId, n) { return privCode ? `${roomPrefix()}-bc-x${privCode}-${areaId}` : `${roomPrefix()}-bc-${areaId}-${n}`; }
+function bcCount(name, ms) {
   return new Promise((res) => {
-    const ch = new BroadcastChannel(`${roomPrefix()}-bc-${areaId}-${n}`); const seen = new Map();
-    const R = { isHost: false, hostPid: selfPid, label: `${modeTag()}${areaName(areaId)} · world ${n}`, closed: false, bc: true };
-    const recompute = () => {
-      let h = selfPid; for (const p of seen.keys()) if (p < h) h = p;
-      const was = R.hostPid; R.hostPid = h; R.isHost = h === selfPid; if (was !== h) R.onHost?.();
-    };
-    ch.onmessage = (ev) => {
-      const m = ev.data; if (!m || m.from === selfPid || R.closed) return;
-      const known = seen.has(m.from); seen.set(m.from, now()); if (!known) recompute();
-      if (m.t === 'hb') return; if (m.t === 'bye') { seen.delete(m.from); recompute(); R.onGone?.(m.from); return; }
-      if (m.to && m.to !== selfPid) return; R.onMsg?.(m);
-    };
-    R.send = (msg) => { msg.from = selfPid; if (!R.closed) ch.postMessage(msg); };
-    const hb = setInterval(() => {
-      R.send({ t: 'hb' }); const t = now();
-      for (const [p, ts] of seen) if (t - ts > 8000) { seen.delete(p); recompute(); R.onGone?.(p); }
-    }, 1000);
-    R.close = () => { if (R.closed) return; R.send({ t: 'bye' }); R.closed = true; clearInterval(hb); ch.close(); };
-    R.count = () => seen.size;
-    R.send({ t: 'hb' });
-    setTimeout(() => { if (seen.size >= MAX_PER_ROOM) { R.close(); res(null); } else { recompute(); res(R); } }, 450);
+    const ch = new BroadcastChannel(name), seen = new Set();
+    ch.onmessage = (ev) => { const m = ev.data; if (m?.from && m.from !== selfPid && m.t === 'hb') seen.add(m.from); };
+    ch.postMessage({ t: 'q', from: selfPid });
+    setTimeout(() => { ch.close(); res(seen.size); }, ms);
   });
 }
 async function joinBC(areaId, seq) {
-  for (let n = 1; n <= SHARDS; n++) { const r = await bcRoom(areaId, n); if (seq !== joinSeq) { r?.close(); return null; } if (r) return r; }
-  return null;
+  if (privCode) { const c = await bcCount(bcName(areaId, 0), 350); if (seq !== joinSeq) return null; if (c >= ROOM_MAX) return { full: true }; return bcRoom(areaId, { code: privCode, roomId: bcName(areaId, 0) }); }
+  const counts = await Promise.all(Array.from({ length: SHARDS }, (_, i) => bcCount(bcName(areaId, i + 1), 350)));
+  if (seq !== joinSeq) return null;
+  let best = -1; for (let i = 0; i < SHARDS; i++) if (counts[i] > 0 && counts[i] < ROOM_MAX && (best < 0 || counts[i] > counts[best])) best = i;
+  if (best < 0) best = counts.findIndex((c) => c === 0);
+  if (best < 0) return null;
+  return bcRoom(areaId, { shard: best + 1, roomId: bcName(areaId, best + 1) });
+}
+function bcRoom(areaId, info) {
+  const ch = new BroadcastChannel(info.roomId); const seen = new Map(); const jt = Date.now() + Math.random();
+  const R = { isHost: false, hostPid: selfPid, hostPeerId: '', label: roomLabel(areaId, info), code: info.code || null, shard: info.shard || null, roomId: info.roomId, closed: false, bc: true, roster: [] };
+  const recompute = () => {
+    const l = [[selfPid, '', 0, me().name || 'Player', jt]]; for (const [p, s] of seen) l.push([p, '', 0, s.name, s.jt]);
+    l.sort((a, b) => a[4] - b[4] || (a[0] < b[0] ? -1 : 1)); l.forEach((e, i) => { e[2] = i; });
+    R.roster = l;
+    const h = l[0][0]; const was = R.hostPid; R.hostPid = h; R.isHost = h === selfPid; if (was !== h) R.onHost?.();
+    if (l.findIndex((e) => e[0] === selfPid) >= ROOM_MAX && !R.closed) { log('bc overflow -> rejoin'); R.close(); R.onLost?.(); return; }   // lost a join race: move on
+    R.onRoster?.();
+  };
+  ch.onmessage = (ev) => {
+    const m = ev.data; if (!m || m.from === selfPid || R.closed) return;
+    if (m.t === 'q') { ch.postMessage({ t: 'hb', from: selfPid, jt, name: me().name || 'Player' }); return; }
+    if (m.to && m.to !== selfPid) return;
+    inbound(m.t !== 'pbin' && m.t !== 'fjs', () => {
+      if (R.closed) return;
+      const known = seen.has(m.from); const s = seen.get(m.from) || { t: 0, jt: m.jt ?? Date.now(), name: 'Player' }; s.t = now(); const jtCh = !!m.jt && s.jt !== m.jt; if (m.jt) s.jt = m.jt; if (m.name) s.name = String(m.name).slice(0, 16); seen.set(m.from, s);
+      if (!known || jtCh) recompute();   // [u5] (Helper 2) re-elect when the real join time arrives — a pose packet first gave a guessed jt → two hosts
+      if (m.t === 'hb') return;
+      if (m.t === 'bye') { seen.delete(m.from); recompute(); R.onGone?.(m.from); return; }
+      if (m.t === 'pbin') { if (m.b instanceof ArrayBuffer) R.onPose?.(m.from, m.b); return; }
+      if (m.t === 'fjs') { try { const j = JSON.parse(m.j); j.from = m.from; R.onMsg?.(j); } catch (_) {} return; }
+      R.onMsg?.(m);
+    });
+  };
+  R.send = (msg) => { msg.from = selfPid; if (!R.closed) ch.postMessage(msg); };
+  R.sendU = (data, to) => { if (R.closed) return; if (typeof data === 'string') ch.postMessage({ t: 'fjs', from: selfPid, to, j: data }); else ch.postMessage({ t: 'pbin', from: selfPid, b: data }); };
+  const beat = () => { if (!R.closed) ch.postMessage({ t: 'hb', from: selfPid, jt, name: me().name || 'Player' }); };
+  R.hb = setInterval(() => { beat(); const t = now(); for (const [p, s] of seen) if (t - s.t > DEAD_MS) { seen.delete(p); recompute(); R.onGone?.(p); } }, HB_MS);
+  R.close = () => { if (R.closed) return; ch.postMessage({ t: 'bye', from: selfPid }); R.closed = true; clearInterval(R.hb); ch.close(); };
+  R.count = () => seen.size;
+  beat(); recompute();
+  return R;
 }
 
 /* ======================= room lifecycle ======================= */
 async function joinArea(areaId) {
   if (mode === 'off' || !areaId) return;
   leaveRoom(); area = areaId; const seq = ++joinSeq; joining = true;
-  setStatus({ connected: false, text: 'Connecting…', room: '', roomLabel: '' });
-  let R = null;
-  try { R = mode === 'bc' ? await joinBC(areaId, seq) : await joinPeer(areaId, seq); } catch (err) { console.warn('[net] join failed', err); }
-  if (seq !== joinSeq) { R?.close(); return; }
+  setStatus({ connected: false, text: 'Connecting…', room: '', roomLabel: '' }); emitRoom();
+  let R = null; const t0 = now();
+  try { R = mode === 'bc' ? await joinBC(areaId, seq) : await joinPeerRoom(areaId, seq); } catch (err) { console.warn('[net] join failed', err); }
+  if (seq !== joinSeq) { R?.close?.(); return; }
   joining = false;
-  if (!R) { setStatus({ connected: false }); setTimeout(() => { if (seq === joinSeq && !room) joinArea(areaId); }, 8000); return; }
+  if (!R || R.full) {
+    setStatus({ connected: false, text: R?.full ? 'Private room is full' : 'Offline — retrying…' }); emitRoom();
+    setTimeout(() => { if (seq === joinSeq && !room) joinArea(areaId); }, R?.full ? 6000 : 3000); return;
+  }
+  log('join', R.label, 'host=' + R.isHost, Math.round(now() - t0) + 'ms'); status.joinMs = Math.round(now() - t0);
+  attachRoom(R, areaId);
+}
+function attachRoom(R, areaId) {
   room = R;
-  R.onMsg = onMsg; R.onGone = (pid) => dropRemote(pid);
-  R.onHost = () => { applyAuthority(); setStatus({ isHost: R.isHost }); };
-  R.onLost = () => {   // host left: migrate
-    if (room !== R) return; room = null; clearRemotes(); applyAuthority();
-    setStatus({ connected: false, text: 'Host left — reconnecting…' });
-    setTimeout(() => { if (seq === joinSeq) joinArea(areaId); }, 200 + Math.random() * 900);
+  R.onMsg = onMsg; R.onPose = onPose; R.onGone = (pid) => dropRemote(pid); R.onRoster = onRoster;
+  R.onHost = () => { applyAuthority(); setStatus({ isHost: R.isHost }); emitRoom(); };
+  R.onLost = async () => {   // host left / link died: migrate (keep remotes so avatars don't blink)
+    if (room !== R) return; room = null; applyAuthority();
+    setStatus({ connected: false, text: 'Host left — reconnecting…' }); emitRoom();
+    const seq = ++joinSeq; joining = true; const t0 = now(); let N = null;
+    try { if (mode === 'peer') N = await migrate(R, areaId, seq); } catch (err) { console.warn('[net] migrate', err); }
+    if (seq !== joinSeq) { N?.close(); return; }
+    joining = false;
+    if (N) { status.migrateMs = Math.round(now() - t0); log('migrate ok', status.migrateMs + 'ms'); attachRoom(N, areaId); } else joinArea(areaId);
   };
   applyAuthority();
-  setStatus({ connected: true, room: R.label, roomLabel: R.label, isHost: R.isHost, text: 'Online' });
+  setStatus({ connected: true, room: R.label, roomLabel: R.label, isHost: R.isHost, text: 'Online', code: R.code || null }); emitRoom();
   send(myInfo());
 }
 function leaveRoom() {
-  joinSeq++;
+  joinSeq++; joining = false;
   if (trade) closeTrade('Trade cancelled');
   if (duel) endDuel(null, 'left');
-  if (room) { try { room.send({ t: 'bye' }); } catch (_) {} const r = room; room = null; setTimeout(() => r.close(), 50); }
-  clearRemotes(); applyAuthority();
+  if (room) { const r = room; room = null; try { r.close(); } catch (_) {} }
+  rosterSet = null; clearRemotes(); applyAuthority();
 }
 function applyAuthority() {
   const auth = !room || room.isHost;
@@ -200,6 +519,46 @@ function applyAuthority() {
 }
 function send(msg) { if (room && !room.closed) room.send(msg); }
 function sendTo(pid, msg) { msg.to = pid; send(msg); }
+function sendFast(msg, to) { if (!room || room.closed) return; msg.from = selfPid; if (to) msg.to = to; room.sendU(JSON.stringify(msg), to); }
+function rosterPids() { return room?.roster ? room.roster.map((e) => e[0]) : []; }
+let rosterSet = null;   // pids in the current room (null = unknown): packets from anyone else are late leftovers -> ignored (no ghosts)
+function inRoom(pid) { return !rosterSet || rosterSet.has(pid); }
+function onRoster() {
+  const ids = new Set(rosterPids()); rosterSet = room && !room.bc && ids.size ? ids : null;
+  for (const r of [...remotes.values()]) if (!ids.has(r.pid) && now() - r.seen > 2500) dropRemote(r.pid);   // ghosts: not in the room any more
+  emitRoom();
+}
+function roomInfo() {
+  const R = room && !room.closed ? room : null; const players = [{ pid: selfPid, name: me().name || 'Player', me: true, level: me().level || 1 }];
+  const seenP = new Set([selfPid]);
+  for (const r of remotes.values()) { seenP.add(r.pid); players.push({ pid: r.pid, name: r.name, me: false, level: r.level }); }
+  if (R?.roster) for (const e of R.roster) if (!seenP.has(e[0])) players.push({ pid: e[0], name: e[3] || 'Player', me: false, level: null });
+  return { private: !!privCode, code: privCode, label: R?.label || '', shard: R?.shard ?? null, count: R ? players.length : 0, max: ROOM_MAX, isHost: !!R?.isHost, connected: !!R, joining, area, players };
+}
+let roomSig = '';
+function emitRoom() { const i = roomInfo(); const sig = [i.label, i.count, i.isHost, i.connected, i.joining, i.code, i.players.map((p) => p.pid + p.name).join()].join('|'); if (sig === roomSig) return; roomSig = sig; emit('net:room', i); }
+function privateRoom(code) {
+  const c = code == null || code === '' ? null : cleanCode(code);
+  if (code != null && code !== '' && !c) { game.audio?.play?.('error'); return false; }
+  if (c === privCode && (room || joining)) return true;
+  privCode = c; status.code = c;
+  if (party && party.leader === selfPid) for (const pid of party.members) if (pid !== selfPid) sendTo(pid, { t: 'pcode', code: c, party: party.id });   // party follows
+  if (mode !== 'off' && area) setTimeout(() => joinArea(area), 60);   // let the party message flush first
+  emitRoom(); return true;
+}
+function onPcode(pid, m) {
+  if (!party || m.party !== party.id || party.leader !== pid) return;
+  const c = m.code == null ? null : cleanCode(m.code); if (c === privCode) return;
+  privCode = c; status.code = c; if (mode !== 'off' && area) joinArea(area); emitRoom();
+}
+function quickJoin() { privCode = null; status.code = null; if (mode !== 'off' && area) joinArea(area); emitRoom(); return true; }
+// Quest sleep / tab hidden / Wi-Fi back: check the broker + room, rejoin if needed
+function healthCheck() {
+  if (mode === 'off' || !area) return;
+  if (mode === 'peer') getMePeer().catch(() => {});
+  if (room && !room.closed) { room.checkAlive?.(); return; }
+  if (!room && !joining) joinArea(area);
+}
 
 /* ======================= remotes / avatars ======================= */
 function fallbackAvatar() {
@@ -261,6 +620,7 @@ function bodyAvatar(r, wdef) {
 }
 function dropRemote(pid) {
   const r = remotes.get(pid); if (!r) return; log('drop', pid);
+  try { game.netsync?.forget?.(r); } catch (_) {}   // [u5]
   if (r.avatar) { r.avatar.root.parent?.remove(r.avatar.root); try { r.avatar.dispose?.(); } catch (_) {} }
   if (r.tag) { r.tag.parent?.remove(r.tag); r.tag.material.map.dispose(); r.tag.material.dispose(); }
   remotes.delete(pid);
@@ -275,6 +635,7 @@ function clearRemotes() { for (const pid of [...remotes.keys()]) dropRemote(pid)
 function onMsg(m) {
   const pid = m.from; if (!pid || pid === selfPid) return;
   if (m.t === 'bye') { dropRemote(pid); return; }
+  if (!inRoom(pid)) return;   // [u5] late leftover from someone who left this room
   const isNew = !remotes.has(pid); const r = ensureRemote(pid); r.seen = now();
   switch (m.t) {
     case 'info': {
@@ -306,7 +667,7 @@ function onMsg(m) {
       if (isNew) sendTo(pid, { t: 'info', ask: true, ...myInfo() });
       break;
     }
-    case 'es': if (room && !room.isHost && pid === room.hostPid) { try { game.enemies?.apply?.(m.d); } catch (err) { console.warn('[net] apply', err); } } break;
+    case 'es': if (room && !room.isHost && pid === room.hostPid) { try { if (game.netsync?.enemySnap?.(pid, m.ts, m.d) !== false) game.enemies?.apply?.(m.d); } catch (err) { console.warn('[net] apply', err); } } break;   // [u5] timestamped → interpolated; stale (reordered) ones skipped
     case 'dmg': if (room?.isHost) { try { game.enemies?.damage?.(m.id, +m.amt || 0, { from: pid, crit: !!m.crit, part: m.part }); } catch (err) { console.warn('[net] dmg', err); } } break;
     case 'kill': onSharedKill(m.d); break;
     case 'eh': emit('net:enemyHit', { damage: +m.dmg || 0, enemyId: m.eid }); break;
@@ -320,6 +681,7 @@ function onMsg(m) {
     case 'pvp': onPvpHit(pid, r, m); break;     // [u3]
     case 'zn': break;                            // [u3] informational (zones are computed locally from positions)
     case 'pk': onPvpKill(pid, m); break;        // [u3]
+    case 'pcode': onPcode(pid, m); break;       // [u5] party leader moved to a private room
   }
   status.peers = remotes.size;
 }
@@ -486,6 +848,7 @@ function endDuel(winnerPid, reason) {
 }
 function onDuel(pid, m) {
   if (!duel || duel.opp !== pid) return;
+  if (m.op === 'hit' && duel.state === 'fight' && game.netsync?.validateHit && !game.netsync.validateHit(pid, m)) { log('duel hit rejected', pid); return; }   // [u5] lag-compensated check + no double-apply
   if (m.op === 'hit' && duel.state === 'fight') tagCombat('duelHit');   // [u4]
   if (m.op === 'hit' && duel.state === 'fight' && ownDuelHits()) {
     duel.myHp = Math.max(0, duel.myHp - Math.min(60, Math.max(0, +m.dmg || 0)));
@@ -675,7 +1038,8 @@ const _pt = [];
 function sendPvpHit(peerId, amount, opts = {}) {
   const r = remotes.get(peerId); if (!r || gameMode !== 'pvp' || myZone !== 'pvp') return false;
   if (pvpProt > 0) pvpProt = 0;   // attacking ends your spawn protection
-  sendTo(peerId, { t: 'pvp', dmg: Math.round(Math.max(0, amount)), head: !!opts.head });
+  const hm = { t: 'pvp', dmg: Math.round(Math.max(0, amount)), head: !!opts.head }; game.netsync?.stampHit?.(peerId, hm, opts.pos);   // [u5] vt/at/px/hid for lag compensation
+  sendTo(peerId, hm);
   tagCombat('attack');   // [u4]
   return true;
 }
@@ -685,7 +1049,9 @@ function onPvpHit(pid, r, m) {
   if (pvpProt > 0) return;                                     // spawn protection
   if (isPartyMate(r)) return;                                  // no friendly fire
   if (zoneOf(myHeadPos()) !== 'pvp') return;                   // I'm in a safe zone
+  const NS = game.netsync; if (NS?.validateHit && !NS.validateHit(pid, m)) { log('pvp hit rejected', pid); return; }   // [u5] rewind both bodies to the swing time
   _zp.x = r.tgt[0]; _zp.z = r.tgt[2];                          // attacker's latest reported head position
+  if (NS?.rewound?.ok) { _zp.x = NS.rewound.x; _zp.z = NS.rewound.z; }   // [u5] ...or where they stood when they swung
   if (!r.hasPose || zoneOf(_zp) !== 'pvp') return;            // they're in a safe zone
   const t = now(); if (t - (r.lastPvpHit || 0) < 250) return; r.lastPvpHit = t;
   const dmg = Math.min(PVP_MAX_HIT, Math.max(0, +m.dmg || 0)); if (!(dmg > 0)) return;
@@ -800,32 +1166,59 @@ function setGlow(a, dt) {
 }
 
 /* ======================= update ======================= */
-const _poseArr = new Array(29).fill(0);
-function packPose() {
-  const inp = game.input || {}; const h = inp.head, l = inp.left, r = inp.right;
-  if (!h?.pos) return null; let i = 0;
-  const pv = (v) => { _poseArr[i++] = r3(v.x); _poseArr[i++] = r3(v.y); _poseArr[i++] = r3(v.z); };
-  const pq = (q) => { _poseArr[i++] = r3(q.x); _poseArr[i++] = r3(q.y); _poseArr[i++] = r3(q.z); _poseArr[i++] = r3(q.w); };
-  pv(h.pos); pq(h.quat);
-  pv(l?.pos || h.pos); pq(l?.quat || h.quat); pv(r?.pos || h.pos); pq(r?.quat || h.quat);
-  const p = game.player || {}; _poseArr[i++] = Math.round(p.hp ?? 100); _poseArr[i++] = Math.round(p.maxHp ?? 100);
-  { const b = myBlade(); if (b) { pv(b.base); pv(b.tip); } }
-  return _poseArr.slice(0, i);
-}
-// [u4] body extras for other players' bodies: finger curl (trigger/grip per hand), flags, held-weapon orientation.
-// x = [lTrig, lGrip, rTrig, rGrip, flags, (hqx, hqy, hqz, hqw if holding)]   flags: 1 L tracked, 2 R tracked, 4 L pointing,
-// 8 R pointing, 16 holding the weapon, 32 two-hand grip, 64 left-handed
-const r2 = (x) => Math.round((x || 0) * 100) / 100;
-function packExtra() {
-  const inp = game.input || {}, l = inp.left, rr = inp.right, C = game.combat, ui = game.ui;
-  const pt = (hd) => !!(ui && ((ui.wantsInput && ui.wantsInput(hd)) || (ui.isOpen && ui.isOpen())));
-  const holding = !!(C?.weapon && C.holder?.visible);
+// [u5] compact binary pose packet (92 bytes, little-endian), sent 30 Hz over the unreliable channel; the host relays it.
+//  0 u8 type=1 | 1 u8 sender slot (stamped by host/self) | 2 u16 seq | 4 u32 sender time ms
+//  8 f32x3 head pos | 20 i16x4 head quat | 28 i16x3 L pos (mm, rel. head) | 34 i16x4 L quat | 42 i16x3 R pos | 48 i16x4 R quat
+// 56 i16x3 blade base (mm rel. head) | 62 i16x3 blade tip | 68 i16x4 held-weapon (holder) quat | 76 u8x4 curls lTrig lGrip rTrig rGrip
+// 80 u16 flags (1 L tracked, 2 R tracked, 4 L pointing, 8 R pointing, 16 holding, 32 two-hand grip, 64 left-handed, 128 blade, 256 holder quat)
+// 82 i16x2 head velocity x,z (cm/s) | 86 u16 hp | 88 u16 maxHp | 90 u16 reserved
+const PKT = 92, _pkt = new ArrayBuffer(PKT), _pd = new DataView(_pkt); let poseSeq = 0;
+const q16 = (v) => Math.max(-32767, Math.min(32767, Math.round((v || 0) * 32767)));
+const mm16 = (v) => Math.max(-32767, Math.min(32767, Math.round((v || 0) * 1000)));
+function wq(o, q) { _pd.setInt16(o, q16(q.x), true); _pd.setInt16(o + 2, q16(q.y), true); _pd.setInt16(o + 4, q16(q.z), true); _pd.setInt16(o + 6, q16(q.w), true); }
+function wrel(o, v, h) { _pd.setInt16(o, mm16(v.x - h.x), true); _pd.setInt16(o + 2, mm16(v.y - h.y), true); _pd.setInt16(o + 4, mm16(v.z - h.z), true); }
+function encodePose() {
+  const inp = game.input || {}, h = inp.head, l = inp.left, rr = inp.right, C = game.combat, ui = game.ui, D = _pd;
+  if (!h?.pos) return null; const hp = h.pos;
+  D.setUint8(0, 1); D.setUint8(1, 0); poseSeq = (poseSeq + 1) & 0xffff; D.setUint16(2, poseSeq, true); D.setUint32(4, Math.round(now()) >>> 0, true);
+  D.setFloat32(8, hp.x, true); D.setFloat32(12, hp.y, true); D.setFloat32(16, hp.z, true); wq(20, h.quat);
+  wrel(28, l?.pos || hp, hp); wq(34, l?.quat || h.quat); wrel(42, rr?.pos || hp, hp); wq(48, rr?.quat || h.quat);
   let f = 0; if (l?.connected && l.grip) f |= 1; if (rr?.connected && rr.grip) f |= 2;
+  const pt = (hd) => !!(ui && ((ui.wantsInput && ui.wantsInput(hd)) || (ui.isOpen && ui.isOpen())));
   try { if (pt('left')) f |= 4; if (pt('right')) f |= 8; } catch (_) {}
+  const holding = !!(C?.weapon && C.holder?.visible);
   if (holding) f |= 16; if (C?.twoHanded && C.gripped) f |= 32; if (me().settings?.dominant === 'left') f |= 64;
-  const x = [r2(l?.trigger), r2(l?.squeeze), r2(rr?.trigger), r2(rr?.squeeze), f];
-  if (holding) { const q = C.holder.quaternion; x.push(r3(q.x), r3(q.y), r3(q.z), r3(q.w)); }
-  return x;
+  const b = myBlade(); if (b) { wrel(56, b.base, hp); wrel(62, b.tip, hp); f |= 128; } else for (let o = 56; o < 68; o += 2) D.setInt16(o, 0, true);
+  if (holding) { wq(68, C.holder.quaternion); f |= 256; } else for (let o = 68; o < 76; o += 2) D.setInt16(o, 0, true);
+  const c8 = (v) => Math.max(0, Math.min(255, Math.round((v || 0) * 255)));
+  D.setUint8(76, c8(l?.trigger)); D.setUint8(77, c8(l?.squeeze)); D.setUint8(78, c8(rr?.trigger)); D.setUint8(79, c8(rr?.squeeze));
+  D.setUint16(80, f, true);
+  const hv = h.vel; D.setInt16(82, Math.max(-32767, Math.min(32767, Math.round((hv?.x || 0) * 100))), true); D.setInt16(84, Math.max(-32767, Math.min(32767, Math.round((hv?.z || 0) * 100))), true);
+  const p = game.player || {}; D.setUint16(86, Math.max(0, Math.min(65535, Math.round(p.hp ?? 100))), true); D.setUint16(88, Math.max(0, Math.min(65535, Math.round(p.maxHp ?? 100))), true); D.setUint16(90, 0, true);
+  return _pkt;
+}
+const _px = [0, 0, 0, 0, 0, 0, 0, 0, 0], _pm = { ts: 0, seq: 0, x: _px };
+function onPose(pid, buf) {   // binary pose from another player (unreliable; may arrive late, duplicated or out of order)
+  if (!pid || pid === selfPid || buf.byteLength < PKT || !inRoom(pid)) return;
+  const D = new DataView(buf); if (D.getUint8(0) !== 1) return;
+  const isNew = !remotes.has(pid); const r = ensureRemote(pid); r.seen = now();
+  const seq = D.getUint16(2, true);
+  if (r.seqOk && (((seq - r.seq) & 0xffff) === 0 || ((seq - r.seq) & 0xffff) > 0x8000)) { r.dupes = (r.dupes || 0) + 1; return; }   // older / duplicate
+  if (r.seqOk) r.lost = (r.lost || 0) + Math.max(0, ((seq - r.seq) & 0xffff) - 1);
+  r.seq = seq; r.seqOk = true; r.rx = (r.rx || 0) + 1;
+  const t = r.tgt, hx = D.getFloat32(8, true), hy = D.getFloat32(12, true), hz = D.getFloat32(16, true);
+  const rq = (o, i) => { t[i] = D.getInt16(o, true) / 32767; t[i + 1] = D.getInt16(o + 2, true) / 32767; t[i + 2] = D.getInt16(o + 4, true) / 32767; t[i + 3] = D.getInt16(o + 6, true) / 32767; };
+  const rp = (o, i) => { t[i] = hx + D.getInt16(o, true) / 1000; t[i + 1] = hy + D.getInt16(o + 2, true) / 1000; t[i + 2] = hz + D.getInt16(o + 4, true) / 1000; };
+  t[0] = hx; t[1] = hy; t[2] = hz; rq(20, 3); rp(28, 7); rq(34, 10); rp(42, 14); rq(48, 17); rp(56, 21); rp(62, 24);
+  const f = D.getUint16(80, true); r.blade.has = !!(f & 128);
+  _px[0] = D.getUint8(76) / 255; _px[1] = D.getUint8(77) / 255; _px[2] = D.getUint8(78) / 255; _px[3] = D.getUint8(79) / 255; _px[4] = f & 127;
+  if (f & 256) { _px.length = 9; _px[5] = D.getInt16(68, true) / 32767; _px[6] = D.getInt16(70, true) / 32767; _px[7] = D.getInt16(72, true) / 32767; _px[8] = D.getInt16(74, true) / 32767; } else _px.length = 5;
+  r.velX = D.getInt16(82, true) / 100; r.velZ = D.getInt16(84, true) / 100;
+  r.hp = D.getUint16(86, true); r.maxHp = D.getUint16(88, true) || r.maxHp;
+  _pm.ts = D.getUint32(4, true); _pm.seq = seq;
+  pushSnap(r, _pm);
+  if (!r.hasPose && r.buf.length) { r.cur.set(r.buf[r.buf.length - 1].s); r.hasPose = true; if (r.avatar) r.avatar.root.visible = true; }
+  if (isNew) sendTo(pid, { t: 'info', ask: true, ...myInfo() });
 }
 // ---- [u4] snapshot interpolation: render other players ~100 ms in the past between two received poses (smooth at 15 Hz)
 const SNAP_N = 35, SNAP_MAX = 10, INTERP_DELAY = 100, QOFF = [3, 10, 17, 31];
@@ -845,8 +1238,10 @@ function pushSnap(r, m) {
     if (s[o] * last.s[o] + s[o + 1] * last.s[o + 1] + s[o + 2] * last.s[o + 2] + s[o + 3] * last.s[o + 3] < 0) for (let k = 0; k < 4; k++) s[o + k] = -s[o + k];
   }
   r.buf.push(sn);
+  try { game.netsync?.push?.(r, s, ts); } catch (_) {}   // [u5] jitter buffer / interpolator
 }
 function sampleSnaps(r, out) {
+  try { if (game.netsync?.sample?.(r, out)) return; } catch (_) {}   // [u5]
   const B = r.buf, n = B.length; if (!n) return;
   const rt = now() - (r.off || 0) - INTERP_DELAY;
   let a = B[0], b = B[0];
@@ -888,11 +1283,11 @@ export function update(dt) {
   updateRemotes(dt); updateDuel(dt);
   if (!room || room.closed) return;
   const others = remotes.size > 0 || (room.count?.() || 0) > 0;
-  poseT -= dt; if (poseT <= 0 && others) { poseT = 1 / POSE_HZ; const d = packPose(); if (d) { let x = null; try { x = packExtra(); } catch (_) {} send({ t: 'p', d, x, ts: Math.round(now()) }); } }   // [u4] + body extras + sender time
+  poseT -= dt; if (poseT <= 0 && others) { poseT = Math.max(0, poseT + 1 / POSE_HZ); let b = null; try { b = encodePose(); } catch (err) { console.warn('[net] pose', err); } if (b) room.sendU(b); }   // [u5] binary 30 Hz, unreliable
   snapT -= dt;
-  if (room.isHost && snapT <= 0 && remotes.size > 0) { snapT = 1 / SNAP_HZ; try { const s = game.enemies?.serialize?.(); if (s) send({ t: 'es', d: s }); } catch (err) { console.warn('[net] serialize', err); } }
+  if (room.isHost && snapT <= 0 && remotes.size > 0) { snapT = Math.max(0, snapT + 1 / 15); try { const s = game.enemies?.serialize?.(); if (s) { const em = { t: 'es', d: s, ts: Math.round(now()) }; if (room.sendU) sendFast(em); else send(em); } } /* [u5] 15 Hz on the unreliable channel, sender time → clients interpolate; reordered ones skipped */ catch (err) { console.warn('[net] serialize', err); } }
   infoT -= dt; if (infoT <= 0) { infoT = 5; send(myInfo()); }
-  pruneT -= dt; if (pruneT <= 0) { pruneT = 1; const t = now(); for (const r of [...remotes.values()]) if (t - r.seen > TIMEOUT) dropRemote(r.pid); status.peers = remotes.size; }
+  pruneT -= dt; if (pruneT <= 0) { pruneT = 1; const t = now(), ids = new Set(rosterPids()); for (const r of [...remotes.values()]) if (t - r.seen > (ids.has(r.pid) ? 30000 : TIMEOUT)) dropRemote(r.pid); status.peers = remotes.size; emitRoom(); }   // [u5] roster-aware
 }
 
 /* ======================= API ======================= */
@@ -926,13 +1321,13 @@ const api = {
   // for enemies.js (host): other players to target, and damage them
   remotePlayers() { const out = []; for (const r of remotes.values()) if (r.hasPose) out.push({ peerId: r.pid, id: r.pid, pid: r.pid, name: r.name, head: r.head, pos: r.head, alive: r.hp > 0, hp: r.hp, area: r.area }); return out; },
   isAreaHost() { return !room || room.isHost; }, isAuthority() { return !room || room.isHost; },
-  sendEnemyDamage(id, amount, opts = {}) { if (room && !room.isHost) send({ t: 'dmg', to: room.hostPid, id, amt: Math.round(amount * 10) / 10, crit: !!opts.crit, part: opts.part }); },
+  sendEnemyDamage(id, amount, opts = {}) { if (room && !room.isHost) { try { game.netsync?.predictEnemyDamage?.(id, amount); } catch (_) {} } /* [u5] predicted HP */ if (room && !room.isHost) send({ t: 'dmg', to: room.hostPid, id, amt: Math.round(amount * 10) / 10, crit: !!opts.crit, part: opts.part }); },
   sendEnemyHit(peerId, dmg, enemyId) { if (peerId === selfPid) emit('net:enemyHit', { damage: dmg, enemyId }); else sendTo(peerId, { t: 'eh', dmg: Math.round(dmg * 10) / 10, eid: enemyId }); },
   damagePlayer(pid, dmg, source) { api.sendEnemyHit(pid, dmg, source); },
   remoteBlades() { const out = _rb; out.length = 0; for (const r of remotes.values()) if (r.blade.has) { r.bladeObj.peerId = r.pid; out.push(r.bladeObj); } return out; },
   remoteTargets() { const out = []; for (const r of remotes.values()) if (r.hasPose) out.push(targetOf(r)); return out; },
   duelTarget() { if (!duel || duel.state !== 'fight') return null; const r = remotes.get(duel.opp); return r?.hasPose ? targetOf(r) : null; },
-  sendHit(peerId, amount, opts = {}) { if (!duel || duel.opp !== peerId || duel.state !== 'fight') return; sendTo(peerId, { t: 'du', op: 'hit', dmg: Math.round(amount), head: !!opts.head }); tagCombat('duelAttack'); },   // [u4] tag
+  sendHit(peerId, amount, opts = {}) { if (!duel || duel.opp !== peerId || duel.state !== 'fight') return; sendTo(peerId, game.netsync?.stampHit ? game.netsync.stampHit(peerId, { t: 'du', op: 'hit', dmg: Math.round(amount), head: !!opts.head }, opts.pos) : { t: 'du', op: 'hit', dmg: Math.round(amount), head: !!opts.head }); tagCombat('duelAttack'); },   // [u4] tag  [u5] stamped for lag compensation
   sendClash(peerId, pt) { sendTo(peerId, { t: 'clash', p: pt ? { x: r3(pt.x), y: r3(pt.y), z: r3(pt.z) } : null }); },
   invite, leaveParty, requestTrade: (pid) => request('trade', pid), requestDuel: (pid) => request('duel', pid), respond,
   tradeOffer, tradeReady, tradeConfirm, tradeCancel, yieldDuel() { if (duel) { sendTo(duel.opp, { t: 'du', op: 'yield' }); endDuel(duel.opp); } },
@@ -943,6 +1338,10 @@ const api = {
   pvpTargets, sendPvpHit, pvpRespawnSpot, get pvpDeath() { return !!pvpDeath; }, zoneOf,
   refreshMe() { send(myInfo()); }, rejoin() { if (area) joinArea(area); }, leave: leaveRoom,
   send: (msg) => send(msg), sendTo,
+  // [u5] rooms (Gorilla-Tag style) + unreliable fast channel
+  get roomInfo() { return roomInfo(); }, get roomCode() { return privCode; }, makeCode, privateRoom, quickJoin, maxPlayers: ROOM_MAX,
+  sendFast, get netsim() { return netsim; }, encodePose, onPose,
+  stats() { const o = {}; for (const r of remotes.values()) o[r.pid] = { rx: r.rx || 0, lost: r.lost || 0, dupes: r.dupes || 0, u: !!(room?.members?.get?.(r.pid)?.link?.u?.readyState === 'open' || room?.link?.u?.readyState === 'open') }; return { joinMs: status.joinMs, migrateMs: status.migrateMs, room: roomInfo(), remotes: o }; },
 };
 
 export function init(g) {
@@ -958,6 +1357,7 @@ export function init(g) {
   const q = new URLSearchParams(location.search).get('net');
   mode = q === 'off' ? 'off' : q === 'bc' ? 'bc' : (typeof window.Peer === 'function' ? 'peer' : 'off');
   if (mode === 'off' && q !== 'off') console.warn('[net] PeerJS (window.Peer) missing — multiplayer disabled');
+  netsim = parseNetsim(); if (netsim) console.warn('[net] netsim', JSON.stringify(netsim));   // [u5]
   try { selfPid = sessionStorage.getItem('ss27rpg-pid') || ''; } catch (_) {}
   if (!selfPid) { selfPid = Math.random().toString(36).slice(2, 10); try { sessionStorage.setItem('ss27rpg-pid', selfPid); } catch (_) {} }
   status.enabled = mode !== 'off'; status.mode = mode; status.text = mode === 'off' ? (q === 'off' ? 'Offline (solo)' : 'Multiplayer unavailable') : 'Connecting…';
@@ -965,7 +1365,11 @@ export function init(g) {
   installHooks();
   g.on?.('areaChanged', (e) => { if (e?.area && e.area !== area) joinArea(e.area); });
   g.on?.('equip', () => send(myInfo())); g.on?.('levelUp', () => send(myInfo())); g.on?.('settingsChanged', () => send(myInfo()));
-  addEventListener('pagehide', () => { try { room?.send({ t: 'bye' }); room?.close(); clientPeer?.destroy(); } catch (_) {} });
+  addEventListener('pagehide', () => { try { room?.close(); mePeer?.destroy(); } catch (_) {} });   // [u5]
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') { hiddenAt = now(); return; } healthCheck(); });   // [u5] Quest sleep / resume
+  addEventListener('online', () => setTimeout(healthCheck, 300));
+  setInterval(healthCheck, 3000);
+  if (mode === 'peer') getMePeer().catch(() => {});   // [u5] register with the broker while the world loads
   if (g.world?.area) joinArea(g.world.area);
   return api;
 }

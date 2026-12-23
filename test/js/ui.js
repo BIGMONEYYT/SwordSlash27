@@ -220,12 +220,13 @@ function fitMain() { if (!main) return; const wide = st.screen === 'backpack' &&
 function scr_backpack(P) {
   if (st.tab === 'stats') st.tab = 'items';   // [u4] stats now live on the Items page
   P.panelBg('Backpack', { titleW: 260 });
-  P.tabs([{ id: 'items', label: 'Items', icon: 'bag' }, { id: 'crystals', label: 'Crystals', icon: 'crystal' }, { id: 'social', label: 'Party', icon: 'party' }, { id: 'settings', label: '', icon: 'gear', w: 70 }],
-    st.tab, (t) => { st.tab = t; st.page = 0; fitMain(); }, 300, 18);
+  P.tabs([{ id: 'items', label: 'Items', icon: 'bag' }, { id: 'crystals', label: 'Crystals', icon: 'crystal', w: 170 }, { id: 'social', label: 'Party', icon: 'party' }, { id: 'room', label: 'Room', icon: 'portal' }, { id: 'settings', label: '', icon: 'gear', w: 70 }],   // [u5] Room page
+    st.tab, (t) => { st.tab = t; st.page = 0; st.roomKeypad = false; fitMain(); }, 270, 18);
   if (st.tab === 'items') { if (P.W >= WIDE_W) { drawStatsColumn(P, 24, 100, 372, 680); drawItems(P, 410); } else drawItems(P, 0); }
   else if (st.tab === 'crystals') drawCrystals(P);
   else if (st.tab === 'stats') drawStats(P);
   else if (st.tab === 'social') drawSocial(P, 100);
+  else if (st.tab === 'room') drawRoom(P);   // [u5]
   else drawSettings(P);
 }
 
@@ -396,6 +397,69 @@ function drawSettings(P) {
     if (!inHub) P.text('Change in Emberhold', 760, y + 32, { size: 22, color: C.faint }); y += 86; }
   P.btn('reset', 60, 730, 320, 56, 'Reset character', () => { E()?.resetSave?.(); toast('Started a new character'); }, { danger: true, confirm: true, confirmLabel: 'Really reset?', size: 26 });
   P.text('Settings are saved automatically.', 1140, 758, { size: 24, align: 'right', color: C.faint });
+}
+
+/* ---------- [u5] Room: public / private rooms (Gorilla-Tag style), up to 10 players (net.roomInfo / quickJoin / privateRoom) ---------- */
+const CODE_KEYS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';   // same alphabet as net.js (no 0/O, 1/I/L)
+function drawRoom(P) {
+  const n = game.net, ri = n?.roomInfo || null, on = !!(n?.status?.enabled && n.quickJoin);
+  const max = ri?.max || n?.maxPlayers || 10, priv = !!ri?.private;
+  // ---- left: the room you're in + who is here
+  P.rect(30, 100, 620, 680, 22, C.bg2, 'rgba(255,255,255,0.1)', 2);
+  P.text(priv ? 'Private room' : 'Public room' + (ri?.shard ? ' ' + ri.shard : ''), 60, 146, { size: 40, weight: 800, serif: true, color: priv ? '#c9a2ff' : C.gold, maxW: 560 });
+  let y = 196;
+  if (priv && ri.code) {
+    P.rect(60, y, 560, 130, 18, '#2a1f3a', '#c9a2ff', 3);
+    P.text('CODE', 84, y + 28, { size: 22, color: C.dim, weight: 700 });
+    P.text(ri.code.split('').join(' '), 340, y + 82, { size: 80, weight: 900, align: 'center', color: '#ffffff', maxW: 520 });
+    y += 150;
+  }
+  const count = ri?.connected ? ri.count : (on ? 0 : 1);
+  if (!on) P.text(n ? 'Offline (solo)' : 'Multiplayer not loaded', 60, y + 24, { size: 28, color: C.faint, weight: 700 });
+  else if (!ri?.connected) P.text(n.status?.text || 'Joining…', 60, y + 24, { size: 28, color: C.gold, weight: 700, maxW: 560 });
+  else P.text(`${count} / ${max} players`, 60, y + 24, { size: 34, color: C.green, weight: 800 });
+  for (let i = 0; i < max; i++) P.rect(60 + i * 56, y + 52, 46, 20, 10, i < count ? (priv ? '#c9a2ff' : C.green) : 'rgba(255,255,255,0.08)');   // slots
+  y += 96;
+  const players = (ri?.players?.length ? ri.players : [{ name: S().name || 'You', me: true, level: S().level || 1 }]).slice(0, 10);
+  const rowH = Math.min(64, Math.floor((770 - y) / Math.max(1, Math.ceil(players.length / 2))));
+  players.forEach((p, i) => {
+    const x = 50 + (i % 2) * 296, yy = y + Math.floor(i / 2) * rowH, h = rowH - 8;
+    P.rect(x, yy, 284, h, 12, p.me ? '#3a3020' : C.card, p.me ? C.gold : null, 2);
+    drawIcon(P.ctx, 'person', x + 28, yy + h / 2, 34, p.me ? C.gold : C.dim);
+    P.text(p.name + (p.me ? ' (you)' : ''), x + 54, yy + h / 2 - (p.level ? 9 : 0), { size: 24, weight: 800, maxW: 220, color: p.me ? C.gold : C.text });
+    if (p.level) P.text('Lv ' + p.level, x + 54, yy + h / 2 + 15, { size: 18, color: C.dim, weight: 700 });
+  });
+  // ---- right: actions, or the code keypad
+  const X0 = 680;
+  if (st.roomKeypad) {
+    P.text('Enter the room code', X0, 128, { size: 30, color: C.gold, weight: 800 });
+    const e = st.roomEntry || '', bad = st.roomErr && performance.now() - st.roomErr < 1500;
+    P.rect(X0, 152, 490, 92, 16, '#14111a', bad ? C.red : '#c9a2ff', 3);
+    for (let i = 0; i < 6; i++) { const cx = X0 + 50 + i * 78; if (e[i]) P.text(e[i], cx, 200, { size: 60, weight: 900, align: 'center' }); else P.rect(cx - 22, 220, 44, 6, 3, i < 5 ? 'rgba(255,255,255,0.35)' : 'rgba(255,255,255,0.15)'); }
+    const cols = 7, kw = 64, kh = 58, gap = 7.6;
+    [...CODE_KEYS].forEach((ch, i) => {
+      const x = X0 + (i % cols) * (kw + gap), yy = 262 + Math.floor(i / cols) * (kh + gap);
+      P.btn('rk:' + ch, x, yy, kw, kh, ch, () => { if ((st.roomEntry || '').length < 6) { st.roomEntry = (st.roomEntry || '') + ch; sfx('click'); } }, { size: 30, enabled: e.length < 6 });
+    });
+    const ly = 262 + 4 * (kh + gap);   // 31 keys: the last row has 3, backspace + clear fill it
+    P.btn('rk:back', X0 + 3 * (kw + gap), ly, kw * 2 + gap, kh, 'Delete', () => { st.roomEntry = (st.roomEntry || '').slice(0, -1); sfx('click'); }, { size: 24, enabled: e.length > 0 });
+    P.btn('rk:clear', X0 + 5 * (kw + gap), ly, kw * 2 + gap, kh, 'Clear', () => { st.roomEntry = ''; sfx('click'); }, { size: 24, enabled: e.length > 0 });
+    const by = ly + kh + 26;
+    P.btn('rk:cancel', X0, by, 170, 76, 'Cancel', () => { st.roomKeypad = false; sfx('close'); }, { size: 28 });
+    P.btn('rk:join', X0 + 186, by, 304, 76, 'Join room', () => {
+      if (n?.privateRoom?.(st.roomEntry)) { st.roomKeypad = false; sfx('confirm'); }
+      else { st.roomErr = performance.now(); haptic(interactHand(), 0.5, 80); }
+    }, { primary: true, size: 32, enabled: on && e.length >= 4 });
+    return;
+  }
+  P.btn('room:quick', X0, 120, 490, 110, 'Quick Join Public', () => { n.quickJoin(); sfx('confirm'); }, { primary: true, icon: 'party', iconSize: 48, size: 36, enabled: on });
+  P.text('Jumps into the fullest public room here (max 10).', X0 + 4, 254, { size: 22, color: C.dim, maxW: 490 });
+  P.btn('room:create', X0, 290, 490, 100, 'Create Private', () => { const c = n.makeCode?.(); if (c && n.privateRoom(c)) sfx('confirm'); }, { icon: 'lock', iconSize: 40, size: 34, enabled: on });
+  P.text('Get a code: friends type it to join you.', X0 + 4, 412, { size: 22, color: C.dim, maxW: 490 });
+  P.btn('room:join', X0, 448, 490, 100, 'Join Private', () => { st.roomKeypad = true; st.roomEntry = ''; sfx('click'); }, { icon: 'plus', iconSize: 36, size: 34, enabled: on });
+  P.text('Type a friend\'s room code.', X0 + 4, 570, { size: 22, color: C.dim, maxW: 490 });
+  if (priv) P.btn('room:leave', X0, 630, 490, 80, 'Leave private room', () => { n.quickJoin(); sfx('close'); }, { danger: true, size: 28, enabled: on });
+  P.text('Your party follows you into private rooms.', X0 + 245, 752, { size: 20, color: C.faint, align: 'center', maxW: 490 });
 }
 
 /* ---------- social / party ---------- */
@@ -978,7 +1042,7 @@ export function init(g) {
   g.on?.('modeChanged', () => { labelsDirty = 2; });
   g.on?.('net:request', (r) => { requests.push({ ...r, expires: performance.now() + (r.ttl || 20000) }); if (!popupReq) nextPopup(); });
   g.on?.('net:requestClosed', (r) => { const i = requests.findIndex((x) => x.id === r?.id); if (i >= 0) requests.splice(i, 1); if (popupReq?.id === r?.id) { popupReq = null; nextPopup(); } });
-  for (const ev of ['net:players', 'net:party', 'net:status']) g.on?.(ev, () => { if (main.visible) main.dirty = true; });
+  for (const ev of ['net:players', 'net:party', 'net:status', 'net:room']) g.on?.(ev, () => { if (main.visible) main.dirty = true; });
   g.on?.('net:trade', (t) => {
     if (t?.opened && !(main.visible && st.screen === 'trade')) ui.open('trade');
     if (main.visible && st.screen === 'trade') main.dirty = true;

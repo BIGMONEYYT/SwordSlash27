@@ -601,14 +601,16 @@ function apply(snap) {
   for (const s of snap) {
     seen.add(s.id);
     let e = enemies.find((x) => x.id === s.id);
+    if (e && e.typeId !== s.t) { removeModel(e); enemies.splice(enemies.indexOf(e), 1); if (e === bossEnemy) bossEnemy = null; e = null; }   // [u5] my own spawn from before I joined had the same id: replace with the host's
     if (!e) { if (s.s === 'dead') continue; e = spawn(s.t, _a.set(s.x, s.y, s.z), { id: s.id, minion: !!s.m }); if (!e) continue; if (e.isBoss) bossEnemy = e; nextId = Math.max(nextId, s.id + 1); }
     if (!e.netTarget) e.netTarget = new THREE.Vector3();
     e.netTarget.set(s.x, s.y, s.z); e.netYaw = s.yaw;
     e.maxHp = s.mhp; e.phase = s.ph; e.pattern = s.p; e.aimYaw = s.ay; if (e.aim) e.aim.set(s.ax, 0, s.az);
     if (s.hp < e.hp) { e.barT = 5; }
-    e.hp = s.hp;
+    e.hp = game.netsync?.enemyHp ? game.netsync.enemyHp(e, s.hp) : s.hp;   // [u5] keep my predicted damage until the host shows it
+    const held = !!game.netsync?.holdEnemyState?.(e, s);   // [u5] don't cancel my predicted flinch with an older host snapshot
     if (e.isBoss && (s.s !== 'dormant') && !e.engaged) { e.engaged = true; game.emit('bossEngaged', { floor: e.def.floor, name: e.def.name, id: e.id }); }
-    if (s.s !== e.state) {
+    if (s.s !== e.state && !held) {
       if (s.s === 'windup' && e.state !== 'windup') {   // show telegraphs locally
         if (s.p === 'slam') telegraph('circle', e.aim, 0, 2.8, e.def.windup); else if (s.p === 'toll') telegraph('circle', e.aim, 0, 6.5, e.def.windup * 1.35, 0x6ad8c0); else if (s.p === 'spikes') telegraph('line', e.pos, e.aimYaw, { w: 1.6, l: 15 }, e.def.windup); else if (s.p === 'breath') telegraph('cone', e.pos, e.aimYaw, 9, e.def.windup, 0xff7a1a);
       }
@@ -625,7 +627,7 @@ function apply(snap) {
       }
       e.state = s.s;
     }
-    if (s.a && s.a !== e.anim) setAnim(e, s.a);
+    if (s.a && s.a !== e.anim && !held) setAnim(e, s.a);
   }
   for (let i = enemies.length - 1; i >= 0; i--) { const e = enemies[i]; if (!seen.has(e.id) && !e.dead) { removeModel(e); enemies.splice(i, 1); if (e === bossEnemy) bossEnemy = null; } }
 }
@@ -648,8 +650,10 @@ function update(dt) {
       updateEnemy(e, dt);
       if (!enemies.includes(e)) continue;
     } else if (e.netTarget) {
+      if (!game.netsync?.sampleEnemy?.(e)) {   // [u5] interpolated from timestamped host snapshots (fallback: ease toward the last one)
       const k = 1 - Math.exp(-dt * 10);
       e.pos.lerp(e.netTarget, k); let d = e.netYaw - e.yaw; while (d > Math.PI) d -= Math.PI * 2; while (d < -Math.PI) d += Math.PI * 2; e.yaw += d * k;
+      }
       if (e.state === 'active' && e.typeId === 'vharka') updateBreath(e, dt);
       else if (e.breathing) breathOff(e);
     }

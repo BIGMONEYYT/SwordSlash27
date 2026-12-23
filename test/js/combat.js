@@ -411,7 +411,7 @@ function checkHits() {
     hitCd.set('p' + t.peerId, now + 0.45);
     burst(clashPt, 14, 0xc01818, 2.5); game.input.haptic(mainHand, 0.6, 50);
     game.audio?.play?.('hit', { pos: clashPt });
-    game.net.sendPvpHit(t.peerId, amount, { head });
+    game.net.sendPvpHit(t.peerId, amount, { head, pos: clashPt });   // [u5] contact point → victim's lag-compensated check
     game.emit('pvpHit', { peerId: t.peerId, damage: amount, pos: clashPt.clone(), head, open: true });
   }
 }
