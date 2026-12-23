@@ -173,38 +173,39 @@ export const SHOP_INFO = {
 export const SELL_RATE = 0.3;
 
 /* ------------------------------------------------------------------ enemies */
+// [blood] blood = 'red' (flesh) | 'sap' (plant creature) | 'none' (stone/ice/tree/lava/construct/undead: sparks only) — blood.js
 // model = models.js key. reach = melee range (m), windup = telegraph seconds, aggro = m. blockable: weapon can be clashed/blocked.
 export const ENEMIES = {
-  mossling:    { name: 'Mossling',    floor: 1, level: 2,  hp: 38,   dmg: 6,   xp: 14,  money: 4,   speed: 2.0, reach: 1.3, windup: 0.75, aggro: 9,  model: 'mossling', blockable: true },
-  bramblehog:  { name: 'Bramblehog',  floor: 1, level: 4,  hp: 70,   dmg: 10,  xp: 26,  money: 7,   speed: 3.2, reach: 1.5, windup: 0.9,  aggro: 10, model: 'bramblehog', charge: true },
-  thornwolf:   { name: 'Thornwolf',   floor: 1, level: 7,  hp: 105,  dmg: 14,  xp: 44,  money: 11,  speed: 4.0, reach: 1.5, windup: 0.6,  aggro: 13, model: 'thornwolf' },
-  mossbear:    { name: 'Mossback Bear', floor: 1, level: 9, hp: 170,  dmg: 17,  xp: 80,  money: 20,  speed: 3.4, reach: 1.9, windup: 0.95, aggro: 11, model: 'mossbear', animal: 'bear' },   // [anim]
-  ashcrawler:  { name: 'Ashcrawler',  floor: 2, level: 12, hp: 260,  dmg: 24,  xp: 95,  money: 22,  speed: 2.6, reach: 1.5, windup: 0.8,  aggro: 10, model: 'ashcrawler' },
-  cinderimp:   { name: 'Cinder Imp',  floor: 2, level: 14, hp: 210,  dmg: 28,  xp: 115, money: 26,  speed: 3.6, reach: 1.4, windup: 0.6,  aggro: 12, model: 'cinderimp', blockable: true },
-  slagbrute:   { name: 'Slag Brute',  floor: 2, level: 17, hp: 520,  dmg: 42,  xp: 170, money: 38,  speed: 2.0, reach: 2.0, windup: 1.1,  aggro: 10, model: 'slagbrute', blockable: true },
-  frostfang:   { name: 'Frostfang',   floor: 3, level: 22, hp: 600,  dmg: 48,  xp: 260, money: 55,  speed: 4.4, reach: 1.6, windup: 0.55, aggro: 14, model: 'frostfang' },
-  rimesentinel:{ name: 'Rime Sentinel',floor: 3,level: 25, hp: 880,  dmg: 60,  xp: 330, money: 70,  speed: 2.4, reach: 1.9, windup: 0.8,  aggro: 11, model: 'rimesentinel', blockable: true, blocks: 0.35 },
-  snowhusk:    { name: 'Snowhusk Yeti',floor: 3,level: 27, hp: 1300, dmg: 75,  xp: 420, money: 90,  speed: 2.6, reach: 2.2, windup: 1.0,  aggro: 11, model: 'snowhusk' },
+  mossling:    { name: 'Mossling', blood: 'sap',    floor: 1, level: 2,  hp: 38,   dmg: 6,   xp: 14,  money: 4,   speed: 2.0, reach: 1.3, windup: 0.75, aggro: 9,  model: 'mossling', blockable: true },
+  bramblehog:  { name: 'Bramblehog', blood: 'red',  floor: 1, level: 4,  hp: 70,   dmg: 10,  xp: 26,  money: 7,   speed: 3.2, reach: 1.5, windup: 0.9,  aggro: 10, model: 'bramblehog', charge: true },
+  thornwolf:   { name: 'Thornwolf', blood: 'red',   floor: 1, level: 7,  hp: 105,  dmg: 14,  xp: 44,  money: 11,  speed: 4.0, reach: 1.5, windup: 0.6,  aggro: 13, model: 'thornwolf' },
+  mossbear:    { name: 'Mossback Bear', blood: 'red', floor: 1, level: 9, hp: 170,  dmg: 17,  xp: 80,  money: 20,  speed: 3.4, reach: 1.9, windup: 0.95, aggro: 11, model: 'mossbear', animal: 'bear' },   // [anim]
+  ashcrawler:  { name: 'Ashcrawler', blood: 'none',  floor: 2, level: 12, hp: 260,  dmg: 24,  xp: 95,  money: 22,  speed: 2.6, reach: 1.5, windup: 0.8,  aggro: 10, model: 'ashcrawler' },
+  cinderimp:   { name: 'Cinder Imp', blood: 'none',  floor: 2, level: 14, hp: 210,  dmg: 28,  xp: 115, money: 26,  speed: 3.6, reach: 1.4, windup: 0.6,  aggro: 12, model: 'cinderimp', blockable: true },
+  slagbrute:   { name: 'Slag Brute', blood: 'none',  floor: 2, level: 17, hp: 520,  dmg: 42,  xp: 170, money: 38,  speed: 2.0, reach: 2.0, windup: 1.1,  aggro: 10, model: 'slagbrute', blockable: true },
+  frostfang:   { name: 'Frostfang', blood: 'red',   floor: 3, level: 22, hp: 600,  dmg: 48,  xp: 260, money: 55,  speed: 4.4, reach: 1.6, windup: 0.55, aggro: 14, model: 'frostfang' },
+  rimesentinel:{ name: 'Rime Sentinel', blood: 'none',floor: 3,level: 25, hp: 880,  dmg: 60,  xp: 330, money: 70,  speed: 2.4, reach: 1.9, windup: 0.8,  aggro: 11, model: 'rimesentinel', blockable: true, blocks: 0.35 },
+  snowhusk:    { name: 'Snowhusk Yeti', blood: 'red',floor: 3,level: 27, hp: 1300, dmg: 75,  xp: 420, money: 90,  speed: 2.6, reach: 2.2, windup: 1.0,  aggro: 11, model: 'snowhusk' },
   // [u4] floor 4 Drowned Reach (30-40)
-  boglurker:   { name: 'Bog Lurker',  floor: 4, level: 32, hp: 1300, dmg: 92,  xp: 520, money: 115, speed: 2.4, reach: 1.9, windup: 0.85, aggro: 10, model: 'boglurker' },
-  reedwraith:  { name: 'Reedwraith',  floor: 4, level: 35, hp: 1500, dmg: 104, xp: 620, money: 130, speed: 3.6, reach: 1.9, windup: 0.6,  aggro: 13, model: 'reedwraith', blockable: true },
-  mirefang:    { name: 'Mirefang Croc',floor: 4,level: 38, hp: 2100, dmg: 125, xp: 760, money: 160, speed: 3.2, reach: 1.9, windup: 0.7,  aggro: 11, model: 'mirefang', charge: true },
+  boglurker:   { name: 'Bog Lurker', blood: 'red',  floor: 4, level: 32, hp: 1300, dmg: 92,  xp: 520, money: 115, speed: 2.4, reach: 1.9, windup: 0.85, aggro: 10, model: 'boglurker' },
+  reedwraith:  { name: 'Reedwraith', blood: 'none',  floor: 4, level: 35, hp: 1500, dmg: 104, xp: 620, money: 130, speed: 3.6, reach: 1.9, windup: 0.6,  aggro: 13, model: 'reedwraith', blockable: true },
+  mirefang:    { name: 'Mirefang Croc', blood: 'red',floor: 4,level: 38, hp: 2100, dmg: 125, xp: 760, money: 160, speed: 3.2, reach: 1.9, windup: 0.7,  aggro: 11, model: 'mirefang', charge: true },
   // [u4] floor 5 Stormspire Bastion (40-50)
-  galeharpy:   { name: 'Gale Harpy',  floor: 5, level: 42, hp: 2300, dmg: 132, xp: 900, money: 190, speed: 4.4, reach: 1.7, windup: 0.55, aggro: 15, model: 'galeharpy' },
-  stormknight: { name: 'Storm Knight',floor: 5, level: 45, hp: 2900, dmg: 150, xp: 1100,money: 230, speed: 2.6, reach: 2.0, windup: 0.75, aggro: 11, model: 'stormknight', blockable: true, blocks: 0.45 },
-  thundergolem:{ name: 'Thunder Golem',floor: 5,level: 48, hp: 4200, dmg: 185, xp: 1400,money: 300, speed: 2.0, reach: 2.4, windup: 1.05, aggro: 10, model: 'thundergolem', blockable: true },
+  galeharpy:   { name: 'Gale Harpy', blood: 'red',  floor: 5, level: 42, hp: 2300, dmg: 132, xp: 900, money: 190, speed: 4.4, reach: 1.7, windup: 0.55, aggro: 15, model: 'galeharpy' },
+  stormknight: { name: 'Storm Knight', blood: 'red',floor: 5, level: 45, hp: 2900, dmg: 150, xp: 1100,money: 230, speed: 2.6, reach: 2.0, windup: 0.75, aggro: 11, model: 'stormknight', blockable: true, blocks: 0.45 },
+  thundergolem:{ name: 'Thunder Golem', blood: 'none',floor: 5,level: 48, hp: 4200, dmg: 185, xp: 1400,money: 300, speed: 2.0, reach: 2.4, windup: 1.05, aggro: 10, model: 'thundergolem', blockable: true },
   // bosses: patterns used by enemies.js (see there). summon = minion type for phase 2.
-  gnarlroot:   { name: 'Gnarlroot, the Hollow Warden', floor: 1, level: 10, hp: 1400, dmg: 18, xp: 600, money: 150, speed: 1.6, reach: 3.0, windup: 1.2, aggro: 18, model: 'gnarlroot', boss: true, blockable: false,
+  gnarlroot:   { name: 'Gnarlroot, the Hollow Warden', blood: 'none', floor: 1, level: 10, hp: 1400, dmg: 18, xp: 600, money: 150, speed: 1.6, reach: 3.0, windup: 1.2, aggro: 18, model: 'gnarlroot', boss: true, blockable: false,
                  patterns: ['melee', 'slam', 'spikes'], phase2: ['slam', 'spikes', 'summon', 'melee'], summon: 'mossling', radius: 1.6 },
   // [u6] slightly harder: +29% HP (6200 -> 8000), quicker windups (1.0 -> 0.88 s) and a shorter rest between attacks (atkRest, enemies.js); lavaDps = share of max HP per second she loses while standing in lava
-  vharka:      { name: 'Vharka, the Molten Matriarch', floor: 2, level: 20, hp: 8000, dmg: 45, xp: 2400, money: 600, speed: 2.4, reach: 3.4, windup: 0.88, atkRest: 0.85, lavaDps: 0.015, aggro: 20, model: 'vharka', boss: true,
+  vharka:      { name: 'Vharka, the Molten Matriarch', blood: 'none', floor: 2, level: 20, hp: 8000, dmg: 45, xp: 2400, money: 600, speed: 2.4, reach: 3.4, windup: 0.88, atkRest: 0.85, lavaDps: 0.015, aggro: 20, model: 'vharka', boss: true,
                  patterns: ['melee', 'breath', 'slam'], phase2: ['breath', 'melee', 'spikes', 'breath', 'summon'], summon: 'cinderimp', radius: 2.0 },
-  isveld:      { name: 'Queen Isveld of the Pale Crown', floor: 3, level: 30, hp: 15000, dmg: 80, xp: 8000, money: 2500, speed: 3.2, reach: 2.4, windup: 0.75, aggro: 20, model: 'isveld', boss: true, blockable: true,
+  isveld:      { name: 'Queen Isveld of the Pale Crown', blood: 'none', floor: 3, level: 30, hp: 15000, dmg: 80, xp: 8000, money: 2500, speed: 3.2, reach: 2.4, windup: 0.75, aggro: 20, model: 'isveld', boss: true, blockable: true,
                  patterns: ['melee', 'melee', 'shards'], phase2: ['melee', 'shards', 'blink', 'melee', 'spikes'], summon: 'frostfang', radius: 0.6 },
   // [u4] 'toll' = shockwave ring around the boss, 'lightning' = bolts on telegraphed circles around the target
-  oldsallow:   { name: 'Old Sallow, the Drowned Bell-Warden', floor: 4, level: 40, hp: 22000, dmg: 120, xp: 15000, money: 5000, speed: 1.8, reach: 3.2, windup: 1.1, aggro: 20, model: 'oldsallow', boss: true, blockable: false,
+  oldsallow:   { name: 'Old Sallow, the Drowned Bell-Warden', blood: 'none', floor: 4, level: 40, hp: 22000, dmg: 120, xp: 15000, money: 5000, speed: 1.8, reach: 3.2, windup: 1.1, aggro: 20, model: 'oldsallow', boss: true, blockable: false,
                  patterns: ['melee', 'toll', 'spikes'], phase2: ['toll', 'spikes', 'melee', 'summon', 'shards'], summon: 'boglurker', radius: 1.5 },
-  caeric:      { name: 'Lord Caeric the Stormbound', floor: 5, level: 50, hp: 34000, dmg: 175, xp: 30000, money: 10000, speed: 3.4, reach: 2.4, windup: 0.7, aggro: 20, model: 'caeric', boss: true, blockable: true,
+  caeric:      { name: 'Lord Caeric the Stormbound', blood: 'red', floor: 5, level: 50, hp: 34000, dmg: 175, xp: 30000, money: 10000, speed: 3.4, reach: 2.4, windup: 0.7, aggro: 20, model: 'caeric', boss: true, blockable: true,
                  patterns: ['melee', 'melee', 'lightning'], phase2: ['melee', 'lightning', 'blink', 'melee', 'spikes', 'lightning'], summon: 'stormknight', radius: 0.6 },
 };
 for (const k in ENEMIES) ENEMIES[k].id = k;

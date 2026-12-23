@@ -2133,7 +2133,7 @@ BUILDERS.floor1 = {
     // ---------- woodland camp near the entry: fences, crates, a broken cart, torches
     {
       const r = rng(17), glows = [];
-      fence(B, mats, -6.5, 70, -7.5, 58, r); fence(B, mats, 6.5, 70, 8.0, 60, r);
+      // [fence] no fences on floor 1 (removed at the user's request)
       crate(B, mats, 7.5, heightAt(7.5, 74), 74, 0.8, 0.3); crate(B, mats, 8.4, heightAt(8.4, 74.6), 74.6, 0.7, 1.1); barrel(B, mats, -7.4, heightAt(-7.4, 75), 75, r); barrel(B, mats, -8.2, heightAt(-8.2, 74.4), 74.4, r);
       colAddCircle(8, 74.3, 1.0); colAddCircle(-7.8, 74.7, 0.8); aoStamp(8, 74.3, 1.4, 0.5); aoStamp(-7.8, 74.7, 1.3, 0.5);
       cart(B, mats, -27, heightAt(-27, 26), 26, 2.1, r);

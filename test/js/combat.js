@@ -75,10 +75,10 @@ function rebuildIfNeeded() {
   const s = game.state; const pref = s?.settings?.dominant === 'left' ? 'left' : 'right';
   const uid = s?.equipped?.weapon; const it = uid ? s.inventory?.find((i) => i.uid === uid) : null;
   const d = it ? D.ITEMS[it.id] : null;
-  const key = (d ? d.id + ':' + (it.upg || 0) : 'none') + ':' + pref;
+  const key = (d ? d.id + ':' + (it.upg || 0) : 'none') + ':' + pref + (game.blood?.on ? ':b' : '');   // [blood] re-dress the blade when the setting changes
   if (key === weaponKey) return;
   weaponKey = key; mainHand = pref; offHand = pref === 'right' ? 'left' : 'right';
-  if (weapon) { holder.remove(weapon.group); try { weapon.dispose?.(); } catch (e) { /* ignore */ } weapon = null; }
+  if (weapon) { try { game.blood?.undressWeapon?.(weapon); } catch (e) { /* ignore */ } holder.remove(weapon.group); try { weapon.dispose?.(); } catch (e) { /* ignore */ } weapon = null; }   // [blood] undress
   item = it; def = d; typeInfo = d ? D.WEAPON_TYPES[d.type] : null;
   if (!d) return;
   let w = null;
@@ -93,6 +93,7 @@ function rebuildIfNeeded() {
   w.group.traverse((o) => { if (o.isMesh) o.frustumCulled = false; });
   st.twoHanded = typeInfo?.hands === 2; st.gripped = false; hasPrev = false;
   setTrailTint(d.rarity);   // [u3]
+  try { game.blood?.dressWeapon?.(w); } catch (e) { console.warn('[combat] blood dress', e); }   // [blood] wet-blade tint (cloned metal materials, compiled at equip time)
 }
 
 /* ---------------- damage ---------------- */
@@ -110,7 +111,9 @@ function swingFactor(speed = st.speed) {
 /** apply a hit (used by swings and by skills). opts: {mult, crit, part, pos, dir, source} */
 function hitEnemy(e, amount, opts = {}) {
   if (!e || !game.enemies?.damage) return 0;
-  return game.enemies.damage(e.id, amount, Object.assign({ from: 'local' }, opts)) || 0;
+  const dealt = game.enemies.damage(e.id, amount, Object.assign({ from: 'local' }, opts)) || 0;
+  if (dealt > 0) { try { game.blood?.hitEnemy?.(e, dealt, opts); } catch (err) { console.warn('[combat] blood', err); } }   // [blood] spray + wet blade (flesh targets only)
+  return dealt;
 }
 
 /* ---------------- effects ---------------- */
@@ -384,10 +387,10 @@ function checkHits() {
     const amount = Math.max(1, Math.round(baseDamage() * f * mult));
     _c.subVectors(tip, prevTip).normalize();
     const hp0 = e.hp;   // [u6]
-    const dealt = hitEnemy(e, amount, { crit: crit || head, part: res.cap.part, pos: clashPt.clone(), dir: _c.clone(), speed: st.speed });
+    const dealt = hitEnemy(e, amount, { crit: crit || head, part: res.cap.part, pos: clashPt.clone(), dir: _c.clone(), speed: st.speed, factor: f });   // [blood] factor = hit strength
     hitCd.set(e.id, now + 0.38);
     if (dealt > 0 && dealt >= hp0 && !F.active) { hitCd.set(e.id, now + 3); startFinisher('enemy', e, caps, res.cap); }   // [u6] only the killing hit
-    burst(clashPt, 10 + (f * 14 | 0), e.def?.blood || (head ? 0xffe28a : 0xff8a4a), 2.5);
+    if (!(dealt > 0 && game.blood?.on && game.blood.kindOf?.(e))) burst(clashPt, 10 + (f * 14 | 0), head ? 0xffe28a : 0xff8a4a, 2.5);   // [blood] flesh bleeds instead of sparking (Off / stone / ice: sparks as before)
     game.input.haptic(mainHand, 0.3 + 0.6 * f, 45); if (st.gripped) game.input.haptic(offHand, 0.25 + 0.5 * f, 45);
     game.audio?.play?.('hit', { pos: clashPt, vol: 0.4 + 0.6 * f });
     game.emit('meleeHit', { enemyId: e.id, damage: dealt || amount, crit: crit || head, pos: clashPt.clone(), factor: f });
@@ -403,7 +406,7 @@ function checkHits() {
         const head = res.cap.part === 'head';
         const amount = Math.max(1, Math.round(baseDamage() * st.factor * (head ? 1.5 : 1)));
         hitCd.set('p' + peer, now + 0.45);
-        burst(clashPt, 14, 0xffe0a0, 2.5); game.input.haptic(mainHand, 0.6, 50);
+        if (!game.blood?.hitPlayer?.(clashPt, _c.subVectors(tip, prevTip), st.factor, peer)) burst(clashPt, 14, 0xffe0a0, 2.5); game.input.haptic(mainHand, 0.6, 50);   // [blood]
         game.audio?.play?.('hit', { pos: clashPt });
         const hpP = game.net.remoteHp?.(peer);   // [u6]
         game.net.sendHit?.(peer, amount, { pos: clashPt.clone(), head });
@@ -420,7 +423,7 @@ function checkHits() {
     const head = res.cap.part === 'head';
     const amount = Math.max(1, Math.round(baseDamage() * st.factor * (head ? 1.5 : 1)));
     hitCd.set('p' + t.peerId, now + 0.45);
-    burst(clashPt, 14, 0xc01818, 2.5); game.input.haptic(mainHand, 0.6, 50);
+    if (!game.blood?.hitPlayer?.(clashPt, _c.subVectors(tip, prevTip), st.factor, t.peerId)) burst(clashPt, 14, 0xc01818, 2.5); game.input.haptic(mainHand, 0.6, 50);   // [blood]
     game.audio?.play?.('hit', { pos: clashPt });
     const hpP = game.net.remoteHp?.(t.peerId);   // [u6]
     game.net.sendPvpHit(t.peerId, amount, { head, pos: clashPt });   // [u5] contact point → victim's lag-compensated check
@@ -547,6 +550,7 @@ function finPose(dt, mh) {
   holder.quaternion.copy(_q).slerp(F.q, w);
 }
 function finBurst(n, speed) {
+  try { if (game.blood?.finBurst?.(F, n, speed)) return; } catch (err) { /* ignore */ }   // [blood] flesh target: blood at entry/exit instead of sparks
   burst(F.entry, n, 0xffc070, speed);                  // warm sparks
   burst(F.entry, Math.max(1, n >> 1), 0xff6a20, speed * 0.6);   // embers
   burst(F.entry, Math.max(1, n >> 2), 0x9a8a78, speed * 0.35);  // dust

@@ -2,8 +2,8 @@
 import * as THREE from 'three';
 
 const MODULES = ['data', 'textures', 'anim', 'models', 'world', 'gfx', 'audio',  // [gfx] gfx.js = lighting & shadows
-  'economy', 'ui', 'player', 'combat', 'skills', 'animals', 'enemies', 'netsync', 'net', 'body', 'life'];  // [anim] animals, life  // [u3] body.js = first-person body (hands/arms/legs)  [u5] netsync.js = interpolation + lag comp
-const UPDATE_ORDER = ['player', 'combat', 'skills', 'body', 'enemies', 'life', 'netsync', 'net', 'world', 'gfx', 'ui', 'audio'];  // [u5] netsync  // [gfx] [u3] body after combat (hands follow the held weapon)
+  'economy', 'ui', 'player', 'combat', 'blood', 'skills', 'animals', 'enemies', 'netsync', 'net', 'body', 'life'];  // [blood] blood.js  // [anim] animals, life  // [u3] body.js = first-person body (hands/arms/legs)  [u5] netsync.js = interpolation + lag comp
+const UPDATE_ORDER = ['player', 'combat', 'skills', 'body', 'enemies', 'life', 'netsync', 'net', 'blood', 'world', 'gfx', 'ui', 'audio'];  // [u5] netsync  // [blood] after net (sees this frame's hits/HP)  // [gfx] [u3] body after combat (hands follow the held weapon)
 
 /* ---------------- renderer / scene ---------------- */
 const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
