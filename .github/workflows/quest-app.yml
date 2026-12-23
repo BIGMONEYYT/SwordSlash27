@@ -33,12 +33,20 @@ jobs:
         run: |
           jq --argjson n "$GITHUB_RUN_NUMBER" '.appVersionCode=$n | .appVersion="1.0.\($n)"' twa-manifest.json > t.json && mv t.json twa-manifest.json
           bubblewrap update --skipVersionUpgrade
+          # the game is played with controllers only: don't ask for hand tracking
+          python3 - <<'PY'
+          import re
+          p='app/src/main/AndroidManifest.xml'; s=open(p).read()
+          s,a=re.subn(r'\s*<uses-permission android:name="com\.oculus\.permission\.HAND_TRACKING"\s*/>','',s)
+          s,b=re.subn(r'\s*<uses-feature\s+android:name="oculus\.software\.handtracking"\s+android:required="false"\s*/>','',s)
+          assert a==1 and b==1,(a,b); open(p,'w').write(s)
+          PY
       - name: Build
         working-directory: quest-app
         run: |
           chmod +x gradlew && ./gradlew assembleRelease --no-daemon
           "$ANDROID_HOME/build-tools/35.0.0/zipalign" -f -p 4 app/build/outputs/apk/release/app-release-unsigned.apk aligned.apk
-          "$ANDROID_HOME/build-tools/35.0.0/aapt2" dump badging aligned.apk | grep -E "^package|sdkVersion|targetSdk|application-label:"
+          "$ANDROID_HOME/build-tools/35.0.0/aapt2" dump badging aligned.apk | grep -E "^package|sdkVersion|targetSdk|application-label:|uses-permission"
       - name: Sign
         if: env.KEYSTORE_BASE64 != ''
         working-directory: quest-app
