@@ -10,7 +10,7 @@ let base, tip, prevBase, prevTip, guardBase, prevGuardBase, tipLocal, prevTipLoc
 let hasPrev = false, frameSkip = 0;
 const hitCd = new Map(), clashCd = new Map();
 // sparks
-const SPARK_N = 220; let sparkPts, sparkGeo, sparkCol, sparks = [], sparkHead = 0;
+const SPARK_N = 320; let sparkSz, sparkPts, sparkGeo, sparkCol, sparks = [], sparkHead = 0;
 // trail
 const TRAIL_N = 24; let trail, trailPos, trailCol, trailBuf = [], trailHead = 0, trailColor;
 
@@ -35,10 +35,13 @@ export function init(g) {
     baseDamage, swingFactor, sparks: burst, guards, bladeNear, rebuild: () => { weaponKey = ''; }, update, segSegDist,
     hitEnemy, flashBlade,
     // [u6] final-hit finisher: active while the blade is guided through a defeated target; timeScale = local slow-motion factor
-    get finisher() { return F; }, get finisherActive() { return !!F?.active; }, get timeScale() { return F ? F.ts : 1; },
+    get finisher() { return F; }, get finisherActive() { return !!F?.active; }, get timeScale() { return hitStop > 0 ? 0.06 : F ? F.ts : 1; },   // [final] + hit-stop on heavy hits (enemies/sparks only, never the view)
+    celebrate,
     finisherVictim, startFinisher,
   });
   game.on('areaChanged', () => { hasPrev = false; hitCd.clear(); clashCd.clear(); resetTrail(); finAbort(true); });   // [u6]
+  game.on('levelUp', () => celebrate(_a.set(game.input.head.pos.x, game.world?.groundAt?.(game.input.head.pos.x, game.input.head.pos.z) ?? 0, game.input.head.pos.z), 'level'));   // [final]
+  game.on('enemyKilled', (d) => { if (d?.isBoss && d.pos) { celebrate(d.pos, 'boss'); } });   // [final]
   game.on('playerDied', () => finAbort(false));   // [u6]
   game.on('equip', () => { weaponKey = ''; });
   return C;
@@ -121,10 +124,11 @@ function makeSparks() {
   sparkGeo = new THREE.BufferGeometry();
   sparkGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(SPARK_N * 3), 3).setUsage(THREE.DynamicDrawUsage));
   sparkCol = new THREE.BufferAttribute(new Float32Array(SPARK_N * 3), 3).setUsage(THREE.DynamicDrawUsage);
-  sparkGeo.setAttribute('color', sparkCol);
+  sparkGeo.setAttribute('color', sparkCol); sparkSz = new THREE.BufferAttribute(new Float32Array(SPARK_N).fill(1), 1).setUsage(THREE.DynamicDrawUsage); sparkGeo.setAttribute('psz', sparkSz);   // [final] per-spark size, soft round dots
   sparkPts = new THREE.Points(sparkGeo, new THREE.PointsMaterial({ size: 0.022, vertexColors: true, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, toneMapped: false, fog: false }));
+  sparkPts.material.onBeforeCompile = (sh) => { sh.vertexShader = 'attribute float psz;\n' + sh.vertexShader.replace('gl_PointSize = size;', 'gl_PointSize = size * psz;'); sh.fragmentShader = sh.fragmentShader.replace('#include <color_fragment>', '#include <color_fragment>\n { float d2 = length(gl_PointCoord - 0.5) * 2.0; diffuseColor.rgb *= smoothstep(1.0, 0.25, d2); }'); }; sparkPts.material.customProgramCacheKey = () => 'spark2';
   sparkPts.frustumCulled = false; sparkPts.renderOrder = 5; game.scene.add(sparkPts);
-  for (let i = 0; i < SPARK_N; i++) sparks.push({ p: new THREE.Vector3(0, -99, 0), v: new THREE.Vector3(), life: 0, max: 1, r: 1, g: 1, b: 1 });
+  for (let i = 0; i < SPARK_N; i++) sparks.push({ p: new THREE.Vector3(0, -99, 0), v: new THREE.Vector3(), life: 0, max: 1, r: 1, g: 1, b: 1, gr: 9.8 });
 }
 const _col = { r: 1, g: 1, b: 1 };
 function burst(at, n = 14, color = 0xffc070, speed = 3) {
@@ -132,19 +136,56 @@ function burst(at, n = 14, color = 0xffc070, speed = 3) {
   for (let i = 0; i < n; i++) {
     const s = sparks[sparkHead = (sparkHead + 1) % SPARK_N];
     s.p.copy(at); s.v.set(Math.random() - 0.5, Math.random() * 0.9 - 0.1, Math.random() - 0.5).normalize().multiplyScalar(speed * (0.4 + Math.random()));
-    s.life = s.max = 0.2 + Math.random() * 0.35; s.r = _col.r; s.g = _col.g; s.b = _col.b;
+    s.gr = 9.8; s.sz = 1.25; s.life = s.max = 0.2 + Math.random() * 0.35; s.r = _col.r; s.g = _col.g; s.b = _col.b;
+  }
+}
+// [final] ---- hit feel: light taps vs heavy blows ----
+let hitStop = 0, dragT = 0, tailT = 0; const waves = [];
+const HIT_MAT = { slagbrute: 'stone', thundergolem: 'stone', ashcrawler: 'armor', rimesentinel: 'armor', stormknight: 'armor', caeric: 'armor', isveld: 'armor', gnarlroot: 'wood', mossling: 'wood' };
+/** strength 0..1.3 of a hit: swing speed x weapon weight; >= 0.72 (or a solid crit) counts as heavy */
+function hitPower(f, crit) { const p = f * (0.74 + 0.2 * Math.min(3, typeInfo?.mass || 1.2)) + (crit ? 0.12 : 0); return p; }
+function hitFeel(f, crit, pos, typeId, stop = true) {
+  const p = hitPower(f, crit), heavy = p >= 0.72, inp = game.input, m = HIT_MAT[typeId];
+  if (heavy) {
+    if (stop) { hitStop = Math.min(0.055, 0.025 + 0.03 * p); dragT = 0.11; }
+    tailT = 0.09; inp.haptic(mainHand, 1, 70); if (st.gripped) inp.haptic(offHand, 0.9, 70);
+    game.audio?.play?.('hitHeavy', { pos, vol: Math.min(1, 0.65 + 0.35 * p) });
+  } else { inp.haptic(mainHand, 0.22 + 0.45 * p, 28); if (st.gripped) inp.haptic(offHand, 0.18 + 0.4 * p, 28); game.audio?.play?.('hit', { pos, vol: 0.35 + 0.5 * p, pitch: 1.25 - 0.3 * p }); }
+  if (m) game.audio?.play?.(m === 'stone' ? 'hitStone' : m === 'wood' ? 'hitWood' : 'hitArmor', { pos, vol: heavy ? 0.8 : 0.5 });
+  return heavy;
+}
+/** celebration without text: rising spirals of light. kind 'level' (around the player) | 'boss' (from the fallen boss) */
+function celebrate(pos, kind = 'level') {
+  const boss = kind === 'boss', n = boss ? 7 : 4;
+  if (boss && waves.some((w) => w.boss)) return;   // co-op: the kill can be announced twice
+  for (let i = 0; i < n; i++) waves.push({ t: (boss ? 1.0 : 0) + i * (boss ? 0.24 : 0.16), p: pos.clone(), boss, i });   // boss: once the finishing move is over
+}
+const CEL = [0xffd070, 0xfff0c0, 0xffa030];
+function updateWaves(dt) {
+  if (hitStop > 0) hitStop -= dt; if (dragT > 0) dragT -= dt;
+  if (tailT > 0) { tailT -= dt; if (tailT <= 0) { game.input.haptic(mainHand, 0.35, 60); if (st.gripped) game.input.haptic(offHand, 0.3, 60); } }
+  for (let w = waves.length; w--;) {
+    const W = waves[w]; W.t -= dt; if (W.t > 0) continue; waves.splice(w, 1); if (W.boss && !W.i) game.audio?.play?.('victory');
+    const N = W.boss ? 42 : 24, R0 = W.boss ? 0.5 + W.i * 0.35 : 0.75;
+    for (let k = 0; k < N; k++) {
+      const s = sparks[sparkHead = (sparkHead + 1) % SPARK_N], a = k / N * Math.PI * 2 + W.i * 0.6; _tmpColor.setHex(CEL[(k + W.i) % 3]);
+      s.p.set(W.p.x + Math.cos(a) * R0, W.p.y + 0.05 + Math.random() * 0.15, W.p.z + Math.sin(a) * R0);
+      s.v.set(-Math.sin(a) * 1.1, (W.boss ? 3.2 : 1.5) + Math.random() * (W.boss ? 2.6 : 0.9), Math.cos(a) * 1.1); s.gr = W.boss ? 1.6 : 0.5; s.sz = W.boss ? 5.5 : 2.6;
+      s.life = s.max = (W.boss ? 1.5 : 1.0) + Math.random() * 0.6; s.r = _tmpColor.r * 1.8; s.g = _tmpColor.g * 1.8; s.b = _tmpColor.b * 1.8;
+    }
+    const h = W.boss ? 0.75 - W.i * 0.08 : 0.5 - W.i * 0.08; game.input.haptic('left', h, 90); game.input.haptic('right', h, 90);
   }
 }
 function updateSparks(dt) {
   const a = sparkGeo.attributes.position.array, c = sparkCol.array;
   for (let i = 0; i < SPARK_N; i++) {
     const s = sparks[i];
-    if (s.life > 0) { s.life -= dt; s.v.y -= 9.8 * dt; s.p.addScaledVector(s.v, dt); }
-    const k = s.life > 0 ? s.life / s.max : 0;
+    if (s.life > 0) { s.life -= dt; s.v.y -= s.gr * dt; s.p.addScaledVector(s.v, dt); }
+    const k = s.life > 0 ? s.life / s.max : 0; sparkSz.array[i] = s.sz || 1.25;
     a[i * 3] = s.p.x; a[i * 3 + 1] = s.life > 0 ? s.p.y : -999; a[i * 3 + 2] = s.p.z;
     c[i * 3] = s.r * k; c[i * 3 + 1] = s.g * k; c[i * 3 + 2] = s.b * k;
   }
-  sparkGeo.attributes.position.needsUpdate = true; sparkCol.needsUpdate = true;
+  sparkGeo.attributes.position.needsUpdate = true; sparkCol.needsUpdate = true; sparkSz.needsUpdate = true;
 }
 // [u3] slash trail: soft, see-through ribbon (normal blending, gradient alpha texture, low-alpha rarity tint),
 // time-based fade, Catmull-Rom smoothed between frame samples. 1 draw call, preallocated buffers.
@@ -244,7 +285,7 @@ function guards(from, to, margin = 0.14) {
 function update(dt) {
   if (!_tmpColor) _tmpColor = new THREE.Color();
   rebuildIfNeeded();
-  updateSparks(dt * F.ts);   // [u6] sparks/embers in slow motion during a finisher
+  updateWaves(dt); updateSparks(dt * C.timeScale);   // [u6] sparks/embers in slow motion during a finisher
   finVictimUpdate(dt);       // [u6]
   const inp = game.input, mh = inp[mainHand], oh = inp[offHand];
   holder.visible = !!(weapon && mh.grip);
@@ -287,7 +328,7 @@ function update(dt) {
     }
   } else st.limp = false;
   if (!hasPrev || frameSkip > 0) holder.quaternion.copy(_q);
-  else holder.quaternion.slerp(_q, 1 - Math.exp(-rate * dt));
+  else holder.quaternion.slerp(_q, 1 - Math.exp(-rate * (dragT > 0 ? 0.22 : 1) * dt));   // [final] the blade bites and drags for a moment on a heavy hit
   // blocked: hold the blade at the contact pose for a moment, then spring back
   if (st.blockT > 0) { st.blockT -= dt; holder.quaternion.slerp(blockQuat, Math.min(1, st.blockT / 0.12)); }
   holder.position.copy(mh.pos);
@@ -346,6 +387,7 @@ function checkClashes() {
   game.input.haptic(mainHand, 0.6 + 0.4 * k, 70); if (st.gripped) game.input.haptic(offHand, 0.5 + 0.4 * k, 70);
   let parried = false;
   if (hitKind === 'enemy') parried = !!game.enemies?.block?.(hit.id, { pos: clashPt, force: k });
+  if (parried) { burst(clashPt, 34, 0xbfe4ff, 5.5); burst(clashPt, 12, 0xffffff, 2); game.input.haptic(mainHand, 1, 45); tailT = 0.1; flashBlade(0xcfe8ff, 0.25); }   // [final] a parry rings, flashes white-blue and kicks twice
   game.audio?.play?.(parried ? 'parry' : 'clang', { pos: clashPt, vol: 0.5 + 0.5 * k });
   game.emit('clash', { pos: clashPt.clone(), kind: hitKind, enemyId: hitKind === 'enemy' ? hit.id : undefined, peerId: hitKind === 'player' ? hit.peerId : undefined, parried, force: k });
   if (hitKind === 'player') game.net?.sendClash?.(hit.peerId, clashPt);
@@ -387,12 +429,11 @@ function checkHits() {
     const amount = Math.max(1, Math.round(baseDamage() * f * mult));
     _c.subVectors(tip, prevTip).normalize();
     const hp0 = e.hp;   // [u6]
-    const dealt = hitEnemy(e, amount, { crit: crit || head, part: res.cap.part, pos: clashPt.clone(), dir: _c.clone(), speed: st.speed, factor: f });   // [blood] factor = hit strength
+    const dealt = hitEnemy(e, amount, { crit: crit || head, part: res.cap.part, pos: clashPt.clone(), dir: _c.clone(), speed: st.speed, factor: f, heavy: hitPower(f, crit || head) >= 0.72 });   // [blood] factor = hit strength
     hitCd.set(e.id, now + 0.38);
     if (dealt > 0 && dealt >= hp0 && !F.active) { hitCd.set(e.id, now + 3); startFinisher('enemy', e, caps, res.cap); }   // [u6] only the killing hit
     if (!(dealt > 0 && game.blood?.on && game.blood.kindOf?.(e))) burst(clashPt, 10 + (f * 14 | 0), head ? 0xffe28a : 0xff8a4a, 2.5);   // [blood] flesh bleeds instead of sparking (Off / stone / ice: sparks as before)
-    game.input.haptic(mainHand, 0.3 + 0.6 * f, 45); if (st.gripped) game.input.haptic(offHand, 0.25 + 0.5 * f, 45);
-    game.audio?.play?.('hit', { pos: clashPt, vol: 0.4 + 0.6 * f });
+    const heavy = hitFeel(f, crit || head, clashPt, e.typeId, !F.active); if (heavy && dealt > 0) burst(clashPt, 12, 0xfff0d0, 4.2);   // [final] light tap vs heavy blow
     game.emit('meleeHit', { enemyId: e.id, damage: dealt || amount, crit: crit || head, pos: clashPt.clone(), factor: f });
   }
   // PvP: only against the accepted duel opponent
@@ -406,8 +447,7 @@ function checkHits() {
         const head = res.cap.part === 'head';
         const amount = Math.max(1, Math.round(baseDamage() * st.factor * (head ? 1.5 : 1)));
         hitCd.set('p' + peer, now + 0.45);
-        if (!game.blood?.hitPlayer?.(clashPt, _c.subVectors(tip, prevTip), st.factor, peer)) burst(clashPt, 14, 0xffe0a0, 2.5); game.input.haptic(mainHand, 0.6, 50);   // [blood]
-        game.audio?.play?.('hit', { pos: clashPt });
+        if (!game.blood?.hitPlayer?.(clashPt, _c.subVectors(tip, prevTip), st.factor, peer)) burst(clashPt, 14, 0xffe0a0, 2.5); hitFeel(st.factor, head, clashPt, null, false);   // [blood] [final]
         const hpP = game.net.remoteHp?.(peer);   // [u6]
         game.net.sendHit?.(peer, amount, { pos: clashPt.clone(), head });
         game.emit('pvpHit', { peerId: peer, damage: amount, pos: clashPt.clone(), head });
@@ -423,8 +463,7 @@ function checkHits() {
     const head = res.cap.part === 'head';
     const amount = Math.max(1, Math.round(baseDamage() * st.factor * (head ? 1.5 : 1)));
     hitCd.set('p' + t.peerId, now + 0.45);
-    if (!game.blood?.hitPlayer?.(clashPt, _c.subVectors(tip, prevTip), st.factor, t.peerId)) burst(clashPt, 14, 0xc01818, 2.5); game.input.haptic(mainHand, 0.6, 50);   // [blood]
-    game.audio?.play?.('hit', { pos: clashPt });
+    if (!game.blood?.hitPlayer?.(clashPt, _c.subVectors(tip, prevTip), st.factor, t.peerId)) burst(clashPt, 14, 0xc01818, 2.5); hitFeel(st.factor, head, clashPt, null, false);   // [blood] [final]
     const hpP = game.net.remoteHp?.(t.peerId);   // [u6]
     game.net.sendPvpHit(t.peerId, amount, { head, pos: clashPt });   // [u5] contact point → victim's lag-compensated check
     game.emit('pvpHit', { peerId: t.peerId, damage: amount, pos: clashPt.clone(), head, open: true });

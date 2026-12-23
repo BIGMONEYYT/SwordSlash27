@@ -159,10 +159,13 @@ export const STARTER_ARMOR = 'ar_wayfarer';
 export const SHOPS = {
   beginner: ['sw_driftwood', 'dg_rustnail', 'sp_ashpole', 'ax_woodsplit', 'gs_millstone', 'rp_fencer', 'kt_reedcutter', 'ar_wayfarer', 'ar_hidejerkin', 'ar_hearthguard'],
   weapons: ['sw_tinker', 'ax_hogtusk', 'dg_quickthorn', 'sp_bramble', 'rp_silverbell', 'gs_oathcleaver', 'sw_lanternguard', 'kt_mistveil', 'dg_emberfang', 'rp_cinderlace', 'gs_cinderfall', 'sp_magmaspire', 'ax_slagbiter',
+    'kt_emberwake', 'dg_nightwhisper', 'gs_glacierfang', 'sp_frostlance', 'ax_yetimaw',   // [final] floor 3 range (the shop jumped from level 18 to 30)
     'sw_marshiron', 'dg_reedknife', 'ax_willowbiter', 'sp_bogpike', 'gs_sunkenbell', 'kt_mistwillow', 'rp_bellthorn', 'ax_crocjaw', 'sw_bellwarden', 'dg_mirefang', 'kt_drownedmoon',   // [u4] floor 4 range
-    'ax_tempest', 'sp_harpyspine', 'dg_galewhisper', 'rp_stormneedle', 'gs_thunderhead'],   // [u4] floor 5 range
+    'ax_tempest', 'sp_harpyspine', 'dg_galewhisper', 'rp_stormneedle', 'gs_thunderhead',   // [u4] floor 5 range
+    'sp_tidecaller', 'gs_drownedking', 'sw_stormcaller', 'ax_golemsplitter', 'dg_lastspark', 'rp_galesong'],   // [final] epics for floors 4-5: gold had nothing left to buy (legendaries stay loot only)
   armor: ['ar_mossweave', 'ar_emberhold', 'ar_rootbark', 'ar_ashwalker', 'ar_slagforged', 'ar_furlined', 'ar_rimeguard',
-    'ar_marshwader', 'ar_reedwoven', 'ar_bellwarden', 'ar_galerunner', 'ar_bastionmail', 'ar_stormguard'],   // [u4]
+    'ar_marshwader', 'ar_reedwoven', 'ar_bellwarden', 'ar_galerunner', 'ar_bastionmail', 'ar_stormguard',   // [u4]
+    'ar_glacial', 'ar_drownlord', 'ar_thunderforged'],   // [final]
 };
 export const SHOP_INFO = {
   beginner: { name: 'Hearthstart Outfitters', npc: 'Tilla' },
@@ -196,7 +199,7 @@ export const ENEMIES = {
   thundergolem:{ name: 'Thunder Golem', blood: 'none',floor: 5,level: 48, hp: 4200, dmg: 185, xp: 1400,money: 300, speed: 2.0, reach: 2.4, windup: 1.05, aggro: 10, model: 'thundergolem', blockable: true },
   // bosses: patterns used by enemies.js (see there). summon = minion type for phase 2.
   gnarlroot:   { name: 'Gnarlroot, the Hollow Warden', blood: 'none', floor: 1, level: 10, hp: 1400, dmg: 18, xp: 600, money: 150, speed: 1.6, reach: 3.0, windup: 1.2, aggro: 18, model: 'gnarlroot', boss: true, blockable: false,
-                 patterns: ['melee', 'slam', 'spikes'], phase2: ['slam', 'spikes', 'summon', 'melee'], summon: 'mossling', radius: 1.6 },
+                 patterns: ['melee', 'slam', 'spikes'], phase2: ['slam', 'spikes', 'summon', 'melee'], summon: 'mossling', radius: 1.6, body: 1.0 },
   // [u6] slightly harder: +29% HP (6200 -> 8000), quicker windups (1.0 -> 0.88 s) and a shorter rest between attacks (atkRest, enemies.js); lavaDps = share of max HP per second she loses while standing in lava
   vharka:      { name: 'Vharka, the Molten Matriarch', blood: 'none', floor: 2, level: 20, hp: 8000, dmg: 45, xp: 2400, money: 600, speed: 2.4, reach: 3.4, windup: 0.88, atkRest: 0.85, lavaDps: 0.015, aggro: 20, model: 'vharka', boss: true,
                  patterns: ['melee', 'breath', 'slam'], phase2: ['breath', 'melee', 'spikes', 'breath', 'summon'], summon: 'cinderimp', radius: 2.0 },
@@ -204,8 +207,8 @@ export const ENEMIES = {
                  patterns: ['melee', 'melee', 'shards'], phase2: ['melee', 'shards', 'blink', 'melee', 'spikes'], summon: 'frostfang', radius: 0.6 },
   // [u4] 'toll' = shockwave ring around the boss, 'lightning' = bolts on telegraphed circles around the target
   oldsallow:   { name: 'Old Sallow, the Drowned Bell-Warden', blood: 'none', floor: 4, level: 40, hp: 22000, dmg: 120, xp: 15000, money: 5000, speed: 1.8, reach: 3.2, windup: 1.1, aggro: 20, model: 'oldsallow', boss: true, blockable: false,
-                 patterns: ['melee', 'toll', 'spikes'], phase2: ['toll', 'spikes', 'melee', 'summon', 'shards'], summon: 'boglurker', radius: 1.5 },
-  caeric:      { name: 'Lord Caeric the Stormbound', blood: 'red', floor: 5, level: 50, hp: 34000, dmg: 175, xp: 30000, money: 10000, speed: 3.4, reach: 2.4, windup: 0.7, aggro: 20, model: 'caeric', boss: true, blockable: true,
+                 patterns: ['melee', 'toll', 'spikes'], phase2: ['toll', 'spikes', 'melee', 'summon', 'shards'], summon: 'boglurker', radius: 1.5, body: 0.9 },
+  caeric:      { name: 'Lord Caeric the Stormbound', blood: 'red', floor: 5, level: 50, hp: 28000, dmg: 155, /* [final] was 34000 / 175: killed in 8 hits where the other bosses need 10-14 */ xp: 30000, money: 10000, speed: 3.4, reach: 2.4, windup: 0.7, aggro: 20, model: 'caeric', boss: true, blockable: true,
                  patterns: ['melee', 'melee', 'lightning'], phase2: ['melee', 'lightning', 'blink', 'melee', 'spikes', 'lightning'], summon: 'stormknight', radius: 0.6 },
 };
 for (const k in ENEMIES) ENEMIES[k].id = k;

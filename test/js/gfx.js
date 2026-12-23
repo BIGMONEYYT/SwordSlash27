@@ -31,9 +31,16 @@
 // Exports init(game) -> api, update(dt). api: { setQuality('high'|'fast'), refresh(), glowSprite(), stats }
 // -----------------------------------------------------------------------------------------------
 import * as THREE from 'three';
+import { VIEW, indexLod, staticCasters } from './lod.js';   // [final]
+// [final] Quest budget pass:
+//  * everything static casts through ONE merged, position-only mesh (lod.js staticCasters) instead of a second draw of every material
+//  * creatures/people: reduced meshes beyond LOD1/LOD2 metres and always in the shadow pass. The swap happens only while three renders
+//    (scene.onBeforeRender/onAfterRender), so mesh.geometry is always the original for every other module.
+//  * automatic quality: only in VR, if frames keep taking too long (see autoQuality). Never touches the player's saved setting.
+//  * warm(): called behind the loading fade; builds this floor's creatures and draws everything once so nothing compiles or uploads mid-play.
 
 const SHADOW_LAYER = 10;          // proxies live here: rendered only by the shadow camera
-const HALF = 22;                  // shadow frustum half size (m) -> 2.1 cm texels at 2048
+let HALF = 22;                    // [final] automatic quality may lower it. shadow frustum half size (m) -> 2.1 cm texels at 2048
 const MAP_HIGH = 2048;
 const SUN_DIST = 70;              // light distance from the shadow centre along the sun direction
 const PROXY_R = 30;               // near-set radius around the shadow centre
@@ -48,17 +55,17 @@ const SMALL_NEAR = 7;             // ...within this distance (shop racks, props,
 // between areas -> no shader recompiles), fog [colour, near, far] (keep it close to the sky horizon), exposure.
 const MOOD = {
   // warm late-evening town: low amber sun, cool blue sky fill from the opposite side, warm haze
-  hub:    { sun: 1.06, hemi: 0.80, sunCol: '#ffb36e', hemiSky: '#a6b6d4', hemiGround: '#6e5038', fill: ['#7d93c4', 0.42, [0.6, 0.35, -0.75]], fog: ['#d6a07c', 48, 250], exposure: 0.97 },
+  hub:    { sun: 1.06, hemi: 1.02, sunCol: '#ffb36e', hemiSky: '#b0bcd4', hemiGround: '#8a6850', fill: ['#8c9cc4', 0.62, [0.6, 0.35, -0.75]], fog: ['#d6a07c', 48, 250], exposure: 0.97 },
   // forest daylight: neutral-warm sun, soft blue-green skylight
-  floor1: { sun: 1.08, hemi: 0.74, fill: ['#9cb4d8', 0.30, [-0.5, 0.45, 0.6]], exposure: 1.0 },
+  floor1: { sun: 1.08, hemi: 1.0, hemiGround: '#8a8258', fill: ['#a8bcd8', 0.5, [-0.5, 0.45, 0.6]], exposure: 1.0 },
   // volcanic canyon: lava bounce from below/front so backlit rock doesn't go black, ash haze
-  floor2: { sun: 1.06, hemi: 0.70, fill: ['#ff7038', 0.55, [0.3, -0.15, 0.9]], exposure: 1.22 },
+  floor2: { sun: 1.06, hemi: 0.95, fill: ['#ff8048', 0.7, [0.3, 0.1, 0.9]], exposure: 1.34 },
   // snowfield: sun warm-white, cold sky fill (snow already bright -> keep exposure low)
-  floor3: { sun: 1.02, hemi: 0.70, fill: ['#9ab8f0', 0.30, [-0.35, 0.5, 0.7]], exposure: 0.9 },
+  floor3: { sun: 1.02, hemi: 0.86, fill: ['#9ab8f0', 0.30, [-0.35, 0.5, 0.7]], exposure: 0.9 },
   // overcast marsh: flat greenish skylight, dim sun, thick low mist
-  floor4: { sun: 0.95, hemi: 0.72, fill: ['#a6bfae', 0.32, [-0.45, 0.5, 0.6]], exposure: 1.06 },
+  floor4: { sun: 1.05, hemi: 0.95, fill: ['#a6bfae', 0.32, [-0.45, 0.5, 0.6]], exposure: 1.06 },
   // storm bastion: cold moonish key, blue-grey fill (world.js adds lightning flashes on top)
-  floor5: { sun: 1.0, hemi: 0.72, fill: ['#8495c0', 0.36, [0.35, 0.45, 0.6]], exposure: 1.14 },
+  floor5: { sun: 1.1, hemi: 0.95, fill: ['#8495c0', 0.36, [0.35, 0.45, 0.6]], exposure: 1.14 },
   duel:   { sun: 1.10, hemi: 0.92, fill: ['#7d93c4', 0.32, [0.6, 0.35, -0.75]] },
 };
 const MAP_FAST = 1024;            // [polish] spec: 2048 shadow map on 'high', 1024 on 'fast' (shadows stay on)
@@ -87,16 +94,18 @@ export function init(game) {
   // while the shadow map renders makes proxies shadow-only (zero cost in the eye passes).
   const sm = renderer.shadowMap, origRender = sm.render;
   sm.render = function (lights, sc, cam) {
+    shadowSkins();   // [final]
     const had = cam.layers.isEnabled(SHADOW_LAYER);
     if (!had) cam.layers.enable(SHADOW_LAYER);
-    try { origRender.call(this, lights, sc, cam); } finally { if (!had) cam.layers.disable(SHADOW_LAYER); }
+    try { origRender.call(this, lights, sc, cam); } finally { viewSkins(); if (!had) cam.layers.disable(SHADOW_LAYER); }
   };
   // [polish] one persistent fill light (shadowless): constant light count across areas, intensity/colour per MOOD
   fill = new THREE.DirectionalLight(0x8899cc, 0); fill.name = 'gfxFill'; fill.castShadow = false;
   fill.position.set(0.6, 0.35, -0.75); scene.add(fill); scene.add(fill.target);
   game.on('areaChanged', onArea);
   game.on('areaLeaving', clearProxies);
-  const api = { update, setQuality, refresh: () => onArea({}), glowSprite, stats, get sun() { return sun; } };
+  scene.onBeforeRender = (r, s, cam) => swapSkins(cam); scene.onAfterRender = restoreSkins;   // [final]
+  const api = { warm, resetAuto, get level() { return level; }, setLevel, update, setQuality, refresh: () => onArea({}), glowSprite, stats, get sun() { return sun; } };
   game.gfx = api;
   return api;
 }
@@ -105,7 +114,7 @@ function wantQuality() { return G?.state?.settings?.gfx === 'fast' ? 'fast' : 'h
 
 function setQuality(q) {
   quality = q === 'fast' ? 'fast' : 'high';
-  const size = quality === 'high' ? MAP_HIGH : MAP_FAST;   // [polish] fast keeps shadows at 1024 (spec section 3)
+  const size = quality === 'high' && level === 0 ? MAP_HIGH : MAP_FAST;   // [polish] fast keeps shadows at 1024 (spec section 3)
   renderer.shadowMap.enabled = true;
   if (sun) {
     sun.castShadow = true;
@@ -119,7 +128,7 @@ function setQuality(q) {
 
 /* ---------------- take over the world's lights ---------------- */
 function findLights() {
-  sun = null; hemi = null;
+  const old = sun; sun = null; hemi = null;
   const w = G.world;
   if (w?.lights?.sun?.isDirectionalLight) sun = w.lights.sun;
   if (w?.lights?.hemi?.isHemisphereLight) hemi = w.lights.hemi;
@@ -135,10 +144,11 @@ function findLights() {
   if (sunDir.lengthSq() < 1e-6) sunDir.set(0.5, 0.7, -0.5);
   sunDir.normalize();
   if (sunDir.y < 0.12) { sunDir.y = 0.12; sunDir.normalize(); }   // keep shadows from stretching to infinity
+  if (old && old !== sun) old.dispose();   // [final] its shadow map (16 MB) stayed in graphics memory after every trip
   baseSun = sun.intensity; baseHemi = hemi ? hemi.intensity : 0;
 
   const sh = sun.shadow;
-  sh.mapSize.set(wantQuality() === 'fast' ? MAP_FAST : MAP_HIGH, wantQuality() === 'fast' ? MAP_FAST : MAP_HIGH);   // [polish]
+  { const sz = wantQuality() === 'fast' || level > 0 ? MAP_FAST : MAP_HIGH; sh.mapSize.set(sz, sz); }   // [polish]
   const cam = sh.camera;
   cam.left = -HALF; cam.right = HALF; cam.top = HALF; cam.bottom = -HALF;
   cam.near = 1; cam.far = SUN_DIST + 60;
@@ -146,7 +156,7 @@ function findLights() {
   sh.bias = -0.0004;
   sh.normalBias = 0.035;
   sh.radius = 1.6;   // [polish] slightly softer PCF penumbra (same 4-tap cost)
-  sh.autoUpdate = true;
+  sh.autoUpdate = level < 2;
   sun.castShadow = true;
 }
 
@@ -185,6 +195,7 @@ function inScene(o) { let p = o; while (p.parent) p = p.parent; return p === sce
 function classify(o, isStatic) {
   o.userData._gfxV = version;
   if (!o.isMesh) return;
+  if (o.isSkinnedMesh) addSkin(o);   // [final]
   const ud = o.userData, mat = firstMat(o);
   const lit = isLit(mat);
   let receive = lit, cast = lit && !(mat.transparent && !(mat.alphaTest > 0));
@@ -198,8 +209,9 @@ function classify(o, isStatic) {
     if (o.isInstancedMesh) {
       if (!o.boundingSphere) o.computeBoundingSphere?.();
       const setR = (o.boundingSphere?.radius || geoR) * s;
-      if (geoR < 0.7) cast = false;
-      else if (setR > 22) {
+      if (ud.lodView) cast = false;   // [final] draws of an instanced set: its hidden master feeds the shadow proxy
+      else if (geoR < 0.7) cast = false;
+      else if (setR > 22 || ud.lodMaster) {
         cast = false;
         if (isStatic && ud.shadowProxy !== false && ud.castShadow !== false) makeProxy(o);
       }
@@ -210,7 +222,9 @@ function classify(o, isStatic) {
     }
   }
   if (ud.castShadow === true || ud.castShadow === false) cast = ud.castShadow;
-  if (ud.receiveShadow === true || ud.receiveShadow === false) receive = ud.receiveShadow;
+  if (ud.lodMaster) cast = false;   // [final]
+  const rs = ud.lodView ? ud.lodView.userData.receiveShadow : ud.receiveShadow;
+  if (rs === true || rs === false) receive = rs;
   if (cast && !o.isSkinnedMesh && !o.isInstancedMesh && !ud.shadowAlways && g?.boundingSphere && g.boundingSphere.radius * worldScale(o) < SMALL_R && !underRig(o)) {
     if (!ud._gfxSmall) { ud._gfxSmall = true; small.push(o); }
     cast = false; ud._gfxWantCast = true;   // updateSmall() switches it on when near
@@ -232,10 +246,10 @@ function sweep(root, isStatic, force) {
 function makeProxy(src) {
   if (src.userData._gfxHasProxy === version) return;
   src.userData._gfxHasProxy = version;
-  const mat = firstMat(src);
-  let p = proxies.find((q) => q.proxy.geometry === src.geometry && q.mat === mat);
+  const mat = firstMat(src), geo = src.userData.shadowGeo || src.geometry;   // [final] reduced tree / rock in the shadow pass
+  let p = proxies.find((q) => q.proxy.geometry === geo && q.mat === mat);
   if (!p) {
-    const proxy = new THREE.InstancedMesh(src.geometry, src.material, PROXY_CAP);
+    const proxy = new THREE.InstancedMesh(geo, src.material, PROXY_CAP);
     proxy.userData._gfxProxy = true; proxy.userData._gfxV = version;
     proxy.layers.set(SHADOW_LAYER);
     proxy.castShadow = true; proxy.receiveShadow = false;
@@ -253,11 +267,12 @@ function makeProxy(src) {
 }
 function clearProxies() {
   for (const p of proxies) { scene.remove(p.proxy); p.proxy.dispose?.(); }   // InstancedMesh.dispose only frees its own attributes, not shared geometry/material
+  if (statics) { statics.dispose(); statics = null; }   // [final]
   proxies.length = 0; stats.proxies = 0; lastCx = lastCz = 1e9;
 }
 function refillProxies(cx, cz) {
   let total = 0;
-  const r2 = PROXY_R * PROXY_R;
+  const PR = Math.min(PROXY_R, HALF + 8), r2 = PR * PR;
   for (const p of proxies) {
     const proxy = p.proxy, out = proxy.instanceMatrix.array, cap = proxy.instanceMatrix.count;
     let k = 0;
@@ -294,6 +309,106 @@ function updateSmall(px, pz) {
   }
 }
 
+/* ---------------- [final] one merged caster for everything static ---------------- */
+let statics = null, nKids = 0;
+function mergeStatics() {
+  if (statics) { statics.dispose(); statics = null; }
+  const list = [];
+  areaGroup.updateMatrixWorld(true);
+  areaGroup.traverse((o) => {   // Batch meshes (world.js) never move: matrixAutoUpdate = false
+    if (!o.isMesh || o.isInstancedMesh || o.isSkinnedMesh || o.matrixAutoUpdate || !(o.castShadow || o.userData._gfxWantCast) || Array.isArray(o.material) || o.material.alphaTest > 0 || o.userData.shadowAlways) return;
+    list.push(o);
+  });
+  if (!list.length) return;
+  _r.crossVectors(UP, sunDir); if (_r.lengthSq() < 1e-6) _r.set(1, 0, 0); _r.normalize();
+  statics = staticCasters(list, _r, SHADOW_LAYER); if (!statics) return;
+  for (const o of list) { o.castShadow = false; o.userData._gfxWantCast = false; }
+  for (const m of statics.meshes) scene.add(m);
+  stats.staticTris = statics.tris;
+}
+
+/* ---------------- [final] reduced meshes for creatures / people ---------------- */
+const skins = [], LOD1 = 9, LOD2 = 20;
+function addSkin(o) {
+  if (o.userData._gfxSkin || !o.geometry?.index || o.geometry.index.count < 3000) return;
+  o.userData._gfxSkin = true; skins.push({ o, base: null, view: null, lv: 0, body: /^(player|remote)Body/.test(o.name) });
+  if (o.boundingSphere === null && o.geometry.boundingSphere) { o.boundingSphere = o.geometry.boundingSphere.clone(); o.boundingSphere.radius *= 1.25; }   // saves skinning every vertex on the CPU at first sight
+}
+function lodsOf(g) { if (!g.userData._lod3) { g.userData._lod3 = [g, indexLod(g, 0.032), indexLod(g, 0.07), indexLod(g, 0.07, false)]; } return g.userData._lod3; }
+function swapSkins() {
+  for (let i = skins.length - 1; i >= 0; i--) {
+    const s = skins[i], o = s.o;
+    if (!o.parent || !inScene(o)) { o.userData._gfxSkin = false; skins[i] = skins[skins.length - 1]; skins.pop(); continue; }
+    s.base = o.geometry; s.view = s.base; if (s.body || !o.visible) continue;
+    const e = o.matrixWorld.elements, dx = e[12] - _c0.x, dz = e[14] - _c0.z, d = Math.sqrt(dx * dx + dz * dz) / (VIEW.k * Math.max(1, e[5]));
+    s.lv = d > LOD2 + (s.lv === 2 ? -1 : 1) ? 2 : d > LOD1 + (s.lv >= 1 ? -0.7 : 0.7) ? 1 : 0;
+    if (s.lv) o.geometry = s.view = lodsOf(s.base)[s.lv];
+  }
+}
+function shadowSkins() { for (let i = 0; i < skins.length; i++) { const s = skins[i]; if (s.base && s.o.castShadow) s.o.geometry = lodsOf(s.base)[3]; } }
+function viewSkins() { for (let i = 0; i < skins.length; i++) { const s = skins[i]; if (s.view) s.o.geometry = s.view; } }
+function restoreSkins() { for (let i = 0; i < skins.length; i++) { const s = skins[i]; if (s.base) { s.o.geometry = s.base; s.base = s.view = null; } } }
+const _c0 = new THREE.Vector3();
+
+/* ---------------- [final] automatic quality (VR only) ---------------- */
+// level 0 = as set by the player; 1 = nearer LOD/grass + 1024 shadow map over a smaller area; 2 = nearer still + shadows every 2nd frame.
+// Down after ~4 s of missed frames. Up again only after a long calm time, and that time doubles whenever going up turned out too much.
+let level = 0, aT = 0, aN = 0, aSum = 0, calm = 0, needCalm = 60, lastUp = -1e9, slow = 0;
+function setLevel(n) {
+  n = Math.max(0, Math.min(2, n)); if (n === level) return; level = n;
+  VIEW.k = [1, 0.75, 0.55][n]; HALF = [22, 16, 14][n];
+  if (sun) { const c = sun.shadow.camera; c.left = -HALF; c.right = HALF; c.top = HALF; c.bottom = -HALF; c.updateProjectionMatrix(); sun.shadow.autoUpdate = n < 2; sun.shadow.needsUpdate = true; setQuality(wantQuality()); lastCx = 1e9; }
+}
+function resetAuto() { aT = 0; aN = 0; aSum = 0; }
+function autoQuality() {
+  const ses = renderer.xr.isPresenting ? renderer.xr.getSession() : null, now = performance.now(), d = now - aT; aT = now;
+  if (!ses || G.loading || ses.visibilityState !== 'visible' || d > 250) { aN = 0; aSum = 0; return; }   // menus, loading and pauses don't count
+  aN++; aSum += d; if (aSum < 2000) return;
+  const avg = aSum / aN, budget = 1000 / (ses.frameRate || 72); aN = 0; aSum = 0;
+  if (avg > budget * 1.18) { calm = 0; if (++slow >= 2 && level < 2) { slow = 0; if (now - lastUp < 30000) needCalm = Math.min(900, needCalm * 2); setLevel(level + 1); } }
+  else if (avg < budget * 1.05) { slow = 0; calm += 2; if (level > 0 && calm >= needCalm) { calm = 0; lastUp = now; setLevel(level - 1); } }
+  else { calm = 0; slow = 0; }
+}
+
+/* ---------------- [final] warm-up behind the loading fade ---------------- */
+let parked = [], warmRT = null;
+async function warm() {
+  const old = parked; parked = [];
+  const f = G.data?.FLOORS?.find?.((x) => x.id === G.area);
+  if (f && G.models?.buildEnemy) for (const id of [...(f.enemies || []), f.boss]) {
+    if (!id) continue;
+    try { const m = (G.data.ENEMIES[id]?.boss ? G.models.buildBoss : G.models.buildEnemy)(id); m.update?.(0.016); m.root.traverse((o) => { if (o.isSkinnedMesh) { lodsOf(o.geometry); o.castShadow = true; } }); parked.push(m); } catch (e) { /* that type just loads when it appears */ }
+    await new Promise((r) => setTimeout(r, 0));   // keep the headset's loading picture alive
+  }
+  try { await G.life?.flush?.(); } catch (e) { /* townsfolk / animals then appear one per frame as before */ }
+  // first-frame work now: held weapon + own body (start of the game), what is in view (trees, grass, terrain)
+  for (const n of G.frameNo ? ['world'] : ['combat', 'body', 'world']) try { G[n]?.update?.(0); } catch (e) { /* the normal loop reports it */ }
+  sweepT = 0; for (const c of scene.children) if (!c.userData._gfxProxy) sweep(c, c === areaGroup, false);
+  for (const s of skins) if (!s.body) lodsOf(s.o.geometry);
+  const was = [], xr = renderer.xr.enabled, rt = renderer.getRenderTarget();
+  try {
+    G.camera.getWorldPosition(_p);
+    for (const m of parked) { m.root.position.set(_p.x, _p.y - 1, _p.z - 4); scene.add(m.root); m.root.updateMatrixWorld(true); m.root.traverse((o) => { if (o.isSkinnedMesh) { o.receiveShadow = true; } }); }
+    scene.traverse((o) => { if (o.isLight || o.userData.lodMaster) return; let lit = false; if (!o.visible) o.traverse((q) => { lit = lit || q.isLight; }); if (lit) return; was.push(o, o.visible, o.frustumCulled, o.castShadow); o.visible = true; o.frustumCulled = false; if (o.userData._gfxWantCast || (o.isMesh && o.userData.castShadow === true && !o.isInstancedMesh)) o.castShadow = true; });
+    // small target flagged like the headset's, so the very same shader variants get compiled
+    if (!warmRT) { warmRT = new THREE.WebGLRenderTarget(16, 16); warmRT.isXRRenderTarget = true; warmRT.texture.colorSpace = THREE.SRGBColorSpace; }
+    renderer.xr.enabled = false; renderer.setRenderTarget(warmRT);
+    // three's shadow pass picks its shader variant from the light count of the frame before: first a frame with nothing but the lights
+    const mask = G.camera.layers.mask, L = []; scene.traverse((o) => { if (o.isLight) { L.push(o); o.layers.enable(31); } });
+    G.camera.layers.set(31); renderer.render(scene, G.camera); G.camera.layers.mask = mask; for (const o of L) o.layers.disable(31);
+    if (sun) sun.shadow.needsUpdate = true;
+    renderer.render(scene, G.camera);
+    for (const p of renderer.info.programs) if (!p._kept && p.type !== 'ShaderMaterial') {   /* (their keys are renumbered every time) */ p._kept = true; p.usedTimes++; }   // never thrown away: the next visit to an area compiles nothing
+  } catch (e) { console.warn('[gfx.warm]', e); }
+  finally {
+    renderer.setRenderTarget(rt); renderer.xr.enabled = xr;
+    for (let i = 0; i < was.length; i += 4) { was[i].visible = was[i + 1]; was[i].frustumCulled = was[i + 2]; was[i].castShadow = was[i + 3]; }
+    for (const m of parked) m.root.removeFromParent();   // kept until the next area: their materials keep the shader programs alive
+  }
+  for (const m of old) try { m.dispose?.(); } catch (e) { /* ignore */ }
+  resetAuto();
+}
+
 /* ---------------- area change ---------------- */
 function onArea() {
   version++;
@@ -302,7 +417,7 @@ function onArea() {
   stats.casters = stats.receivers = 0;
   findLights();
   areaGroup = G.world?.group || null;
-  if (areaGroup) sweep(areaGroup, true, true);
+  if (areaGroup) { sweep(areaGroup, true, true); mergeStatics(); }   // [final]
   // everything else in the scene (rig, hands, enemies, avatars...) as dynamic
   for (const c of scene.children) if (c !== areaGroup && !c.userData._gfxProxy) sweep(c, false, true);
   quality = wantQuality();
@@ -316,12 +431,14 @@ export function update(dt) {
   if (!G || !sun) return;
   const q = wantQuality(); if (q !== applied) setQuality(q);
   // classify objects that appeared since the last sweep (enemies, loot, avatars, weapons)
+  autoQuality();   // [final]
   sweepT -= dt;
-  if (sweepT <= 0) {
-    sweepT = SWEEP_EVERY;
+  if (sweepT <= 0 || scene.children.length !== nKids) {   // [final] also right when something new appears
+    sweepT = SWEEP_EVERY; nKids = scene.children.length;
     for (const c of scene.children) if (!c.userData._gfxProxy) sweep(c, c === areaGroup, false);
   }
 
+  (G.debug?.viewCam || G.camera).getWorldPosition(_c0);   // [final]
   G.camera.getWorldPosition(_c);
   smallT -= dt;
   if (smallT <= 0) { smallT = 0.25; updateSmall(_c.x, _c.z); }
@@ -352,6 +469,8 @@ export function update(dt) {
   sun.target.updateMatrixWorld(); sun.updateMatrixWorld();
 
   // near-set proxies: refill when the centre moved > 3 m
+  if (statics) statics.slice(cu, HALF);   // [final]
+  if (level >= 2) sun.shadow.needsUpdate = !(G.frameNo & 1);   // [final] automatic quality: shadows at half rate
   if (proxies.length) {
     const dx = _s.x - lastCx, dz = _s.z - lastCz;
     if (dx * dx + dz * dz > 9) { lastCx = _s.x; lastCz = _s.z; refillProxies(_s.x, _s.z); }
