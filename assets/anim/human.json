@@ -1,0 +1,153 @@
+{
+ "clips": {
+  "idle": {
+   "loop": true,
+   "duration": 2.5
+  },
+  "idle2": {
+   "loop": true,
+   "duration": 1.0667
+  },
+  "talk": {
+   "loop": true,
+   "duration": 2.9167
+  },
+  "walk": {
+   "loop": true,
+   "duration": 1.3333,
+   "speed": 1.211
+  },
+  "walk_casual": {
+   "loop": true,
+   "duration": 1.3333,
+   "speed": 1.228
+  },
+  "run": {
+   "loop": true,
+   "duration": 0.9167,
+   "speed": 6.31
+  },
+  "sprint": {
+   "loop": true,
+   "duration": 0.6667,
+   "speed": 9.446
+  },
+  "combat_idle": {
+   "loop": true,
+   "duration": 1.6667
+  },
+  "slash": {
+   "loop": false,
+   "duration": 1.5,
+   "contact": 0.433
+  },
+  "slash2": {
+   "loop": false,
+   "duration": 1,
+   "contact": 0.4
+  },
+  "chop": {
+   "loop": false,
+   "duration": 1.0667,
+   "contact": 0.567
+  },
+  "thrust": {
+   "loop": false,
+   "duration": 1.6,
+   "contact": 0.433
+  },
+  "heavy": {
+   "loop": false,
+   "duration": 1.6333,
+   "contact": 0.833
+  },
+  "punch": {
+   "loop": false,
+   "duration": 1,
+   "contact": 0.267
+  },
+  "punch2": {
+   "loop": false,
+   "duration": 0.8333,
+   "contact": 0.2
+  },
+  "spin": {
+   "loop": false,
+   "duration": 2.4,
+   "contact": 0.7
+  },
+  "block": {
+   "loop": true,
+   "duration": 1.0667
+  },
+  "block_hit": {
+   "loop": false,
+   "duration": 1.0667
+  },
+  "dodge_l": {
+   "loop": false,
+   "duration": 0.4
+  },
+  "dodge_r": {
+   "loop": false,
+   "duration": 0.4
+  },
+  "dodge_b": {
+   "loop": false,
+   "duration": 0.4
+  },
+  "roll": {
+   "loop": false,
+   "duration": 1.4583
+  },
+  "hit": {
+   "loop": false,
+   "duration": 0.3333
+  },
+  "hit2": {
+   "loop": false,
+   "duration": 0.8667
+  },
+  "die": {
+   "loop": false,
+   "duration": 2.375
+  },
+  "die2": {
+   "loop": false,
+   "duration": 2.0333
+  },
+  "jump": {
+   "loop": false,
+   "duration": 1.3333
+  },
+  "fall": {
+   "loop": true,
+   "duration": 2.5
+  },
+  "land": {
+   "loop": false,
+   "duration": 1.25
+  },
+  "cast": {
+   "loop": false,
+   "duration": 0.9333,
+   "contact": 0.3
+  },
+  "roar": {
+   "loop": false,
+   "duration": 2.1
+  },
+  "interact": {
+   "loop": false,
+   "duration": 2
+  },
+  "cheer": {
+   "loop": true,
+   "duration": 1.6667
+  },
+  "getup": {
+   "loop": false,
+   "duration": 2.3333
+  }
+ }
+}

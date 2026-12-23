@@ -32,7 +32,9 @@ const now = () => performance.now();
 // [u3] PvP Mode: 'normal' | 'pvp'. Part of every room id, so PvP-Mode players only ever meet PvP-Mode players.
 let gameMode = 'normal';
 const MODE_KEY = 'ss27rpg-mode';
-function roomPrefix() { return gameMode === 'pvp' ? 'ss27rpg-pvp' : 'ss27rpg'; }
+// [store] the /test/ copy gets its own rooms, so test builds never mix with store players
+const CHANNEL = /\/test(\/|$)/.test(location.pathname) ? 'ss27rpg-test' : 'ss27rpg';
+function roomPrefix() { return gameMode === 'pvp' ? CHANNEL + '-pvp' : CHANNEL; }
 function modeTag() { return gameMode === 'pvp' ? 'PvP · ' : ''; }
 
 const netLog = [];
