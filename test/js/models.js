@@ -722,6 +722,7 @@ class Rig {
     return geo;
   }
   cap(bone, a, b, r, part = 'body') { this.caps.push({ bone, a: new V3(...a), b: new V3(...b), r, part }); }
+  shield(bone, x, y0, y1, w, r = 0.07) { for (const z of [-w, 0, w]) (this.shields ||= []).push({ bone, a: new V3(x, y0 + Math.abs(z) * 0.3, 0.03 + z), b: new V3(x, y1 - Math.abs(z) * 0.5, 0.03 + z), r }); }   // [solid] solid plate made of three bars
   weapon(bone, base, tip) { this.wpn = { bone, base: new V3(...base), tip: new V3(...tip) }; }
   // [final] one continuous sculpted skin instead of visibly overlapping balls and tubes (see skinPart below)
   se(bone, p, r, color, o = {}) { (this.sk ||= []).push({ bone, p, r, color, o }); }                 // ellipsoid (o.rot)
@@ -1266,6 +1267,7 @@ function makeCreature(typeId, R, P) {
   const st = { anim: 'idle', t: 0, blend: 1, cycle: 0, moveSpeed: 0, wu, durs, atkN: 0, flash: 0 };
   const caps = R.caps.map(c => ({ a: new V3(), b: new V3(), r: c.r * (P.capScale || 1), part: c.part, def: c }));
   const wpn = R.wpn ? { base: new V3(), tip: new V3() } : null;
+  const shields = (R.shields || []).map((c) => ({ a: new V3(), b: new V3(), r: c.r, def: c }));   // [solid]
   const mat = mesh.material;
   const pose = P.pose;
   const lookTarget = new V3(); let looking = false;
@@ -1330,6 +1332,7 @@ function makeCreature(typeId, R, P) {
       for (const c of caps) { const m = B[c.def.bone].matrixWorld; c.a.copy(c.def.a).applyMatrix4(m); c.b.copy(c.def.b).applyMatrix4(m); }
       return caps;
     },
+    shieldCaps: R.shields ? () => { for (const c of shields) { const m = B[c.def.bone].matrixWorld; c.a.copy(c.def.a).applyMatrix4(m); c.b.copy(c.def.b).applyMatrix4(m); } return shields; } : null,   // [solid]
     dispose() { drv?.dispose(); mesh.skeleton.dispose(); if (!mesh.geometry.userData.shared) mesh.geometry.dispose(); mat.dispose(); root.removeFromParent(); },
   };
   const cal = calibrateStride(P.cacheKey ?? typeId, root, B, bones, rest, pose, P, st);   // [polish]
@@ -1623,6 +1626,7 @@ ENEMY_BUILDERS.rimesentinel = () => {
   const sh = extrudeShape([[-0.22, 0.25], [0.22, 0.25], [0.24, 0.0, 0.18, -0.25], [0.0, -0.45, 0.0, -0.45], [-0.18, -0.25, -0.24, 0.0]], 0.03, 0.01, 6);
   R.add('faL', X(sh, [0.09 * S, -0.16 * S, 0.02 * S], [0, PI / 2, 0]), c.plate, m);
   R.add('faL', X(box(0.03, 0.5, 0.05), [0.115 * S, -0.18 * S, 0.02 * S]), c.glow, { glow: 1.5 });
+  R.shield('faL', 0.09 * S, -0.5 * S, 0.06 * S, 0.13);
   R.cap('chest', [0, -0.18 * S, 0], [0, 0.2 * S, 0], 0.24 * S, 'body'); R.cap('head', [0, 0.05 * S, 0], [0, 0.22 * S, 0], 0.14 * S, 'head');
   return makeCreature('rimesentinel', R, Object.assign(P, { pose: poseHumanoid, attack: 'overhead', attack2: 'thrust', holdR: true, holdL: true, height: 2.05, radius: 0.5, map: 'detail', stride: 1.0, walkCycle: 0.9, runCycle: 1.5, armSwing: 0.3 }));
 };
@@ -1955,6 +1959,7 @@ ENEMY_BUILDERS.stormknight = () => {
   R.add('faL', X(sh, [0.09 * S, -0.16 * S, 0.02 * S], [0, PI / 2, 0]), c.plate, m);
   const bolt = extrudeShape([[0.02, 0.2], [0.07, 0.2], [0.0, 0.02], [0.05, 0.02], [-0.05, -0.25], [-0.01, -0.04], [-0.06, -0.04]], 0.01, 0.002);
   R.add('faL', X(bolt, [0.125 * S, -0.16 * S, 0.02 * S], [0, PI / 2, 0]), c.glow, { glow: 2.2 });
+  R.shield('faL', 0.09 * S, -0.5 * S, 0.06 * S, 0.13);
   R.cap('chest', [0, -0.18 * S, 0], [0, 0.2 * S, 0], 0.24 * S, 'body'); R.cap('head', [0, 0.05 * S, 0], [0, 0.22 * S, 0], 0.14 * S, 'head');
   return makeCreature('stormknight', R, Object.assign(P, { pose: poseHumanoid, attack: 'overhead', attack2: 'thrust', holdR: true, holdL: true, height: 2.0, radius: 0.5, stride: 1.0, walkCycle: 0.9, runCycle: 1.5, armSwing: 0.3 }));
 };

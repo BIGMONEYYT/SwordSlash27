@@ -1,12 +1,14 @@
 // SwordSlash 27 RPG — melee combat (Helper 2): held weapon with weight, two-handed grip, swing-speed damage,
 // swept blade hits on enemies (+ duel opponents), blade-vs-blade clash/block, sparks, swing trail.
-let game, THREE, D;
+import { makeSolid } from './solid.js';
+let game, THREE, D, solid;   // [solid] the weapon stops and slides on what it touches
+const freeQ = { q: null, tip: null, prev: null, v: null };   // where the weapon would be with nothing in the way (swing speed)
 const C = {};                 // public API (game.combat)
 let holder, weapon = null, weaponKey = '', def = null, item = null, typeInfo = null;
 let mainHand = 'right', offHand = 'left';
-const st = { twoHanded: false, gripped: false, limp: false, speed: 0, rawSpeed: 0, blockT: 0, factor: 0 };
+const st = { twoHanded: false, gripped: false, limp: false, speed: 0, rawSpeed: 0, factor: 0, real: 0 };
 let _a, _b, _c, _d, _e, _f, _q, _q2, _q3, _m, GRIP_Q, BLADE_DIR, UP_PERP;
-let base, tip, prevBase, prevTip, guardBase, prevGuardBase, tipLocal, prevTipLocal, secondWorld, clashPt, blockQuat, prevQuat, cA, cB, cC, cD;
+let base, tip, prevBase, prevTip, guardBase, prevGuardBase, tipLocal, prevTipLocal, secondWorld, clashPt, prevQuat, cA, cB, cC, cD;
 let hasPrev = false, frameSkip = 0;
 const hitCd = new Map(), clashCd = new Map();
 // sparks
@@ -19,19 +21,20 @@ export function init(g) {
   const V = () => new THREE.Vector3();
   _a = V(); _b = V(); _c = V(); _d = V(); _e = V(); _f = V(); cA = V(); cB = V(); cC = V(); cD = V();
   base = V(); tip = V(); guardBase = V(); prevGuardBase = V(); prevBase = V(); prevTip = V(); tipLocal = V(); prevTipLocal = V(); secondWorld = V(); clashPt = V();
-  _q = new THREE.Quaternion(); _q2 = new THREE.Quaternion(); _q3 = new THREE.Quaternion(); blockQuat = new THREE.Quaternion(); prevQuat = new THREE.Quaternion(); _m = new THREE.Matrix4();
+  _q = new THREE.Quaternion(); _q2 = new THREE.Quaternion(); _q3 = new THREE.Quaternion(); prevQuat = new THREE.Quaternion(); _m = new THREE.Matrix4();
   // grip space: blade direction ~20° up from -Z. Weapon local +Y -> BLADE_DIR, weapon local +X -> UP_PERP (edge up/down), +Z -> -grip X.
   BLADE_DIR = new THREE.Vector3(0, 0.34, -0.94).normalize();
   UP_PERP = new THREE.Vector3(1, 0, 0).cross(BLADE_DIR).normalize();
   GRIP_Q = new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().makeBasis(UP_PERP, BLADE_DIR, new THREE.Vector3().crossVectors(UP_PERP, BLADE_DIR)));
   holder = new THREE.Group(); holder.name = 'heldWeapon'; game.scene.add(holder);
   makeSparks(); makeTrail(); finInit();   // [u6]
+  solid = makeSolid(g, segSegDist); freeQ.q = new THREE.Quaternion(); freeQ.tip = V(); freeQ.prev = V(); freeQ.v = V();
   defineApi(C, {
     get weapon() { return weapon; }, get def() { return def; }, get item() { return item; }, get holder() { return holder; },
     get mainHand() { return mainHand; }, get offHand() { return offHand; },
     get twoHanded() { return st.twoHanded; }, get gripped() { return st.gripped; }, get limp() { return st.limp; },
     get speed() { return st.speed; }, get factor() { return st.factor; },
-    base, tip, prevBase, prevTip, guardBase,
+    base, tip, prevBase, prevTip, guardBase, get solid() { return solid; }, get pushed() { return !!solid && holder.visible && solid.push > 0.004; },
     baseDamage, swingFactor, sparks: burst, guards, bladeNear, rebuild: () => { weaponKey = ''; }, update, segSegDist,
     hitEnemy, flashBlade,
     // [u6] final-hit finisher: active while the blade is guided through a defeated target; timeScale = local slow-motion factor
@@ -39,7 +42,7 @@ export function init(g) {
     celebrate,
     finisherVictim, startFinisher,
   });
-  game.on('areaChanged', () => { hasPrev = false; hitCd.clear(); clashCd.clear(); resetTrail(); finAbort(true); });   // [u6]
+  game.on('areaChanged', () => { hasPrev = false; solid.reset(); hitCd.clear(); clashCd.clear(); resetTrail(); finAbort(true); });   // [u6]
   game.on('levelUp', () => celebrate(_a.set(game.input.head.pos.x, game.world?.groundAt?.(game.input.head.pos.x, game.input.head.pos.z) ?? 0, game.input.head.pos.z), 'level'));   // [final]
   game.on('enemyKilled', (d) => { if (d?.isBoss && d.pos) { celebrate(d.pos, 'boss'); } });   // [final]
   game.on('playerDied', () => finAbort(false));   // [u6]
@@ -327,11 +330,18 @@ function update(dt) {
       rate = 3.5; st.limp = true;
     }
   } else st.limp = false;
-  if (!hasPrev || frameSkip > 0) holder.quaternion.copy(_q);
-  else holder.quaternion.slerp(_q, 1 - Math.exp(-rate * (dragT > 0 ? 0.22 : 1) * dt));   // [final] the blade bites and drags for a moment on a heavy hit
-  // blocked: hold the blade at the contact pose for a moment, then spring back
-  if (st.blockT > 0) { st.blockT -= dt; holder.quaternion.slerp(blockQuat, Math.min(1, st.blockT / 0.12)); }
-  holder.position.copy(mh.pos);
+  const lag = 1 - Math.exp(-rate * (dragT > 0 ? 0.22 : 1) * dt), fresh = !hasPrev || frameSkip > 0;
+  if (fresh) { holder.quaternion.copy(_q); freeQ.q.copy(_q); solid.reset(); } else freeQ.q.slerp(_q, lag);
+  _q3.copy(holder.quaternion).slerp(_q, lag);   // [final] the blade bites and drags for a moment on a heavy hit
+  // [solid] speed of the swing itself (hand-driven, relative to the body), then the real weapon: held back by whatever it runs into
+  freeQ.prev.copy(freeQ.tip); freeQ.tip.copy(weapon.tip).add(weapon.group.position).applyQuaternion(freeQ.q).add(mh.pos); game.rig.worldToLocal(freeQ.tip);
+  if (fresh || dt <= 0) freeQ.v.set(0, 0, 0); else freeQ.v.subVectors(freeQ.tip, freeQ.prev).divideScalar(dt).applyQuaternion(game.rig.quaternion);
+  if (F.active || fresh || P?.alive === false) { if (!fresh) { holder.quaternion.copy(_q3); solid.reset(); } holder.position.copy(mh.pos); }
+  else {
+    const s = solid.solve({ dt, time: game.time, hand: mh.pos, aim: _q3, from: { pos: holder.position, quat: holder.quaternion }, base: _a.copy(weapon.base).add(weapon.group.position), tip: _b.copy(weapon.tip).add(weapon.group.position),
+      gripped: st.gripped, limp: st.limp, mass, stab: def?.type !== 'axe', tipVel: freeQ.v, matOf: enemyMat, foes, rumble });
+    holder.position.copy(s.pos); holder.quaternion.copy(s.quat);
+  }
   if (F.active) finPose(dt, mh);   // [u6] blade guided through the target (blends from / back to the hand)
   holder.updateMatrixWorld(true);
 
@@ -342,7 +352,7 @@ function update(dt) {
   tip.copy(weapon.tip).applyMatrix4(weapon.group.matrixWorld);
   prevTipLocal.copy(tipLocal); tipLocal.copy(tip); game.rig.worldToLocal(tipLocal);
   if (!hasPrev || frameSkip > 0 || dt <= 0) { prevBase.copy(base); prevTip.copy(tip); prevGuardBase.copy(guardBase); prevTipLocal.copy(tipLocal); st.rawSpeed = 0; }
-  else st.rawSpeed = tipLocal.distanceTo(prevTipLocal) / dt;
+  else { st.rawSpeed = freeQ.v.length(); st.real = tipLocal.distanceTo(prevTipLocal) / dt; }   // [solid] damage counts the speed of the blow, not of the blade that just got stopped
   st.speed = st.speed * 0.35 + st.rawSpeed * 0.65;
   if (F.active || F.cool > 0) { st.rawSpeed = 0; st.speed = 0; if (!F.active) F.cool -= dt; }   // [u6] guided motion is not a swing
   st.factor = st.limp ? 0.03 * swingFactor() : swingFactor();
@@ -352,46 +362,48 @@ function update(dt) {
 
   if (!skipHits && P?.alive !== false) {
     if (!checkClashes(dt)) checkHits();
+    const sc = solid.scrape(st.real || 0); if (sc) { burst(sc.p, 3, 0xffc878, 1.8); game.input.haptic(mainHand, 0.3, 25); if (sc.sound) game.audio?.play?.('hitArmor', { pos: sc.p, vol: 0.16, pitch: 1.5 }); }
   }
   updateTrail(dt);
 }
 
-// swept blade vs remote/enemy blades. Returns true if clashed this frame.
+// [solid] what a creature is made of, whose bodies are solid for my blade, and the hum of leaning on something
+function enemyMat(e) { const m = HIT_MAT[e.typeId]; return m || 'flesh'; }
+const _foes = [];
+function foes() {
+  const N = game.net, peer = game.player?.inDuel; if (!N) return null;
+  if (peer) { _foes.length = 0; const t = N.duelTarget?.() || N.remoteTargets?.()?.find?.((r) => r.peerId === peer); if (t) _foes.push(t); return _foes; }
+  return N.pvpTargets?.() || null;
+}
+function rumble(p) { game.input.haptic(mainHand, p, 55); if (st.gripped) game.input.haptic(offHand, p * 0.85, 55); }
+// [solid] first contacts of this frame: sound, sparks, a jolt, and parries. Returns true if a blade or shield stopped mine this frame (no body hit then).
 function checkClashes() {
-  const now = game.time;
-  const list = game.enemies?.blockers?.() || [];
-  const remote = game.net?.remoteBlades?.() || [];
-  let hit = null, hitKind = null;
-  const tryBlade = (id, wb, wt, kind, obj) => {
-    if ((clashCd.get(id) || 0) > now) return false;
-    let best = 99;
-    for (let s = 0; s <= 2; s++) {
-      const k = s / 2;
-      cA.lerpVectors(prevGuardBase, guardBase, k); cB.lerpVectors(prevTip, tip, k);
-      const d = segSegDist(cA, cB, wb, wt, _a, _b);
-      if (d < best) { best = d; clashPt.addVectors(_a, _b).multiplyScalar(0.5); }
-      if (best < 0.055) break;
-    }
-    if (best < 0.055) { hit = obj; hitKind = kind; clashCd.set(id, now + 0.22); return true; }
-    return false;
-  };
-  for (const e of list) if (e.weapon && tryBlade('e' + e.id, e.weapon.base, e.weapon.tip, 'enemy', e)) break;
-  if (!hit) for (const r of remote) if (r && r.base && tryBlade('p' + r.peerId, r.base, r.tip, 'player', r)) break;
-  if (!hit) return false;
-  // stop the blade: snap back to last frame's pose and hold there briefly
-  blockQuat.copy(prevQuat); holder.quaternion.copy(prevQuat); st.blockT = 0.12;
-  holder.updateMatrixWorld(true);
-  base.copy(weapon.hitBase || weapon.base).applyMatrix4(weapon.group.matrixWorld); guardBase.copy(weapon.base).applyMatrix4(weapon.group.matrixWorld); tip.copy(weapon.tip).applyMatrix4(weapon.group.matrixWorld);
-  const k = Math.min(1, 0.4 + st.speed / 8);
-  burst(clashPt, 18 + (k * 16 | 0), 0xffd27a, 3.5);
-  game.input.haptic(mainHand, 0.6 + 0.4 * k, 70); if (st.gripped) game.input.haptic(offHand, 0.5 + 0.4 * k, 70);
-  let parried = false;
-  if (hitKind === 'enemy') parried = !!game.enemies?.block?.(hit.id, { pos: clashPt, force: k });
-  if (parried) { burst(clashPt, 34, 0xbfe4ff, 5.5); burst(clashPt, 12, 0xffffff, 2); game.input.haptic(mainHand, 1, 45); tailT = 0.1; flashBlade(0xcfe8ff, 0.25); }   // [final] a parry rings, flashes white-blue and kicks twice
-  game.audio?.play?.(parried ? 'parry' : 'clang', { pos: clashPt, vol: 0.5 + 0.5 * k });
-  game.emit('clash', { pos: clashPt.clone(), kind: hitKind, enemyId: hitKind === 'enemy' ? hit.id : undefined, peerId: hitKind === 'player' ? hit.peerId : undefined, parried, force: k });
-  if (hitKind === 'player') game.net?.sendClash?.(hit.peerId, clashPt);
-  return true;
+  let stopped = false; const now = game.time;
+  for (const ev of solid.events) {
+    clashPt.copy(ev.p); const hv = Math.min(1, ev.v / 7);
+    if (ev.kind === 'weapon' || ev.kind === 'player' || ev.kind === 'shield') {
+      stopped = true; const id = ev.kind + ev.id; if ((clashCd.get(id) || 0) > now) continue; clashCd.set(id, now + 0.22);
+      const k = Math.min(1, 0.4 + st.speed / 8);
+      burst(clashPt, 18 + (k * 16 | 0), 0xffd27a, 3.5);
+      game.input.haptic(mainHand, 0.6 + 0.4 * k, 70); if (st.gripped) game.input.haptic(offHand, 0.5 + 0.4 * k, 70);
+      let parried = false;
+      if (ev.kind === 'weapon') parried = !!game.enemies?.block?.(ev.id, { pos: clashPt, force: k });
+      if (parried) { burst(clashPt, 34, 0xbfe4ff, 5.5); burst(clashPt, 12, 0xffffff, 2); game.input.haptic(mainHand, 1, 45); tailT = 0.1; flashBlade(0xcfe8ff, 0.25); }   // [final] a parry rings, flashes white-blue and kicks twice
+      game.audio?.play?.(parried ? 'parry' : ev.kind === 'shield' ? 'block' : 'clang', { pos: clashPt, vol: 0.5 + 0.5 * k });
+      const pl = ev.kind === 'player';
+      game.emit('clash', { pos: clashPt.clone(), kind: pl ? 'player' : 'enemy', enemyId: pl ? undefined : ev.id, peerId: pl ? ev.obj.peerId : undefined, parried, force: k, shield: ev.kind === 'shield' });
+      if (pl) game.net?.sendClash?.(ev.obj.peerId, clashPt);
+    } else if (ev.kind === 'world' || ev.kind === 'ground') {
+      if (hv < 0.12 || st.limp || (clashCd.get('w') || 0) > now) continue; clashCd.set('w', now + 0.18);
+      game.input.haptic(mainHand, 0.25 + 0.7 * hv, 45); if (st.gripped) game.input.haptic(offHand, 0.2 + 0.6 * hv, 45);
+      if (ev.mat === 'stone') { burst(clashPt, 5 + (hv * 12 | 0), 0xffc878, 2.6); game.audio?.play?.('hitStone', { pos: clashPt, vol: 0.25 + 0.6 * hv }); }
+      else if (ev.mat === 'earth') game.audio?.play?.('thud', { pos: clashPt, vol: 0.12 + 0.3 * hv, pitch: 1.6 });
+      else if (ev.mat === 'steel') { burst(clashPt, 6 + (hv * 10 | 0), 0xffd27a, 2.8); game.audio?.play?.('clang', { pos: clashPt, vol: 0.2 + 0.4 * hv }); }
+      else game.audio?.play?.('hitWood', { pos: clashPt, vol: 0.3 + 0.6 * hv });
+    } else if (ev.kind === 'pierce') { game.input.haptic(mainHand, 0.9, 80); game.audio?.play?.('thud', { pos: clashPt, vol: 0.5, pitch: 1.3 }); }
+    else if (ev.kind === 'unpierce') { game.input.haptic(mainHand, 0.4, 40); game.audio?.play?.('whoosh', { pos: clashPt, vol: 0.3, pitch: 0.8 }); }
+  }
+  return stopped;
 }
 
 function sweepCapsules(caps, margin) {
@@ -421,7 +433,7 @@ function checkHits() {
     if (dx * dx + dz * dz > rr * rr) continue;
     const caps = e.capsules?.(); if (!caps || !caps.length) continue;
     const res = sweepCapsules(caps, 0.03); if (!res) continue;
-    const f = st.factor;
+    let f = st.factor; if (solid.touchAge(e.id) > 1) { f = Math.min(f, st.limp ? 0 : swingFactor(st.real || 0)); if (f <= 0) continue; }   // [solid] leaning on it is not a hit: pull back and strike again (or draw the edge along it)
     if (f <= 0) { hitCd.set(e.id, now + 0.25); game.input.haptic(mainHand, 0.12, 20); continue; }
     const head = res.cap.part === 'head' || res.cap.part === 'weak';
     const crit = Math.random() < 0.08 || !!game.skills?.consumeCrit?.();

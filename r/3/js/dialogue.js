@@ -224,7 +224,7 @@ function openChoices(p) {
   choiceFor = p; choice.dirty = true;
   const hp = game.input.head.pos, n = p.n;
   const dx = n.pos.x - hp.x, dz = n.pos.z - hp.z, yaw = Math.atan2(-dx, -dz), d = Math.min(0.72, Math.max(0.4, Math.hypot(dx, dz) * 0.4));
-  choice.mesh.position.set(hp.x - Math.sin(yaw) * d, hp.y - 0.34, hp.z - Math.cos(yaw) * d);
+  choice.mesh.position.set(hp.x - Math.sin(yaw) * d, Math.max(hp.y - 0.34, Math.min(hp.y + 0.1, (n.interactPos ? n.interactPos.y + 1.16 : -1e9) + choice.mh / 2)), hp.z - Math.cos(yaw) * d);   // [shop] above the counter
   choice.mesh.rotation.set(-0.42, yaw, 0, 'YXZ');
   choice.show(true); game.audio?.play?.('open', { vol: 0.5 });
 }

@@ -296,7 +296,7 @@ float bldN(vec3 p) { vec3 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f
   vec3 bAx = uBT - uBB; float bT = dot(vBldW - uBB, bAx) / max(1e-5, dot(bAx, bAx));
   float bF = clamp(bT, 0.0, 1.0) * 7.0; int bI = int(floor(bF)); int bJ = min(bI + 1, 7);
   float bW = mix(uBW[bI], uBW[bJ], fract(bF)) * step(-0.02, bT) * step(bT, 1.04);
-  float bN = bldN(vBldO * vec3(160.0, 34.0, 160.0)) * 0.65 + bldN(vBldO * vec3(420.0, 90.0, 420.0)) * 0.35;
+  float bN = 0.5; if (bW > 0.001) bN = bldN(vBldO * vec3(160.0, 34.0, 160.0)) * 0.65 + bldN(vBldO * vec3(420.0, 90.0, 420.0)) * 0.35;   // [perf] a clean blade pays nothing
   float bloodK = bW > 0.001 ? smoothstep(0.34, 0.6, bW * (0.45 + 0.55 * bN) + (bN - 0.5) * 0.55) : 0.0;
 #ifdef USE_COLOR
   bloodK *= 1.0 - 0.55 * smoothstep(0.92, 1.0, vColor.r);   // the sharp edge wipes cleaner than the flats

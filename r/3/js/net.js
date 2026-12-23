@@ -1249,7 +1249,7 @@ function encodePose() {
   if (!h?.pos) return null; const hp = h.pos;
   D.setUint8(0, 1); D.setUint8(1, 0); poseSeq = (poseSeq + 1) & 0xffff; D.setUint16(2, poseSeq, true); D.setUint32(4, Math.round(now()) >>> 0, true);
   D.setFloat32(8, hp.x, true); D.setFloat32(12, hp.y, true); D.setFloat32(16, hp.z, true); wq(20, h.quat);
-  const fo = C?.finisherActive && C.holder ? C.holder.position : null;   // [u6] during a finisher the weapon hand follows the guided blade
+  const fo = (C?.finisherActive || C?.pushed) && C.holder ? C.holder.position : null;   // [u6] during a finisher the weapon hand follows the guided blade
   wrel(28, (fo && C.mainHand === 'left' ? fo : l?.pos) || hp, hp); wq(34, l?.quat || h.quat); wrel(42, (fo && C.mainHand === 'right' ? fo : rr?.pos) || hp, hp); wq(48, rr?.quat || h.quat);
   let f = 0; if (l?.connected && l.grip) f |= 1; if (rr?.connected && rr.grip) f |= 2;
   const pt = (hd) => !!(ui && ((ui.wantsInput && ui.wantsInput(hd)) || (ui.isOpen && ui.isOpen())));

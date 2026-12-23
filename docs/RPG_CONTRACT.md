@@ -9,7 +9,7 @@ A new, ORIGINAL multiplayer VR sword-fighting RPG for Meta Quest (browser WebXR)
 Use only original names, places, designs. No guns/bows: melee only (sword, greatsword, dagger, spear, axe, katana, rapier...).
 - World split into FLOORS: each floor is its own big area with its own enemies and a BOSS. Beating the boss unlocks the next floor.
 - HUB town with shops + NPCs + forge + portal to unlocked floors.
-- VR combat: weapons held/swung with real hands; damage scales with swing speed; two-handed weapons need both hands on the grip to swing (one-hand = weak/no damage, lagging); swords clash and block instead of passing through; each weapon type has skills with cooldowns.
+- VR combat: weapons held/swung with real hands; damage scales with swing speed; two-handed weapons need both hands on the grip to swing (one-hand = weak/no damage, lagging); swords clash and block instead of passing through (solid.js: the held weapon physically stops, slides and drags on weapons, shields, bodies, world.bladeSolids and the ground; new props that a sword should hit need bldBox/bldPost in world.js); each weapon type has skills with cooldowns.
 - Progression: kills give XP + money; levels; items have level requirements (can't equip under level). New players start with a random basic weapon + beginner armor.
 - Upgrading: salvage weapons/armor into upgrade crystals; crystals upgrade weapon damage / armor HP; FORGE combines crystals: 10 Uncommon -> 1 Rare, 5 Rare -> 1 Legendary (also 10 Common -> 1 Uncommon).
 - Shops: NPC weapon + armor shops for different level ranges, plus a beginner shop. Players can TRADE money/items.

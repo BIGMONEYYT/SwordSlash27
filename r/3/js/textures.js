@@ -24,14 +24,14 @@ export function tex(name, opts = {}) {
     base = loader.load(BASE + name + '.jpg', () => { (base.userData.clones || []).forEach(c => c.needsUpdate = true); done(); }, undefined, () => { console.warn('[textures] missing', name); done(); });
     base.wrapS = base.wrapT = THREE.RepeatWrapping;
     base.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
-    base.anisotropy = maxAniso; base.minFilter = THREE.LinearMipmapLinearFilter; base.magFilter = THREE.LinearFilter; base.generateMipmaps = true;
+    base.anisotropy = !srgb ? 1 : /^veg/.test(name) ? Math.min(2, maxAniso) : maxAniso;   /* [perf] bump / roughness maps don't need it */ base.minFilter = THREE.LinearMipmapLinearFilter; base.magFilter = THREE.LinearFilter; base.generateMipmaps = true;
     base.userData.clones = []; base.userData.loaded = p;
     pending.add(p); p.then(() => pending.delete(p));
     cache.set(bkey, base);
   }
   if (!rep) return base;
   t = new THREE.Texture(); t.source = base.source;          // shares the image Source -> one GPU upload
-  t.wrapS = t.wrapT = THREE.RepeatWrapping; t.colorSpace = base.colorSpace; t.anisotropy = maxAniso; t.minFilter = THREE.LinearMipmapLinearFilter; t.repeat.set(rep[0], rep[1]);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping; t.colorSpace = base.colorSpace; t.anisotropy = srgb ? maxAniso : 1; t.minFilter = THREE.LinearMipmapLinearFilter; t.repeat.set(rep[0], rep[1]);
   if (base.image) t.needsUpdate = true; else base.userData.clones.push(t);
   cache.set(key, t);
   return t;
@@ -122,7 +122,7 @@ export function signTexture(lines, { w = 512, h = 256, bg = '#5a3a20', fg = '#f3
 export function init(game) {
   const phone = /Android|Quest|Oculus/i.test(navigator.userAgent);   // [final] headset GPU: 4x is the sweet spot (16x multiplies the cost of every ground read)
   try { maxAniso = Math.max(1, Math.min(phone ? 4 : 16, game?.renderer?.capabilities?.getMaxAnisotropy?.() || 8)); } catch (e) { }
-  for (const t of cache.values()) t.anisotropy = maxAniso;   // [tex] textures requested before init
+  for (const [k, t] of cache) t.anisotropy = t.colorSpace !== THREE.SRGBColorSpace ? 1 : k.startsWith('veg') ? Math.min(2, maxAniso) : maxAniso;   // [tex] textures requested before init
   const api = { tex, ready, canvasTexture, glowTexture, labelTexture, bannerTexture, signTexture };
   if (game) game.textures = api;
   // warm the common ones

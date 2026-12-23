@@ -201,7 +201,7 @@ const METALS = {
 // [tex] every character/weapon map: anisotropy = renderer max (<=16), trilinear mipmaps (no blurry smear at grazing angles)
 function maxAniso() { try { return Math.min(/Android|Quest|Oculus/i.test(navigator.userAgent) ? 4 : 16, G?.renderer?.capabilities?.getMaxAnisotropy?.() || 8); } catch (e) { return 8; } }
 function ctex(name, opts) {
-  const t = tex(name, opts), a = maxAniso();
+  const t = tex(name, opts), a = t.colorSpace === THREE.SRGBColorSpace ? maxAniso() : 1;
   if (t.anisotropy !== a) { t.anisotropy = a; t.minFilter = THREE.LinearMipmapLinearFilter; t.generateMipmaps = true; if (t.image) t.needsUpdate = true; }
   return t;
 }
@@ -692,8 +692,9 @@ vec3 detBump(vec3 pos, vec3 n, float h, float k) {
     vec3 tw = pow(abs(normalize(vObjN)), vec3(12.0)); tw = max(tw - 0.02 * (tw.x + tw.y + tw.z), 0.0); tw /= (tw.x + tw.y + tw.z + 1e-5);
     vec3 s = vec3(0.0), s2 = vec3(0.0);
     float wa = vSA.x + vSA.y + vSA.z, wb = vSC.x + vSC.y + vSC.z;
-    if (wa > 0.0) s = texture2D(detMap, vObjP.zy).rgb * tw.x + texture2D(detMap, vObjP.xz).rgb * tw.y + texture2D(detMap, vObjP.xy).rgb * tw.z;
-    if (wb > 0.0) s2 = texture2D(detMap2, vObjP.zy).rgb * tw.x + texture2D(detMap2, vObjP.xz).rgb * tw.y + texture2D(detMap2, vObjP.xy).rgb * tw.z;
+    if (tw.x > 0.0) { if (wa > 0.0) s += texture2D(detMap, vObjP.zy).rgb * tw.x; if (wb > 0.0) s2 += texture2D(detMap2, vObjP.zy).rgb * tw.x; }   // [perf] mostly one side counts: read just that one
+    if (tw.y > 0.0) { if (wa > 0.0) s += texture2D(detMap, vObjP.xz).rgb * tw.y; if (wb > 0.0) s2 += texture2D(detMap2, vObjP.xz).rgb * tw.y; }
+    if (tw.z > 0.0) { if (wa > 0.0) s += texture2D(detMap, vObjP.xy).rgb * tw.z; if (wb > 0.0) s2 += texture2D(detMap2, vObjP.xy).rgb * tw.z; }
     detH = (dot(s, vSA.xyz) + dot(s2, vSC)) / max(0.001, wa + wb);
     diffuseColor.rgb *= clamp(1.0 + vSB.y * (detH - 0.5) * 2.0, 0.25, 1.6);
   }`)
@@ -705,7 +706,7 @@ vec3 detBump(vec3 pos, vec3 n, float h, float k) {
   float glowK = vSB.w > 0.5 ? (0.12 + 1.9 * smoothstep(0.25, 0.85, 1.0 - detH)) : 1.0;   // lava: crust cells dark, cracks bright
   totalEmissiveRadiance += vColor.rgb * min(vGlow, 0.8 + 0.12 * vGlow) * glowK;   // [final] soft ceiling: eyes and cores keep their colour instead of burning out to white`);
   };
-  m.customProgramCacheKey = () => 'ss27creature4';
+  m.customProgramCacheKey = () => 'ss27creature5';
   return m;
 }
 function shadowFlags(o, cast = true, recv = true) { o.castShadow = cast; o.receiveShadow = recv; o.userData.castShadow = cast; o.userData.receiveShadow = recv; }
@@ -721,6 +722,7 @@ class Rig {
     return geo;
   }
   cap(bone, a, b, r, part = 'body') { this.caps.push({ bone, a: new V3(...a), b: new V3(...b), r, part }); }
+  shield(bone, x, y0, y1, w, r = 0.07) { for (const z of [-w, 0, w]) (this.shields ||= []).push({ bone, a: new V3(x, y0 + Math.abs(z) * 0.3, 0.03 + z), b: new V3(x, y1 - Math.abs(z) * 0.5, 0.03 + z), r }); }   // [solid] solid plate made of three bars
   weapon(bone, base, tip) { this.wpn = { bone, base: new V3(...base), tip: new V3(...tip) }; }
   // [final] one continuous sculpted skin instead of visibly overlapping balls and tubes (see skinPart below)
   se(bone, p, r, color, o = {}) { (this.sk ||= []).push({ bone, p, r, color, o }); }                 // ellipsoid (o.rot)
@@ -1265,6 +1267,7 @@ function makeCreature(typeId, R, P) {
   const st = { anim: 'idle', t: 0, blend: 1, cycle: 0, moveSpeed: 0, wu, durs, atkN: 0, flash: 0 };
   const caps = R.caps.map(c => ({ a: new V3(), b: new V3(), r: c.r * (P.capScale || 1), part: c.part, def: c }));
   const wpn = R.wpn ? { base: new V3(), tip: new V3() } : null;
+  const shields = (R.shields || []).map((c) => ({ a: new V3(), b: new V3(), r: c.r, def: c }));   // [solid]
   const mat = mesh.material;
   const pose = P.pose;
   const lookTarget = new V3(); let looking = false;
@@ -1329,6 +1332,7 @@ function makeCreature(typeId, R, P) {
       for (const c of caps) { const m = B[c.def.bone].matrixWorld; c.a.copy(c.def.a).applyMatrix4(m); c.b.copy(c.def.b).applyMatrix4(m); }
       return caps;
     },
+    shieldCaps: R.shields ? () => { for (const c of shields) { const m = B[c.def.bone].matrixWorld; c.a.copy(c.def.a).applyMatrix4(m); c.b.copy(c.def.b).applyMatrix4(m); } return shields; } : null,   // [solid]
     dispose() { drv?.dispose(); mesh.skeleton.dispose(); if (!mesh.geometry.userData.shared) mesh.geometry.dispose(); mat.dispose(); root.removeFromParent(); },
   };
   const cal = calibrateStride(P.cacheKey ?? typeId, root, B, bones, rest, pose, P, st);   // [polish]
@@ -1622,6 +1626,7 @@ ENEMY_BUILDERS.rimesentinel = () => {
   const sh = extrudeShape([[-0.22, 0.25], [0.22, 0.25], [0.24, 0.0, 0.18, -0.25], [0.0, -0.45, 0.0, -0.45], [-0.18, -0.25, -0.24, 0.0]], 0.03, 0.01, 6);
   R.add('faL', X(sh, [0.09 * S, -0.16 * S, 0.02 * S], [0, PI / 2, 0]), c.plate, m);
   R.add('faL', X(box(0.03, 0.5, 0.05), [0.115 * S, -0.18 * S, 0.02 * S]), c.glow, { glow: 1.5 });
+  R.shield('faL', 0.09 * S, -0.5 * S, 0.06 * S, 0.13);
   R.cap('chest', [0, -0.18 * S, 0], [0, 0.2 * S, 0], 0.24 * S, 'body'); R.cap('head', [0, 0.05 * S, 0], [0, 0.22 * S, 0], 0.14 * S, 'head');
   return makeCreature('rimesentinel', R, Object.assign(P, { pose: poseHumanoid, attack: 'overhead', attack2: 'thrust', holdR: true, holdL: true, height: 2.05, radius: 0.5, map: 'detail', stride: 1.0, walkCycle: 0.9, runCycle: 1.5, armSwing: 0.3 }));
 };
@@ -1954,6 +1959,7 @@ ENEMY_BUILDERS.stormknight = () => {
   R.add('faL', X(sh, [0.09 * S, -0.16 * S, 0.02 * S], [0, PI / 2, 0]), c.plate, m);
   const bolt = extrudeShape([[0.02, 0.2], [0.07, 0.2], [0.0, 0.02], [0.05, 0.02], [-0.05, -0.25], [-0.01, -0.04], [-0.06, -0.04]], 0.01, 0.002);
   R.add('faL', X(bolt, [0.125 * S, -0.16 * S, 0.02 * S], [0, PI / 2, 0]), c.glow, { glow: 2.2 });
+  R.shield('faL', 0.09 * S, -0.5 * S, 0.06 * S, 0.13);
   R.cap('chest', [0, -0.18 * S, 0], [0, 0.2 * S, 0], 0.24 * S, 'body'); R.cap('head', [0, 0.05 * S, 0], [0, 0.22 * S, 0], 0.14 * S, 'head');
   return makeCreature('stormknight', R, Object.assign(P, { pose: poseHumanoid, attack: 'overhead', attack2: 'thrust', holdR: true, holdL: true, height: 2.0, radius: 0.5, stride: 1.0, walkCycle: 0.9, runCycle: 1.5, armSwing: 0.3 }));
 };

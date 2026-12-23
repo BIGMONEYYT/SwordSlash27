@@ -224,7 +224,16 @@ function applyAO(mesh) {
 
 // ------------------------------------------------------------------ collision
 const COL = { circles: [], segs: [], grid: new Map(), cell: 8, bound: null };
-function colReset() { COL.circles = []; COL.segs = []; COL.grid.clear(); COL.bound = null; walkReset(); }   // [u6] + walkable tops
+// [solid] what a weapon can hit: true shapes with heights (the walking colliders above are fatter and endless upward)
+const BLD = { list: [], near: [], x: 1e9, z: 1e9 };
+function bldPost(x, z, r, y0, y1, mat = 'wood') { BLD.list.push({ post: true, key: 'P' + BLD.list.length, x, z, r, y0, y1, mat, R: r }); BLD.x = 1e9; }
+function bldBox(x, z, w, d, rot, y0, y1, mat = 'wood') { BLD.list.push({ key: 'B' + BLD.list.length, x, z, c: Math.cos(rot), s: Math.sin(rot), hw: Math.max(0.05, w / 2), hd: Math.max(0.05, d / 2), y0, y1, mat, R: Math.hypot(w, d) / 2 }); BLD.x = 1e9; }
+function bladeSolids(x, z, reach, out) {
+  if ((x - BLD.x) ** 2 + (z - BLD.z) ** 2 > 1) { BLD.x = x; BLD.z = z; BLD.near.length = 0; for (const o of BLD.list) if ((o.x - x) ** 2 + (o.z - z) ** 2 < (o.R + 4.5) ** 2) BLD.near.push(o); }
+  for (const o of BLD.near) if ((o.x - x) ** 2 + (o.z - z) ** 2 < (o.R + reach) ** 2) out.push(o);
+  return out;
+}
+function colReset() { BLD.list = []; BLD.near = []; BLD.x = 1e9; COL.circles = []; COL.segs = []; COL.grid.clear(); COL.bound = null; walkReset(); }   // [u6] + walkable tops
 function gkey(ix, iz) { return ix * 73856093 ^ iz * 19349663; }
 function colAddCircle(x, z, r) { const c = { x, z, r, on: true }; COL.circles.push(c); gridInsert(c, x - r, z - r, x + r, z + r); return c; }
 function colAddSeg(ax, az, bx, bz, r = 0.3) { const s = { ax, az, bx, bz, r, on: true }; COL.segs.push(s); gridInsert(s, Math.min(ax, bx) - r, Math.min(az, bz) - r, Math.max(ax, bx) + r, Math.max(az, bz) + r); return s; }
@@ -725,7 +734,7 @@ function house(B, mats, o, r) {
   // place in world
   const y = o.y ?? 0, rot = o.rot || 0;
   for (const [m, g] of parts) { T(g, [0, 0, 0], [0, rot, 0]); T(g, [o.x, y, o.z]); B.add(m, g); }
-  colAddBox(o.x, o.z, w + 0.4, d + 0.4, rot, 0.05); aoBox(o.x, o.z, w + 0.3, d + 0.3, rot, 0.5);
+  bldBox(o.x, o.z, w, d, rot, y - 1, y + 5, 'stone'); colAddBox(o.x, o.z, w + 0.4, d + 0.4, rot, 0.05); aoBox(o.x, o.z, w + 0.3, d + 0.3, rot, 0.5);
   { const c = Math.cos(rot), s = Math.sin(rot), lz = dz + 0.5; colAddBox(o.x + dx * c + lz * s, o.z - dx * s + lz * c, 1.5, 0.95, rot, 0.05).forEach((sg) => { sg.walk = true; }); }   // steps
   { const c = Math.cos(rot), s = Math.sin(rot), W = (lz, dd, top) => walkBox(o.x + dx * c + lz * s, o.z - dx * s + lz * c, 1.5, dd, rot, y + top);   // [u6] walk up to the door
     W(dz + 0.17, 0.34, base + 0.06); W(dz + 0.5, 0.32, base * 2 / 3); W(dz + 0.82, 0.32, base / 3); }
@@ -888,6 +897,13 @@ function instancedChunks(group, geo, mat, list, { maxDist = 0, colorFn = null } 
   else if (!farGeo && tris > 100 && !geo.attributes.wind) farGeo = indexLod(geo, geo.boundingSphere.radius * 0.42);
   geo.userData.farGeo = farGeo;
   const src = instanced(geo, mat, list, colorFn); src.userData.sharedGeo = true;
+  if (trunk) {   // [solid] trunk thickness and lean read from the mesh itself, between knee and head height
+    const P = geo.attributes.position, I = geo.index; let n = 0, mx = 0, mz = 0, rr = 0; const seen = new Set();
+    for (let t = 0; t < trunk * 3; t++) { const v = I ? I.getX(t) : t, y = P.getY(v); if (y > 0.3 && y < 2.6) seen.add(v); }
+    for (const v of seen) { mx += P.getX(v); mz += P.getZ(v); n++; }
+    if (n) { mx /= n; mz /= n; for (const v of seen) rr += Math.hypot(P.getX(v) - mx, P.getZ(v) - mz) / n; }
+    if (rr > 0.02) for (const o of list) { const c = Math.cos(o.ry || 0), q = Math.sin(o.ry || 0), k = o.s || 1; bldPost(o.x + (mx * c + mz * q) * k, o.z + (-mx * q + mz * c) * k, rr * k, o.y - 0.5, o.y + 4 * k, 'wood'); }
+  }
   instancedLod(group, src, { farGeo, lodDist: trunk ? 34 : 24, maxDist: farGeo ? maxDist * 1.2 : maxDist });
   geo.userData.chunked = true; areaGeos.push(geo);
   return [src];
@@ -1160,7 +1176,7 @@ function surfaceAt(x, z) {
 // ------------------------------------------------------------------ the world API object
 const world = {
   area: null, group: null, portals: [], npcs: [], enemySpawns: [], bossArena: null,
-  heightAt, collide, load, update, spawn,
+  heightAt, collide, load, update, spawn, bladeSolids,
   surfaceAt, groundAt, walkTopAt, classify, STEP_MAX, VAULT_MAX, VAULT_THIN,   // [u6] walkable tops + step/vault classification
   get walkData() { return WALK; },   // [u6] tests / debug
   spawnPoints: {}, lights: null, cfg: null,
@@ -1344,13 +1360,13 @@ BUILDERS.hub = {
       const g = wuv(box(1.4, 6, L + 0.2), 0.5); T(g, [0, 3, 0], [0, rot, 0]); T(g, [cx, y - 1, cz]); B.add(mats.stone, g);
       // crenellations
       for (let k = 0; k < Math.floor(L / 1.2); k++) { const t = (k + 0.5) / Math.floor(L / 1.2); const m = wuv(box(1.5, 0.8, 0.6), 0.5); T(m, [0, 0, 0], [0, rot, 0]); T(m, [lerp(ax, bx, t), y + 5.4, lerp(az, bz, t)]); B.add(mats.stone, m); }
-      colAddSeg(ax, az, bx, bz, 0.8);
+      colAddSeg(ax, az, bx, bz, 0.8); bldBox(cx, cz, 1.4, L + 0.2, rot, y - 1, y + 5, 'stone');
     }
     for (const i of [0, 5, 9, 14]) {
       const [x, z] = wallPts[i], y = heightAt(x, z);
       B.add(mats.stone, T(cylUV(cyl(2.4, 2.7, 10, 20), 0.5), [x, y + 3, z]));   // [tex] wrapped UVs (planar ones streaked at 45 deg)
       const roofG = cylUV(new THREE.ConeGeometry(3.1, 4, 20), 0.5); T(roofG, [x, y + 10, z]); B.add(mats.roof, roofG);
-      colAddCircle(x, z, 2.7);
+      colAddCircle(x, z, 2.7); bldPost(x, z, 2.55, y - 1, y + 8, 'stone');
     }
     // ---------- plaza: central Barter Stone + notice board, benches, well
     const glows = [];
@@ -1358,7 +1374,7 @@ BUILDERS.hub = {
       barterStone(B, mats, glows);   // [polish] carved glowing runes (no placeholder bars), plinth, baked AO, embers
       // [barter] just the stone: no sign stand in front of it
       const board = new THREE.Object3D(); board.position.set(0, 1.5, 0); group.add(board);   // [polish] interact anchor centred on the stone (Y-prompt glow wraps it)
-      colAddCircle(0, 0, 1.6);
+      colAddCircle(0, 0, 1.6); bldBox(0, 0, 1.08, 0.7, 0.4, heightAt(0, 0) + 0.3, heightAt(0, 0) + 2.95, 'stone');
       world.npcs.push({ id: 'barter', role: 'barter', name: 'Barter Stone', pos: new V3(0, 0, 0), obj: board, interactPos: new V3(0, 0, 3.2), model: null });
     }
     // lanterns (posts around the plaza) + braziers
@@ -1462,6 +1478,7 @@ function hubMats() {
 }
 // ---------- props (all merged into the area Batch) ----------
 function barrel(B, mats, x, y, z, r, s = 1) {
+  bldPost(x, z, 0.29 * s, y, y + 0.93 * s, 'wood');
   const prof = []; for (let i = 0; i <= 8; i++) { const t = i / 8; prof.push([0.3 * s * (0.86 + 0.14 * Math.sin(Math.PI * t)), t * 0.95 * s]); }
   const pm = mats.planks || mats.timber;   // [tex] boards texture: 8 boards per tile
   const g = lathe(prof, 16); const P = g.attributes.position, uv = g.attributes.uv, ofs = r() * 4;
@@ -1478,7 +1495,7 @@ function crate(B, mats, x, y, z, w, rot) {
   for (const [px, py, pz, sx, sy, sz] of [[-h, h, -h, e, w, e], [h, h, -h, e, w, e], [-h, h, h, e, w, e], [h, h, h, e, w, e], [0, w - e / 2, -h, w, e, e], [0, w - e / 2, h, w, e, e], [0, e / 2, -h, w, e, e], [0, e / 2, h, w, e, e], [-h, w - e / 2, 0, e, e, w], [h, w - e / 2, 0, e, e, w]]) {
     const b = grainUV(box(sx + 0.01, sy + 0.01, sz + 0.01), 0.9); T(b, [px, py, pz], [0, 0, 0]); T(b, [0, 0, 0], [0, rot, 0]); T(b, [x, y, z]); setColor(b, '#6a5038'); B.add(mats.timber, b);
   }
-  colAddCircle(x, z, w * 0.6);
+  colAddCircle(x, z, w * 0.6); bldBox(x, z, w, w, rot, y, y + w, 'wood');
 }
 function cart(B, mats, x, y, z, rot, r) {
   const parts = [];
@@ -1497,7 +1514,7 @@ function cart(B, mats, x, y, z, rot, r) {
   const ny = r() < 0.5;
   for (const [m, g, c] of parts) { T(g, [0, 0, 0], [0, rot, 0]); T(g, [x, y, z]); if (m === mats.iron) B.add(m, g, c); else { setColor(g, c, 0.25); B.add(m, g); } }
   if (ny) { const c = Math.cos(rot), s = Math.sin(rot); barrel(B, mats, x + 0.3 * c + 0.4 * s, y + 0.81, z - 0.3 * s + 0.4 * c, r, 0.8); }
-  colAddBox(x, z, 1.8, 2.6, rot, 0.05); aoBox(x, z, 1.4, 2.2, rot, 0.35);
+  bldBox(x, z, 1.55, 2.45, rot, y + 0.65, y + 1.2, 'wood'); colAddBox(x, z, 1.8, 2.6, rot, 0.05); aoBox(x, z, 1.4, 2.2, rot, 0.35);
 }
 function fence(B, mats, ax, az, bx, bz, r) {
   const L = Math.hypot(bx - ax, bz - az), n = Math.max(1, Math.round(L / 2.2)), rot = Math.atan2(bx - ax, bz - az);
@@ -1534,6 +1551,7 @@ function wallTorch(B, mats, x, y, z, rot, glows) {
 function lathe(profile, seg = 10) { return new THREE.LatheGeometry(profile.map(p => new THREE.Vector2(p[0], p[1])), seg); }
 function lanternPost(B, mats, x, y, z, glows, yaw = 0) {
   // [polish] stone footing, tapered octagonal iron post with collars + finial, braced arm, hook, framed lantern (arm points along yaw)
+  bldPost(x, z, 0.06, y, y + 3.3, 'steel');
   const parts = [], P = (m, g, c) => parts.push([m, g, c]);
   P(mats.stone, setColor(flatGeo(cylUV(cyl(0.2, 0.25, 0.4, 8), 0.5)), '#c8beb0', 0.35).translate(0, 0.1, 0));
   P(mats.iron, T(cyl(0.05, 0.07, 3.0, 6, true), [0, 1.8, 0]), '#3c3c40');
@@ -1636,7 +1654,7 @@ function riftGate(group, B, mats, x, z, glows) {
     B.add(mats.stone, wuv(T(box(1.65, top - y + 0.45, 1.65), [px, y + (top - y + 0.45) / 2 - 0.05, gz]), 0.5));
     B.add(mats.stone, wuv(T(box(1.2, 3.3, 1.2), [px, top + 0.4 + 1.65, gz]), 0.5));
     B.add(mats.stone, wuv(T(box(1.5, 0.3, 1.5), [px, top + 3.85, gz]), 0.5));
-    colAddBox(px, gz, 1.7, 1.7, 0, 0.05);
+    colAddBox(px, gz, 1.7, 1.7, 0, 0.05); bldBox(px, gz, 1.65, 1.65, 0, y - 0.5, y + 6, 'stone');
     brazier(B, mats, px, top + 4.0, gz, glows, false);
     wallTorch(B, mats, px, top + 2.5, gz + 0.6 + 0.15, 0, glows);
   }
@@ -1710,9 +1728,9 @@ function stall(group, B, mats, s, glows) {
   // lantern hanging from the front rail
   { const [lx, lz] = L(1.45, ZF); glows.push({ p: [lx, y + hf - 0.42, lz], s: 1.15 }); B.add(mats.rune, T(cyl(0.09, 0.08, 0.22, 8), [lx, y + hf - 0.42, lz])); B.add(mats.iron, T(new THREE.ConeGeometry(0.15, 0.13, 8), [lx, y + hf - 0.25, lz])); B.add(mats.iron, T(box(0.015, 0.14, 0.015), [lx, y + hf - 0.13, lz])); B.add(mats.iron, T(cyl(0.1, 0.1, 0.02, 8), [lx, y + hf - 0.54, lz])); }
   // collision: counter + back
-  { const [cx, cz] = L(0, 1.0); colAddBox(cx, cz, 3.8, 0.9, face, 0.05); aoBox(cx, cz, 3.8, 0.9, face, 0.35); }
-  for (const sx2 of [-1.8, 1.8]) { const [px, pz] = L(sx2, ZF); colAddCircle(px, pz, 0.15); }
-  { const [bx, bz] = L(0, ZB); colAddBox(bx, bz, 3.8, 0.25, face, 0.05); }
+  { const [cx, cz] = L(0, 1.0); colAddBox(cx, cz, 3.8, 0.9, face, 0.05); bldBox(cx, cz, 3.8, 1.0, face, y + 1.0, y + 1.1, 'wood'); bldBox(cx, cz, 3.6, 0.8, face, y, y + 1.05, 'wood'); aoBox(cx, cz, 3.8, 0.9, face, 0.35); }
+  for (const sx2 of [-1.8, 1.8]) { const [px, pz] = L(sx2, ZF); colAddCircle(px, pz, 0.15); bldBox(px, pz, 0.16, 0.16, face, y, y + hf, 'wood'); const [qx, qz] = L(sx2, ZB); bldBox(qx, qz, 0.16, 0.16, face, y, y + 4.3, 'wood'); }
+  { const [bx, bz] = L(0, ZB); colAddBox(bx, bz, 3.8, 0.25, face, 0.05); if (s.role !== 'forge') bldBox(bx, bz, 3.44, 0.1, face, y, y + 2.4, 'wood'); }
   // props per shop
   if (s.role === 'forge') {
     add(mats.stone, wuv(box(1.6, 1.0, 1.2), 0.5), 1.0, 0.5, -0.5);
@@ -2109,7 +2127,7 @@ function arenaRing(group, B, mats, pieceFn, gateMat, seed) {
   const gz = ARENA.z - R, gy = heightAt(0, gz);
   const seg = colAddSeg(-2.6, gz, 2.6, gz, 0.4);
   const gate = gateObject(4.6, 4.6, gateMat, seg); gate.position.set(0, gy, gz); group.add(gate);
-  for (const s of [-1, 1]) { B.add(mats.stone, wuv(T(box(1.4, 6.5, 1.6), [s * 3.0, gy + 3.25, gz]), 0.5)); colAddCircle(s * 3.0, gz, 0.9); }
+  for (const s of [-1, 1]) { B.add(mats.stone, wuv(T(box(1.4, 6.5, 1.6), [s * 3.0, gy + 3.25, gz]), 0.5)); colAddCircle(s * 3.0, gz, 0.9); bldBox(s * 3.0, gz, 1.4, 1.6, 0, gy - 0.5, gy + 6.5, 'stone'); }
   B.add(mats.stone, wuv(T(box(7.4, 1.4, 1.8), [0, gy + 6.0, gz]), 0.5));
   world.bossArena = { pos: new V3(ARENA.x, heightAt(ARENA.x, ARENA.z), ARENA.z), radius: ARENA.r, gate, entrance: new V3(0, 0, ARENA.z + R) };
   // the passage behind the gate to the next portal: two short walls
