@@ -1929,6 +1929,7 @@ function floorCommon(group, cfg, B, mats) {
   world.portals.push({ pos: new V3(0, ny, nz), radius: 1.1, target: next, label: nname, visual: nv, inscription: nl });
   animated.push({ update(dt) { nv.ring.rotation.y += dt * 0.25; } });
   world.enemySpawns = floorSpawns(cfg.enemies, 100 + f);
+  if (f === 1) for (const i of [3, 8]) world.enemySpawns[i].typeId = 'mossbear';   // [anim] two bear zones, well away from the arrival point
 }
 // arena ring: builds wall pieces (via pieceFn) around the arena with a south opening and a north gate
 function arenaRing(group, B, mats, pieceFn, gateMat, seed) {

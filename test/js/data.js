@@ -178,6 +178,7 @@ export const ENEMIES = {
   mossling:    { name: 'Mossling',    floor: 1, level: 2,  hp: 38,   dmg: 6,   xp: 14,  money: 4,   speed: 2.0, reach: 1.3, windup: 0.75, aggro: 9,  model: 'mossling', blockable: true },
   bramblehog:  { name: 'Bramblehog',  floor: 1, level: 4,  hp: 70,   dmg: 10,  xp: 26,  money: 7,   speed: 3.2, reach: 1.5, windup: 0.9,  aggro: 10, model: 'bramblehog', charge: true },
   thornwolf:   { name: 'Thornwolf',   floor: 1, level: 7,  hp: 105,  dmg: 14,  xp: 44,  money: 11,  speed: 4.0, reach: 1.5, windup: 0.6,  aggro: 13, model: 'thornwolf' },
+  mossbear:    { name: 'Mossback Bear', floor: 1, level: 9, hp: 170,  dmg: 17,  xp: 80,  money: 20,  speed: 3.4, reach: 1.9, windup: 0.95, aggro: 11, model: 'mossbear', animal: 'bear' },   // [anim]
   ashcrawler:  { name: 'Ashcrawler',  floor: 2, level: 12, hp: 260,  dmg: 24,  xp: 95,  money: 22,  speed: 2.6, reach: 1.5, windup: 0.8,  aggro: 10, model: 'ashcrawler' },
   cinderimp:   { name: 'Cinder Imp',  floor: 2, level: 14, hp: 210,  dmg: 28,  xp: 115, money: 26,  speed: 3.6, reach: 1.4, windup: 0.6,  aggro: 12, model: 'cinderimp', blockable: true },
   slagbrute:   { name: 'Slag Brute',  floor: 2, level: 17, hp: 520,  dmg: 42,  xp: 170, money: 38,  speed: 2.0, reach: 2.0, windup: 1.1,  aggro: 10, model: 'slagbrute', blockable: true },
@@ -209,7 +210,7 @@ for (const k in ENEMIES) ENEMIES[k].id = k;
 export const BOSSES = Object.keys(ENEMIES).filter((k) => ENEMIES[k].boss);
 
 export const FLOORS = [
-  { id: 'floor1', n: 1, name: 'Mossfall Wilds', levelRange: [1, 10], enemies: ['mossling', 'bramblehog', 'thornwolf'], boss: 'gnarlroot', unlockedBy: null },
+  { id: 'floor1', n: 1, name: 'Mossfall Wilds', levelRange: [1, 10], enemies: ['mossling', 'bramblehog', 'thornwolf', 'mossbear'], boss: 'gnarlroot', unlockedBy: null },
   { id: 'floor2', n: 2, name: 'Cindervale', levelRange: [10, 20], enemies: ['ashcrawler', 'cinderimp', 'slagbrute'], boss: 'vharka', unlockedBy: 'floor1' },
   { id: 'floor3', n: 3, name: 'Rimeholt Peaks', levelRange: [20, 30], enemies: ['frostfang', 'rimesentinel', 'snowhusk'], boss: 'isveld', unlockedBy: 'floor2' },
   { id: 'floor4', n: 4, name: 'Drowned Reach', levelRange: [30, 40], enemies: ['boglurker', 'reedwraith', 'mirefang'], boss: 'oldsallow', unlockedBy: 'floor3' },        // [u4]
