@@ -1,9 +1,9 @@
 // SwordSlash 27 RPG — core engine (Helper 2): renderer/XR, `game` object, module loading, input, main loop, areas + portals.
 import * as THREE from 'three';
 
-const MODULES = ['data', 'textures', 'models', 'world', 'gfx', 'audio',  // [gfx] gfx.js = lighting & shadows
-  'economy', 'ui', 'player', 'combat', 'skills', 'enemies', 'netsync', 'net', 'body'];  // [u3] body.js = first-person body (hands/arms/legs)  [u5] netsync.js = interpolation + lag comp
-const UPDATE_ORDER = ['player', 'combat', 'skills', 'body', 'enemies', 'netsync', 'net', 'world', 'gfx', 'ui', 'audio'];  // [u5] netsync  // [gfx] [u3] body after combat (hands follow the held weapon)
+const MODULES = ['data', 'textures', 'anim', 'models', 'world', 'gfx', 'audio',  // [gfx] gfx.js = lighting & shadows
+  'economy', 'ui', 'player', 'combat', 'skills', 'animals', 'enemies', 'netsync', 'net', 'body', 'life'];  // [anim] animals, life  // [u3] body.js = first-person body (hands/arms/legs)  [u5] netsync.js = interpolation + lag comp
+const UPDATE_ORDER = ['player', 'combat', 'skills', 'body', 'enemies', 'life', 'netsync', 'net', 'world', 'gfx', 'ui', 'audio'];  // [u5] netsync  // [gfx] [u3] body after combat (hands follow the held weapon)
 
 /* ---------------- renderer / scene ---------------- */
 const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });

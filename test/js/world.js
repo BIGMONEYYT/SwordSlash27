@@ -2038,6 +2038,7 @@ function floorCommon(group, cfg, B, mats) {
   world.portals.push({ pos: new V3(0, ny, nz), radius: 1.1, target: next, label: nname, visual: nv, inscription: nl });
   animated.push({ update(dt) { nv.ring.rotation.y += dt * 0.25; } });
   world.enemySpawns = floorSpawns(cfg.enemies, 100 + f);
+  if (f === 1) for (const i of [3, 8]) world.enemySpawns[i].typeId = 'mossbear';   // [anim] two bear zones, well away from the arrival point
 }
 // arena ring: builds wall pieces (via pieceFn) around the arena with a south opening and a north gate
 function arenaRing(group, B, mats, pieceFn, gateMat, seed) {
@@ -2126,7 +2127,7 @@ BUILDERS.floor1 = {
     const fern = fernGeo2(4); areaGeos.push(fern);
     const ferns = scatter(520, 8, (r) => { const x = (r() - 0.5) * 190, z = (r() - 0.5) * 190; if (!inside(x, z) || pathDist(x, z) < 2.8 || Math.hypot(x - ARENA.x, z - ARENA.z) < ARENA.r + 1 || Math.hypot(x, z - PORTAL_NZ) < 5) return null; return { x, y: heightAt(x, z) - 0.03, z, s: 0.7 + r() * 0.8, ry: r() * 6 }; });
     instancedChunks(group, fern, veg, ferns, { cell: 64, maxDist: 55, colorFn: tint }).forEach(m => shadowHint(m, false, true));
-    grassField(group, { count: 5000, tile: 46, fade: 22, tint: '#f0f4dc' });
+    grassField(group, { count: 4000, tile: 46, fade: 22, tint: '#f0f4dc' });   // [budget] animals added on floor 1
     // ---------- ruins: broken walls + columns along the way
     for (const [x, z, rot] of RUINS1) ruin(B, mats, x, z, rot, rng(x * 7 + z));
     // ---------- woodland camp near the entry: fences, crates, a broken cart, torches

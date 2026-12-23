@@ -3,6 +3,8 @@
 import * as THREE from 'three';
 import { tex, labelTexture } from './textures.js';
 
+// [anim] clip system; loaded separately so a missing file can never take the models down with it
+let ANIM = null; import('./anim.js').then(m => { ANIM = m; }).catch(e => console.warn('[models] anim.js not loaded', e));
 let G = null;                         // game (optional)
 const V3 = THREE.Vector3;
 const RARITY_COL = { common: '#c9c9c9', uncommon: '#5fd35f', rare: '#4aa3ff', epic: '#b765ff', legendary: '#ffb52e' };
@@ -1052,13 +1054,31 @@ function makeCreature(typeId, R, P) {
   const mat = mesh.material;
   const pose = P.pose;
   const lookTarget = new V3(); let looking = false;
+  // [anim] premade clips (AnimationMixer) for humanoid / four-legged rigs; `pose` stays as the fallback and for specials without a clip
+  const clipKind = P.noClips ? null : pose === poseHumanoid ? 'human' : pose === poseQuad ? 'quad' : null;
+  let drv = null, byClip = false, lookY = 0; P.wuTime = wu;
+  const shopArms = typeId.startsWith('npc:') && (P.idleArms || P.extra);
+  function tryDriver() {
+    if (drv || !clipKind || !ANIM?.clips?.[clipKind]) return;
+    try { drv = ANIM.makeDriver(clipKind, { bones, legH: rest[0].y, P, typeId, key: P.cacheKey ?? typeId, weaponDir: R.wpn ? new V3().subVectors(R.wpn.tip, R.wpn.base) : null }); } catch (e) { console.warn('[models] clips off for', typeId, e); }
+    if (!drv) { if (ANIM.clips[clipKind]) P.noClips = true; return; }
+    byClip = st.anim === 'idle' || !!drv.setAnim(st.anim); st.blend = 1;
+  }
   const self = {
+    get clips() { return !!drv; }, strike() { drv?.strike(); },
     root, mesh, typeId, height: P.height, radius: P.radius, weapon: wpn, durations: durs, hitTimes, windup: wu, bones: B,
     get anim() { return st.anim; }, get animTime() { return st.t; },
     setAnim(name, t) {
       if (name === st.anim && t == null) return;
       if (name === 'attack' || name === 'attack2') st.atkN++;
       for (let i = 0; i < bones.length; i++) { snap[i].copy(bones[i].quaternion); snapP[i].copy(bones[i].position); }
+      if (drv) {   // [anim] the mixer cross-fades clip -> clip; only clip <-> built-in pose changes blend from the snapshot
+        const was = byClip, how = drv.setAnim(name); byClip = !!how;
+        const carry = name === 'strike' && (st.anim === 'attack' || st.anim === 'attack2'), t0 = st.t;
+        st.anim = name; st.t = carry ? t0 : (t || 0); if (!was || !how || how === 'snap') st.blend = 0;
+        return;
+      }
+      if (name === 'strike') { if (st.anim === 'attack' || st.anim === 'attack2') { st.t = Math.max(st.t, wu); return; } name = 'attack'; }   // [anim] was unknown -> the swing snapped back to idle
       st.anim = name; st.t = t || 0; st.blend = name === 'die' ? 0.3 : 0;
     },
     setMoveSpeed(v) { st.moveSpeed = v; },
@@ -1072,11 +1092,16 @@ function makeCreature(typeId, R, P) {
       const strd = st.anim === 'run' ? (cal.run || P.stride || 1.2) : (cal.walk || P.stride || 1.2);
       st.cycle += dt * (st.moveSpeed > 0 ? Math.max(0.35, st.moveSpeed / strd) : sp);
       for (let i = 0; i < bones.length; i++) { bones[i].rotation.set(0, 0, 0); bones[i].position.copy(rest[i]); }
-      pose(B, st.anim, st.t, P, st);
+      if (!drv) tryDriver();
+      if (drv && byClip) {
+        drv.update(dt, st.moveSpeed, root.rotation.y);
+        if (shopArms && st.anim === 'idle' && st.moveSpeed < 0.1) { for (const n of (P.idleArms ? ['uaL', 'faL', 'uaR', 'faR'] : ['uaR', 'faR'])) B[n].quaternion.identity(); if (P.idleArms) { B.uaL.rotation.z = 0.12; B.uaR.rotation.z = -0.12; P.idleArms(B, st.t); } }
+      } else pose(B, st.anim, st.t, P, st);
       if (P.extra) P.extra(B, st.anim, st.t, P, st);
-      if (looking && B.head && st.anim !== 'die') {   // head yaw toward target (local)
-        root.updateMatrixWorld(true); const l = B.head.parent.worldToLocal(_lv.copy(lookTarget));
-        B.head.rotation.y += clamp(Math.atan2(l.x, l.z), -0.9, 0.9) * 0.8;
+      if (B.head) {   // head yaw toward target (local), eased in and out  [anim]
+        let ty = 0;
+        if (looking && st.anim !== 'die') { root.updateMatrixWorld(true); const l = B.head.parent.worldToLocal(_lv.copy(lookTarget)); ty = clamp(Math.atan2(l.x, l.z), -0.9, 0.9) * 0.8; }
+        lookY += (ty - lookY) * Math.min(1, dt * 6); if (Math.abs(lookY) > 1e-3) B.head.rotation.y += lookY;
       }
       if (st.blend < 1) {
         st.blend = Math.min(1, st.blend + dt / (st.anim === 'hit' ? 0.1 : 0.22)); const k = ease(st.blend);   // [gfx] softer cross-fades
@@ -1090,7 +1115,7 @@ function makeCreature(typeId, R, P) {
       for (const c of caps) { const m = B[c.def.bone].matrixWorld; c.a.copy(c.def.a).applyMatrix4(m); c.b.copy(c.def.b).applyMatrix4(m); }
       return caps;
     },
-    dispose() { if (!mesh.geometry.userData.shared) mesh.geometry.dispose(); mat.dispose(); root.removeFromParent(); },
+    dispose() { drv?.dispose(); mesh.skeleton.dispose(); if (!mesh.geometry.userData.shared) mesh.geometry.dispose(); mat.dispose(); root.removeFromParent(); },
   };
   const cal = calibrateStride(P.cacheKey ?? typeId, root, B, bones, rest, pose, P, st);   // [polish]
   self.update(0);
@@ -1287,7 +1312,7 @@ ENEMY_BUILDERS.cinderimp = () => {
   R.weapon('handR', [0, -0.05, 0.05], [0, -0.05, 0.48]);
   R.cap('chest', [0, -0.1 * S, 0], [0, 0.15 * S, 0], 0.16 * S, 'body'); R.cap('head', [0, 0.05 * S, 0], [0, 0.15 * S, 0], 0.14 * S, 'head');
   return makeCreature('cinderimp', R, Object.assign(P, {
-    pose: poseHumanoid, attack: 'slash', holdR: true, height: 1.15, radius: 0.35, stride: 0.7,
+    pose: poseHumanoid, attack: 'slash', holdR: true, fly: true, height: 1.15, radius: 0.35, stride: 0.7,
     extra(B, a, t) { const f = a === 'die' ? 0 : 1; B.hips.position.y += (0.35 + Math.sin(t * 3.2) * 0.07) * S * f * (a === 'die' ? 0 : 1); const fl = Math.sin(t * 14); B.wingL.rotation.y = (0.4 + fl * 0.6) * f; B.wingR.rotation.y = -(0.4 + fl * 0.6) * f; B.wingL.rotation.z = fl * 0.2 * f; B.wingR.rotation.z = -fl * 0.2 * f; if (a !== 'die') { B.thL.rotation.x += -0.3; B.thR.rotation.x += -0.1; B.shL.rotation.x += 0.6; B.shR.rotation.x += 0.4; } B.tail.rotation.y = Math.sin(t * 2) * 0.4; },
   }));
 };
@@ -1496,10 +1521,10 @@ ENEMY_BUILDERS.isveld = () => {
   R.cap('chest', [0, -0.15 * S, 0], [0, 0.18 * S, 0], 0.17 * S, 'body'); R.cap('head', [0, 0.04 * S, 0], [0, 0.16 * S, 0], 0.11 * S, 'head');
   R.cap('skirt', [0, -0.05 * S, 0], [0, -0.7 * S, 0], 0.28 * S, 'body');
   return makeCreature('isveld', R, Object.assign(P, {
-    pose: poseHumanoid, attack: 'slash', attack2: 'thrust', holdR: true, height: 2.95, radius: 0.6, stride: 1.0, walkCycle: 0.9, runCycle: 1.5, armSwing: 0.3,
+    pose: poseHumanoid, attack: 'slash', attack2: 'thrust', holdR: true, idleClip: 'idle', gown: true, height: 2.95, radius: 0.6, stride: 1.0, walkCycle: 0.9, runCycle: 1.5, armSwing: 0.3,
     durs: { shards: 1.2, blink: 0.6, spikes: 1.5, summon: 1.5 },
     extra(B, a, t) { if (a === 'walk' || a === 'run') { const k = a === 'run' ? 0.42 : 0.62; B.thL.rotation.x *= k; B.thR.rotation.x *= k; B.shL.rotation.x *= k; B.shR.rotation.x *= k; }   // [polish] legs stay inside the gown (they poked through when running)
-      B.skirt.rotation.x = -B.hips.rotation.x * 0.7 - (B.thL.rotation.x + B.thR.rotation.x) * 0.25; B.cape.rotation.x = 0.12 + Math.sin(t * 1.7) * 0.04 + (a === 'run' ? 0.5 : a === 'walk' ? 0.2 : 0); B.cape2.rotation.x = 0.1 + Math.sin(t * 1.7 - 0.6) * 0.06; if (a !== 'die') B.hips.position.y += Math.sin(t * 1.4) * 0.015; },
+      B.skirt.rotation.x = a === 'die' ? 0.2 : -B.hips.rotation.x * 0.7 - (B.thL.rotation.x + B.thR.rotation.x) * 0.25; B.cape.rotation.x = 0.12 + Math.sin(t * 1.7) * 0.04 + (a === 'run' ? 0.5 : a === 'walk' ? 0.2 : 0); B.cape2.rotation.x = 0.1 + Math.sin(t * 1.7 - 0.6) * 0.06; if (a !== 'die') B.hips.position.y += Math.sin(t * 1.4) * 0.015; },
   }));
 };
 
@@ -1559,8 +1584,8 @@ ENEMY_BUILDERS.reedwraith = () => {
   R.add('handR', X(box(0.06, 0.06, 0.08), [0, -0.04, 0.88]), c.glow, { glow: 1.6 });
   R.weapon('handR', [0, -0.04, 0.2], [0, -0.6, 0.9]);
   R.cap('chest', [0, -0.15 * S, 0], [0, 0.2 * S, 0], 0.16 * S, 'body'); R.cap('head', [0, 0.05 * S, 0], [0, 0.16 * S, 0], 0.12 * S, 'head'); R.cap('robe', [0, -0.1 * S, 0], [0, -0.8 * S, 0], 0.26 * S, 'body');
-  return makeCreature('reedwraith', R, Object.assign(P, { pose: poseHumanoid, attack: 'slash', attack2: 'thrust', holdR: true, height: 2.3, radius: 0.45, stride: 1.0, walkCycle: 0.9, runCycle: 1.4, armSwing: 0.2,
-    extra(B, a, t) { if (a !== 'die') { B.hips.position.y += (0.12 + Math.sin(t * 1.8) * 0.05) * S; B.thL.rotation.x *= 0.3; B.thR.rotation.x *= 0.3; } B.robe.rotation.x = -B.hips.rotation.x * 0.6 + (a === 'run' ? 0.35 : a === 'walk' ? 0.15 : 0) + Math.sin(t * 2.3) * 0.04; B.robe.rotation.z = Math.sin(t * 1.7) * 0.05; } }));
+  return makeCreature('reedwraith', R, Object.assign(P, { pose: poseHumanoid, attack: 'slash', attack2: 'thrust', holdR: true, idleClip: 'idle', gown: true, height: 2.3, radius: 0.45, stride: 1.0, walkCycle: 0.9, runCycle: 1.4, armSwing: 0.2,
+    extra(B, a, t) { if (a !== 'die') { B.hips.position.y += (0.12 + Math.sin(t * 1.8) * 0.05) * S; B.thL.rotation.x *= 0.3; B.thR.rotation.x *= 0.3; } B.robe.rotation.x = a === 'die' ? 0.15 : -B.hips.rotation.x * 0.6 + (a === 'run' ? 0.35 : a === 'walk' ? 0.15 : 0) + Math.sin(t * 2.3) * 0.04; B.robe.rotation.z = Math.sin(t * 1.7) * 0.05; } }));
 };
 ENEMY_BUILDERS.mirefang = () => {
   const R = new Rig(), S = 1, c = { hide: '#2e3424', hide2: '#454a30', belly: '#8a8460', dark: '#141610', eye: '#ffd24a', tooth: '#e8e0c4', scute: '#22271a' };
@@ -1590,7 +1615,7 @@ ENEMY_BUILDERS.mirefang = () => {
   R.add('tail2', seg([0, 0, 0], [0, -0.02, -0.85], 0.11, 0.02, 9), c.hide2);
   for (let k = 0; k < 8; k++) R.add(k < 4 ? 'tail1' : 'tail2', X(box(0.03, 0.08, 0.1), [0, (k < 4 ? 0.17 : 0.1) - (k % 4) * 0.015, -(k % 4) * 0.2 - 0.1]), c.scute);
   R.cap('pelvis', [0, 0.05, -0.2], [0, 0.05, 0.8], 0.3, 'body'); R.cap('chest', [0, 0, -0.2], [0, 0, 0.2], 0.3, 'body'); R.cap('head', [0, 0, 0], [0, 0, 0.6], 0.13, 'head');
-  return makeCreature('mirefang', R, { pose: poseQuad, attack: 'charge', height: 0.7, radius: 0.75, map: 'scale', stride: 1.0, walkCycle: 1.2, runCycle: 2.4, tailUp: -0.05, S, lieH: 0.2,
+  return makeCreature('mirefang', R, { pose: poseQuad, attack: 'charge', height: 0.7, radius: 0.75, map: 'scale', stride: 1.0, walkCycle: 1.2, runCycle: 2.4, tailUp: -0.05, S, lieH: 0.36,
     extra(B, a, t) { B.tail1.rotation.y += Math.sin(t * 2.2) * 0.15; B.tail2.rotation.y += Math.sin(t * 2.2 - 0.9) * 0.2; } });
 };
 // ---------------- [u4] FLOOR 5: Stormspire Bastion ----------------
@@ -1621,7 +1646,7 @@ ENEMY_BUILDERS.galeharpy = () => {
   }
   for (let k = 0; k < 5; k++) R.add('tail', X(ell(0.035 * S, 0.012 * S, 0.22 * S), [(k - 2) * 0.04 * S, -0.05 * S, -0.18 * S], [0.4, (k - 2) * 0.2, 0]), k % 2 ? c.feather : c.crest);
   R.cap('chest', [0, -0.1 * S, 0], [0, 0.16 * S, 0], 0.17 * S, 'body'); R.cap('head', [0, 0.05 * S, 0], [0, 0.15 * S, 0.05 * S], 0.12 * S, 'head');
-  return makeCreature('galeharpy', R, Object.assign(P, { pose: poseHumanoid, attack: 'claw', height: 1.6, radius: 0.45, stride: 0.8,
+  return makeCreature('galeharpy', R, Object.assign(P, { pose: poseHumanoid, attack: 'claw', fly: true, height: 1.6, radius: 0.45, stride: 0.8,
     extra(B, a, t) { const f = a === 'die' ? 0 : 1; B.hips.position.y += (0.55 + Math.sin(t * 3.0) * 0.1) * S * f; const fl = Math.sin(t * 9); B.wingL.rotation.z = (0.2 + fl * 0.5) * f; B.wingR.rotation.z = -(0.2 + fl * 0.5) * f; B.wingL.rotation.y = 0.3 * f; B.wingR.rotation.y = -0.3 * f; if (f) { B.thL.rotation.x += -0.5; B.thR.rotation.x += -0.4; B.shL.rotation.x += 0.9; B.shR.rotation.x += 0.8; } B.tail.rotation.x = 0.3 + Math.sin(t * 3) * 0.1; },
   }));
 };
@@ -1721,7 +1746,7 @@ ENEMY_BUILDERS.oldsallow = () => {
   R.add('handL', X(cyl(0.05 * S, 0.06 * S, 0.12 * S, 6), [0, -0.38 * S, 0]), c.dark, { rough: 0.5, metal: 0.7 });
   R.add('handL', ball([0, -0.38 * S, 0], 0.04 * S), c.glow, { glow: 4 });
   R.cap('chest', [0, -0.3 * S, 0], [0, 0.25 * S, 0], 0.33 * S, 'body'); R.cap('head', [0, 0.02 * S, 0.02 * S], [0, 0.2 * S, 0.03 * S], 0.16 * S, 'head'); R.cap('robe', [0, -0.05 * S, 0], [0, -0.55 * S, 0], 0.3 * S, 'body');
-  return makeCreature('oldsallow', R, Object.assign(P, { pose: poseHumanoid, attack: 'overhead', attack2: 'slam', holdR: true, height: 4.6, radius: 1.5, stride: 1.5, walkCycle: 0.55, runCycle: 0.9, armSwing: 0.5, durs: { slam: 1.8, spikes: 1.6, summon: 1.6 }, lieH: 0.3,
+  return makeCreature('oldsallow', R, Object.assign(P, { pose: poseHumanoid, attack: 'overhead', attack2: 'slam', holdR: true, idleClip: 'idle', gown: true, height: 4.6, radius: 1.5, stride: 1.5, walkCycle: 0.55, runCycle: 0.9, armSwing: 0.5, durs: { slam: 1.8, spikes: 1.6, summon: 1.6 }, lieH: 0.3,
     extra(B, a, t) { if (a === 'walk' || a === 'run') { const k = a === 'run' ? 0.5 : 0.7; B.thL.rotation.x *= k; B.thR.rotation.x *= k; B.shL.rotation.x *= k; B.shR.rotation.x *= k; }   // [polish] legs stay inside the robe
       if (a !== 'die') { B.spine.rotation.x += 0.18; B.neck.rotation.x -= 0.2; } B.robe.rotation.x = -B.hips.rotation.x * 0.6 - (B.thL.rotation.x + B.thR.rotation.x) * 0.3; B.bell.rotation.x = Math.sin(t * 1.3) * 0.08 + (a === 'slam' || a === 'spikes' ? Math.sin(t * 9) * 0.25 : 0); B.bell.rotation.z = Math.sin(t * 0.9) * 0.06; } }));
 };
@@ -1796,8 +1821,8 @@ const NPC_LOOKS = {
   forge: { name: 'Brannoc', skin: '#d89a78', hair: '#8a3a1a', top: '#4a3a30', top2: '#2a2220', legs: '#3a2a20', S: 1.1, beard: 'full', apron: '#3a2a1e', bald: true, burly: true },
   barter: { name: 'Barter', skin: '#d8a888', hair: '#5a4a3a', top: '#5a4a6a', top2: '#c8b890', legs: '#3a3030', S: 1 },
 };
-export function buildNPC(role) {
-  const L = NPC_LOOKS[role] || NPC_LOOKS.barter, R = new Rig();
+export function buildNPC(role, look = null) {   // [anim] look: buildPerson's own clothes / hair
+  const L = look || NPC_LOOKS[role] || NPC_LOOKS.barter, R = new Rig();
   R.surfs({ [L.skin]: 'skin', [L.hair]: 'hair', [L.top]: 'cloth', [L.legs]: 'cloth', [L.top2]: L.mail ? 'mail' : 'cloth', [L.apron]: 'leather', '#2a1e16': 'leather', '#c83a2a': 'cloth', '#5a3a20': 'wood', '#7a3a2a': 'skin' }, 'cloth'); R.aoReach = 0.04;
   const P = { S: L.S, hipH: 0.95, torso: 0.24, shoulder: L.burly ? 0.23 : 0.19, arm: 0.29, fore: 0.26, legW: 0.1 };
   const H = humanoid(R, P), S = H.S;
@@ -1825,7 +1850,20 @@ export function buildNPC(role) {
   if (L.hat === 'cap') { R.add('head', X(cyl(0.1 * S, 0.11 * S, 0.06 * S, 14), [0, 0.2 * S, -0.005 * S]), L.top); R.add('head', X(ell(0.12 * S, 0.012 * S, 0.12 * S), [0, 0.175 * S, 0.02 * S]), L.top); R.add('head', spike([0.06 * S, 0.22 * S, -0.04 * S], [-0.6, 0, -0.5], 0.008 * S, 0.12 * S, 4), L.top2); }
   // a prop in hand
   if (role === 'forge') { R.add('handR', seg([0, -0.04 * S, 0], [0, -0.04 * S, 0.32], 0.016, 0.016, 6), '#5a3a20'); R.add('handR', X(box(0.06, 0.06, 0.12), [0, -0.04 * S, 0.34], [0, PI / 2, 0]), '#3a3a3e', { metal: 1, rough: 0.4 }); }
-  const npc = makeCreature('npc:' + role, R, Object.assign(P, { pose: poseHumanoid, holdR: role === 'forge', height: 1.75 * S, radius: 0.35,
+  if (L.sword) {   // [anim] training sword: blade along the hand's +Z (same convention as the enemies)
+    const hy = -0.05 * S;
+    R.add('handR', seg([0, hy, -0.08], [0, hy, 0.07], 0.016, 0.016, 7), '#5a3a20');
+    R.add('handR', X(box(0.17, 0.03, 0.03), [0, hy, 0.08]), '#6a6a70', { metal: 0.9, rough: 0.4 });
+    R.add('handR', X(box(0.012, 0.045, 0.74), [0, hy, 0.46]), '#b8bcc4', { metal: 0.9, rough: 0.35 });
+    R.add('handR', spike([0, hy, 0.83], [PI / 2, 0, 0], 0.024, 0.08, 4), '#b8bcc4', { metal: 0.9, rough: 0.35 });
+    R.weapon('handR', [0, hy, 0.08], [0, hy, 0.9]);
+  }
+  if (L.shield) {   // [anim] round shield strapped to the left forearm
+    R.add('faL', X(cyl(0.24 * S, 0.24 * S, 0.03, 18), [0.075 * S, -0.16 * S, 0], [0, 0, PI / 2]), L.shield, { surf: 'wood' });
+    R.add('faL', X(new THREE.TorusGeometry(0.24 * S, 0.018, 6, 20), [0.08 * S, -0.16 * S, 0], [0, PI / 2, 0]), '#8a8a90', { metal: 0.9, rough: 0.45 });
+    R.add('faL', ball([0.1 * S, -0.16 * S, 0], 0.055 * S, 0.6, 1, 1), '#8a8a90', { metal: 0.9, rough: 0.4 });
+  }
+  const npc = makeCreature('npc:' + role, R, Object.assign(P, { pose: poseHumanoid, holdR: role === 'forge' || !!L.sword, attack: 'overhead', attack2: 'slash', dieClip: L.sword ? 'die' : null, holdL: !!L.shield, height: 1.75 * S, radius: 0.35,
     idleArms: role === 'beginnerShop' ? (B, t) => { B.uaL.rotation.x = -0.35; B.faL.rotation.x = -1.2; B.uaR.rotation.x = -0.35; B.faR.rotation.x = -1.25; B.uaL.rotation.z = 0.35; B.uaR.rotation.z = -0.35; } :
       role === 'armorShop' ? (B, t) => { B.uaL.rotation.x = -0.2; B.uaL.rotation.z = 0.5; B.faL.rotation.x = -1.9; B.uaR.rotation.x = -0.2; B.uaR.rotation.z = -0.5; B.faR.rotation.x = -1.9; } :
         role === 'weaponShop' ? (B, t) => { const g = Math.max(0, Math.sin(t * 0.7)) ** 4; B.uaR.rotation.x = -0.9 * g - 0.1; B.faR.rotation.x = -0.9 * g - 0.2; B.uaR.rotation.z = -0.3 * g - 0.1; } : null,
@@ -1833,6 +1871,9 @@ export function buildNPC(role) {
   npc.name = L.name;
   return npc;
 }
+
+/** [anim] townsfolk / guards: buildPerson({id, skin, hair, top, top2, legs, S, bun, braid, beard, hat, coat, apron, mail, sword, shield}) (geometry cached per id) */
+export function buildPerson(look) { return buildNPC('person:' + look.id, look); }
 
 // =====================================================================================
 // PLAYER AVATARS (remote players) + first-person armour hands
@@ -2462,10 +2503,11 @@ function mergeVertices(g) {   // tiny indexer (de-duplicate identical position+n
 // module API
 // =====================================================================================
 export { mergeParts };
-export const api = { buildWeapon, buildEnemy, buildBoss, buildNPC, buildAvatar, buildArmorHands, armorLook, buildPlayerBody, PLAYER_HAND, PLAYER_DIMS, weaponLodParts };   // [u5] weaponLodParts   // [u3] buildPlayerBody
+export const api = { buildWeapon, buildEnemy, buildBoss, buildNPC, buildPerson, buildAvatar, buildArmorHands, armorLook, buildPlayerBody, PLAYER_HAND, PLAYER_DIMS, weaponLodParts };   // [u5] weaponLodParts   // [u3] buildPlayerBody
 export function init(game) {
   G = game || null;
   if (G) G.models = api;
   return api;
 }
 export default api;
+export { creatureMat };   // [anim] animals.js dresses premade animals in the same fur shader

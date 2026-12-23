@@ -192,8 +192,10 @@ function buildModel(def) {
   let m = null;
   try {
     const M = game.models;
-    if (def.boss && M?.buildBoss) m = M.buildBoss(def.id);
-    else if (M?.buildEnemy) m = M.buildEnemy(def.id);
+    if (def.animal && game.animals?.buildAnimal) { try { m = game.animals.buildAnimal(def.animal); } catch (e) { m = null; } }   // [anim] premade animal body
+    if (m?.root) { /* done */ }
+    else if (def.boss && M?.buildBoss) m = M.buildBoss(def.id);
+    else if (M?.buildEnemy) m = M.buildEnemy(def.animal ? 'thornwolf' : def.id);
   } catch (e) { console.warn('[enemies] model build failed for', def.id, e); m = null; }
   if (!m || !m.root) m = fallbackModel(def);
   if (!m.height) m.height = 1.6; if (!m.radius) m.radius = def.radius || 0.45;
@@ -314,7 +316,7 @@ function damage(id, amount, opts = {}) {
   // Rime Sentinels (and blockable bosses when idle) sometimes guard a hit
   if (local && e.def.blocks && !e.isBoss && (e.state === 'chase' || e.state === 'recover' || e.state === 'idle') && Math.random() < e.def.blocks && opts.part !== 'head') {
     const p = opts.pos || e.pos; game.combat?.sparks?.(p, 16, 0xbfe8ff, 3); game.audio?.play?.('block', { pos: p });
-    game.emit('enemyBlocked', { id }); setAnim(e, 'block'); e.state = 'recover'; e.t = 0.35; return 0;
+    game.emit('enemyBlocked', { id }); e.hitAnimT = 0; if (e.anim === 'block') e.anim = ''; setAnim(e, 'block'); e.state = 'recover'; e.t = 0.42; return 0;   // [anim] guard pose held until the recover ends
   }
   e.hp -= amount; e.lastHitT = game.time; e.barT = 5;
   if (local) e.contrib += amount;
@@ -324,7 +326,7 @@ function damage(id, amount, opts = {}) {
   if (e.hp <= 0) { if (isHost() || opts.from === 'net') kill(e); else { e.hp = 1; } return amount; }
   // flinch: big hits stagger normal enemies (not during a strike)
   if (!e.isBoss && amount >= e.maxHp * 0.12 && e.state !== 'strike') stagger(e, 0.45);
-  else if (!e.isBoss && e.state !== 'windup' && e.state !== 'strike') { setAnim(e, 'hit'); e.hitAnimT = 0.25; }
+  else if (!e.isBoss && e.state !== 'windup' && e.state !== 'strike' && e.state !== 'dodge') { setAnim(e, 'hit'); e.hitAnimT = 0.25; }
   else if (e.isBoss) bossReact(e, amount);   // [u6] bosses visibly react to EVERY sword hit
   e.flinchT = 0.28;   // [u6] recoil tilt + bar flash (visual only, never touches attack state)
   return amount;
@@ -546,8 +548,30 @@ function updateBreath(e, dt) {
   }
 }
 
+/* [anim] dodging: when my blade comes in fast and close, nimble normal enemies sometimes sidestep or hop back. Rolled once per swing,
+   at most every 3+ s per enemy, never out of an attack; still hittable while moving. Host-side; peers see it through state/anim/pos. */
+const DODGE = { mossling: 0.3, thornwolf: 0.32, cinderimp: 0.4, frostfang: 0.35, rimesentinel: 0.18, boglurker: 0.15, reedwraith: 0.4, galeharpy: 0.4, stormknight: 0.22 };
+const DODGE_T = 0.45, DODGE_D = 1.3;
+let swingId = 0, swinging = false;
+const QUADS = { thornwolf: 0.5, bramblehog: 0.45, frostfang: 0.6, mossbear: 0.7, mirefang: 0.6 };   // half body length (m)
+function trackSwing() { const v = game.combat?.speed || 0; if (!swinging && v > 3.4) { swinging = true; swingId++; } else if (swinging && v < 1.6) swinging = false; }
+function tryDodge(e) {
+  const ch = DODGE[e.typeId]; if (!ch || !swinging || e.state !== 'chase' || e.isBoss || game.time < (e.dodgeNext || 0) || e.swingSeen === swingId) return false;
+  const C = game.combat, dx = C.tip.x - e.pos.x, dz = C.tip.z - e.pos.z; if (!C.weapon || Math.hypot(dx, dz) > e.radius + 1.3) return false;
+  e.swingSeen = swingId; if (Math.random() > ch) return false;
+  // away from the side the blade comes from; back when it comes straight on
+  const h = game.input.head.pos; faceTo(e, h.x, h.z, 1, 99);
+  const side = dx * Math.cos(e.yaw) - dz * Math.sin(e.yaw);   // blade on my left (+X) / right
+  const dir = Math.abs(side) < 0.25 || Math.random() < 0.3 ? 'b' : side > 0 ? 'r' : 'l';
+  const a = e.yaw + (dir === 'l' ? Math.PI / 2 : dir === 'r' ? -Math.PI / 2 : Math.PI);
+  e.dodgeX = Math.sin(a); e.dodgeZ = Math.cos(a); e.state = 'dodge'; e.t = DODGE_T; e.dodgeNext = game.time + 3 + Math.random() * 2.5; e.hitAnimT = 0; setAnim(e, 'dodge_' + dir);
+  game.audio?.play?.('whoosh', { pos: e.pos, vol: 0.25, pitch: 1.3 });
+  return true;
+}
+
 function updateEnemy(e, dt) {
   const def = e.def; e.t -= dt; e.cool -= dt;
+  tryDodge(e);
   if (e.hitAnimT > 0) { e.hitAnimT -= dt; if (e.hitAnimT <= 0 && e.state === 'chase') setAnim(e, 'walk'); else if (e.hitAnimT <= 0 && e.state === 'recover') setAnim(e, 'idle'); }   // [u6] recover
   const spd = def.speed * (e.phase >= 2 ? 1.25 : 1);
   switch (e.state) {
@@ -607,7 +631,7 @@ function updateEnemy(e, dt) {
           e.pattern = 'melee'; e.state = 'windup'; e.t = 0.45; setAnim(e, 'attack'); break;
         }
         if (e.pattern === 'breath') { e.state = 'active'; e.t = e.phase >= 2 ? 2.2 : 1.5; e.tick = 0; game.audio?.play?.('roar', { pos: e.pos, pitch: 1.3, vol: 0.6 }); break; }
-        e.state = 'strike'; e.t = 0.22; setAnim(e, e.pattern === 'melee' ? 'strike' : e.anim);
+        e.state = 'strike'; e.t = 0.22; setAnim(e, e.pattern === 'melee' ? 'strike' : e.anim); e.model.strike?.();   // [anim] release the swing
         if (def.charge && e.target) { const tp = e.target.pos; const d = Math.hypot(tp.x - e.pos.x, tp.z - e.pos.z); if (d > 0.5) moveTo(e, tp.x, tp.z, Math.min(1.4, d - 0.6) / 0.016, 0.016); }
       }
       break;
@@ -620,6 +644,12 @@ function updateEnemy(e, dt) {
     case 'strike': {
       if (!e.struck && e.t < 0.16) { e.struck = true; resolveStrike(e); }
       if (e.state === 'strike' && e.t <= 0) { const rest = def.atkRest ?? 1; e.state = 'recover'; e.t = (e.isBoss ? 0.7 : 0.55 + Math.random() * 0.3) * rest; e.cool = ((e.isBoss ? 0.6 : 0.9) + Math.random() * 0.8) * rest; setAnim(e, 'idle'); }   // [u6] atkRest (Vharka attacks a bit more often)
+      break;
+    }
+    case 'dodge': {   // [anim]
+      const k = 1 - Math.max(0, e.t) / DODGE_T, v = DODGE_D / DODGE_T * (1.5 - k) * dt;
+      e.pos.x += e.dodgeX * v; e.pos.z += e.dodgeZ * v;   // (update() pushes it out of walls)
+      if (e.t <= 0) { e.state = 'chase'; e.cool = Math.max(e.cool, 0.25); setAnim(e, 'idle'); }
       break;
     }
     case 'recover': case 'stagger': {
@@ -669,7 +699,7 @@ function apply(snap) {
           if (e.isBoss) { game.emit('bossDefeated', { floor: e.def.floor, typeId: e.typeId }); openGate(false); }
         }
       }
-      e.state = s.s;
+      e.state = s.s; if (s.s === 'strike') e.model.strike?.();   // [anim]
     }
     if (s.a && s.a !== e.anim && !held && !(e.finT > 0)) setAnim(e, s.a);   // [u6] finisher reaction plays locally
   }
@@ -682,6 +712,7 @@ function update(dt) {
   updateFx(sdt);
   if (gateAnim) { gateAnim.t += dt; gateAnim.g.position.y = gateAnim.y0 - Math.min(1, gateAnim.t / 2.5) * 6; if (gateAnim.t > 2.6) { gateAnim.g.visible = false; gateAnim = null; } }
   if (!floorN) return;
+  trackSwing();   // [anim]
   const host = isHost();
   if (host) {
     spawnT -= dt; if (spawnT <= 0) { spawnT = 1.5; fillZones(false); }
@@ -709,6 +740,11 @@ function update(dt) {
     }
     e.root.rotation.y = e.yaw;
     if (e.finT > 0 || e.finLean) finReact(e, dt);   // [u6]
+    if (QUADS[e.typeId] && !e.dead) {   // [anim] four-legged: tilt with the ground so every foot stands on it
+      const L = QUADS[e.typeId], sn = Math.sin(e.yaw), cs = Math.cos(e.yaw), k = 1 - Math.exp(-dt * 9);
+      const px = -Math.atan2(groundAt(e.pos.x + sn * L, e.pos.z + cs * L) - groundAt(e.pos.x - sn * L, e.pos.z - cs * L), 2 * L);
+      e.root.rotation.order = 'YXZ'; e.root.rotation.x += (THREE.MathUtils.clamp(px, -0.6, 0.6) - e.root.rotation.x) * k;
+    }
     // tell the model how fast it really moves so the feet don't slide
     if (!e._lastPos) e._lastPos = e.pos.clone();
     const mv = Math.hypot(e.pos.x - e._lastPos.x, e.pos.z - e._lastPos.z) / Math.max(dt, 1e-3); e._lastPos.copy(e.pos);
