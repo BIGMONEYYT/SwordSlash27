@@ -376,7 +376,7 @@ function noGrassK(x, z) {
   if (!world.cfg?.floor) return 1;
   return smooth(3.4, 6.2, Math.hypot(x, z - 86.6)) * smooth(3.4, 5.4, Math.hypot(x, z - PORTAL_NZ - 1.2));   // [final] + the engraved floor name in front of it   // exit pad sits in its arch against the cliff: wider clear zone
 }
-function buildTerrain({ size = 200, res = 128, cx = 0, cz = 0, heightFn, splatFn, layers, macro = 'macro', emissive = null, tint = '#ffffff', tints = null, grassFn = null, nStr = 1.0 }) {
+function buildTerrain({ size = 200, res = 128, cx = 0, cz = 0, heightFn, splatFn, layers, macro = 'macro', emissive = null, tint = '#ffffff', tints = null, grassFn = null, nStr = 1.0, murk = null }) {
   TER.size = size; TER.res = res; TER.x0 = cx - size / 2; TER.z0 = cz - size / 2;
   const W = res + 1, H = new Float32Array(W * W);
   const step = size / res;
@@ -405,7 +405,7 @@ function buildTerrain({ size = 200, res = 128, cx = 0, cz = 0, heightFn, splatFn
   g.setAttribute('splat', new THREE.BufferAttribute(spl, 4));
   g.setAttribute('ao', new THREE.BufferAttribute(ao, 1));
   g.setIndex(idx); g.computeVertexNormals(); g.computeBoundingSphere();
-  const mat = terrainMaterial(layers, macro, emissive, tint, tints, nStr);
+  const mat = terrainMaterial(layers, macro, emissive, tint, tints, nStr, murk);
   const mesh = new THREE.Mesh(g, mat); mesh.matrixAutoUpdate = false; mesh.name = 'terrain';
   shadowHint(mesh, false, true);   // terrain only RECEIVES
   const dt = new THREE.DataTexture(hd, W, W, THREE.RGBAFormat, THREE.FloatType);
@@ -418,7 +418,7 @@ function buildTerrain({ size = 200, res = 128, cx = 0, cz = 0, heightFn, splatFn
 }
 const TIME = { value: 0 };
 // splat terrain: 4 height-blended layers (colour + normal maps), triplanar cliffs, macro variation, baked cavity/contact AO.
-function terrainMaterial(layers, macro, emissive, tint, tints, nStr = 1) {
+function terrainMaterial(layers, macro, emissive, tint, tints, nStr = 1, murk = null) {   // murk: { y, color } ground below y lies under murky water: one flat colour, no texture reads or lighting (it can hardly be seen)
   // [tex] Helper 2 texture pass: height-based (sharp) layer blend instead of averaging, full triplanar on slopes for EVERY layer
   // (no stretched smears on cliffs/banks), anti-tiling second sample (rotated, rescaled, picked by a sharp luminance-biased mask),
   // gentler macro/AO so they no longer smother detail, correct tangent frames for top + side projections.
@@ -433,6 +433,7 @@ function terrainMaterial(layers, macro, emissive, tint, tints, nStr = 1) {
     tints: { value: (tints || ['#fff', '#fff', '#fff', '#fff']).map(c => Array.isArray(c) ? new THREE.Color(c[0]).multiplyScalar(c[1]) : new THREE.Color(c)) },   // [final] [colour, gain]
     tM: { value: tex(macro) }, tE: { value: emissive ? tex(emissive.map) : tex(macro) }, eCol: { value: new THREE.Color(emissive ? emissive.color : '#000') }, time: TIME,
   };
+  if (murk) { U.murkY = { value: murk.y }; U.murkC = { value: new THREE.Color(murk.color) }; }
   m.onBeforeCompile = (sh) => {
     Object.assign(sh.uniforms, U);
     sh.vertexShader = sh.vertexShader.replace('#include <common>', '#include <common>\nattribute vec4 splat; attribute float ao; varying vec4 vSplat; varying vec3 vWP; varying vec3 vWN; varying float vAO;')
@@ -508,12 +509,18 @@ diffuseColor.rgb *= tc * mix(1.0, vAO, 0.75);`)
   normal = normalize((viewMatrix * vec4(normalize(GN + o * nStr), 0.0)).xyz);
 }`)
       .replace('#include <emissivemap_fragment>', emissiveFrag());
+    if (murk) sh.fragmentShader = sh.fragmentShader.replace('#include <clipping_planes_fragment>', `
+if (vWP.y < murkY) { gl_FragColor = vec4(murkC, 1.0);
+#include <tonemapping_fragment>
+#include <colorspace_fragment>
+#include <fog_fragment>
+return; }`).replace('#include <common>', '#include <common>\nuniform float murkY; uniform vec3 murkC;');
     function emissiveFrag() {
       if (!emissive) return '';   // [final]
       return `{ float e = texture2D(tE, P*sc.w).r; totalEmissiveRadiance += eCol * e * w.w * (0.75 + 0.25*sin(time*1.7 + vWP.x*0.21 + vWP.z*0.17)); }`;
     }
   };
-  m.customProgramCacheKey = () => 'terrain5' + (fast ? 'f' : 'h') + (emissive ? 'e' : '');
+  m.customProgramCacheKey = () => 'terrain5' + (fast ? 'f' : 'h') + (emissive ? 'e' : '') + (murk ? 'w' : '');
   return m;
 }
 // ------------------------------------------------------------------ sky, env, fog, lights, particles
@@ -1091,7 +1098,7 @@ function vegMaterial({ tint = '#ffffff', amp = 1 } = {}) {
 }
 // GPU grass field: ONE draw call. Instances live in a tile that wraps around the camera (shader modulo);
 // height + density come from the terrain data texture, so grass sits on the ground and avoids paths/cobbles.
-function grassField(group, { count = 7000, tile = 44, fade = 20, tint = '#ffffff', h = 0.55, w = 0.75, seed = 7 } = {}) {
+function grassField(group, { count = 7000, tile = 44, fade = 20, tint = '#ffffff', h = 0.55, w = 0.75, seed = 7, water = null } = {}) {   // water: level of a murky surface; the hidden part of the tufts below it isn't drawn, and none stand right in your face
   if (!TER.hTex) return null;
   if (isFast()) count = Math.round(count * 0.45);
   const base = new THREE.BufferGeometry(), pos = [], uv = [], nor = [], idx = [], gr = ATL.grass;
@@ -1122,11 +1129,13 @@ uniform float time, tile, fadeR; uniform vec3 camP; uniform sampler2D hMap; unif
  float rnd = fract(ioff.w * 7.31 + dot(floor(wp / tile), vec2(0.31, 0.57)));
  float keep = step(rnd, hs.y);
  float d = length(wp - camP.xz);
- float sc = (0.65 + 0.7 * ioff.w) * smoothstep(fadeR, fadeR * 0.72, d) * keep;
+ float sc = (0.65 + 0.7 * ioff.w) * smoothstep(fadeR, fadeR * 0.72, d) * keep${water === null ? '' : ' * smoothstep(0.5, 1.5, d)'};
  float ca = cos(ioff.z + rnd * 6.0), sa = sin(ioff.z + rnd * 6.0);
  vec3 transformed = vec3((position.x * ca - position.z * sa) * sc, position.y * sc * (0.8 + 0.4 * fract(ioff.w * 3.7)), (position.x * sa + position.z * ca) * sc);
  float wv = sin(time * 1.7 + wp.x * 0.45 + wp.y * 0.31) * 0.6 + sin(time * 3.1 + wp.x * 1.3) * 0.25;
  transformed.xz += vec2(wv, wv * 0.6) * 0.16 * position.y;
+ ${water === null ? '' : `float hid = ${(water - 0.1).toFixed(3)} - (hs.x - 0.04), full = ${h.toFixed(3)} * sc * (0.8 + 0.4 * fract(ioff.w * 3.7));
+ if (position.y < 0.001 && hid > 0.0) { float f = full > 0.001 ? min(hid / full, 1.0) : 1.0; transformed.y = f * full; vec3 du = vec3(0.0, f * ${(gr[3] - gr[1]).toFixed(6)}, 0.0); vMapUv += (mapTransform * du).xy; vAlphaMapUv += (alphaMapTransform * du).xy; }`}
  transformed += vec3(wp.x, hs.x - 0.04, wp.y);
  vG = ioff.w;`);
     sh.fragmentShader = sh.fragmentShader.replace('#include <common>', '#include <common>\nvarying float vG;')
@@ -1136,12 +1145,12 @@ uniform float time, tile, fadeR; uniform vec3 camP; uniform sampler2D hMap; unif
       .replace('#include <alphamap_fragment>', `#include <alphamap_fragment>
  { vec2 tcm = vAlphaMapUv * 1024.0; vec2 dxm = dFdx(tcm), dym = dFdy(tcm); diffuseColor.a *= 1.0 + max(0.0, 0.5 * log2(max(dot(dxm, dxm), dot(dym, dym)))) * 0.3; }`);
   };
-  mat.customProgramCacheKey = () => 'grassfield';
+  mat.customProgramCacheKey = () => 'grassfield' + (water === null ? '' : 'w' + h);
   const mesh = new THREE.Mesh(g, mat); mesh.frustumCulled = false; mesh.name = 'grassField'; mesh.renderOrder = 2;
-  shadowHint(mesh, false, true);
+  shadowHint(mesh, false, water === null);   // [perf] reeds in the marsh stand in layers: no shadow reads for each of them
   group.add(mesh); areaGeos.push(g);
   animated.push({ update(dt, cam) { U.camP.value.copy(cam); } });
-  grassCull(g, ioA, io, { tile, fade, hd: TER.hTex.image.data, info: TER.hInfo, h }, U);   // [final] only tufts in view that really grow are drawn
+  grassCull(g, ioA, io, { tile, fade, hd: TER.hTex.image.data, info: TER.hInfo, h, water }, U);   // [final] only tufts in view that really grow are drawn
   return mesh;
 }
 function windMaterial(base, amp = 0.08) {   // sways vertices by height (grass, leaves)
@@ -2582,14 +2591,34 @@ function mistTexture() {
     g.globalCompositeOperation = 'destination-out'; g.fillStyle = e; g.fillRect(0, 0, w, h);
   });
 }
-function waterPlane(group, y, color, size = 260) {
-  const nt = tex('ice_n', { repeat: [size / 9, size / 9] });
+// [perf] murky water: its own small shader (one ripple read, the sky's own colours mirrored, sun glint) instead of the full metal/rough material:
+// it fills most of the view in the marsh and is drawn on top of everything below it
+function waterPlane(group, y, color, cfg, size = 260) {
+  const nt = tex('ice_n'), sk = cfg.sky, C = (c) => new THREE.Color(c), off = new THREE.Vector2();
   const g = new THREE.PlaneGeometry(size, size, 1, 1).rotateX(-Math.PI / 2);
-  const m = isFast() ? M('MeshLambertMaterial', { color, transparent: true, opacity: 0.8 })
-    : M('MeshStandardMaterial', { color, roughness: 0.14, metalness: 0.0, transparent: true, opacity: 0.88, normalMap: nt, normalScale: new THREE.Vector2(0.22, 0.22), envMapIntensity: 0.42, depthWrite: false });
+  const m = M('ShaderMaterial', { transparent: true, depthWrite: false, fog: true,
+    uniforms: { ...THREE.UniformsUtils.clone(THREE.UniformsLib.fog), nt: { value: nt }, off: { value: off }, col: { value: C(color) }, hor: { value: C(sk.horizon) }, mid: { value: C(sk.mid) }, top: { value: C(sk.top) }, sunC: { value: C(sk.sunColor) }, sunD: { value: new V3(...sk.sunDir).normalize() } },
+    vertexShader: `varying vec3 vW;
+#include <fog_pars_vertex>
+void main() { vec4 w = modelMatrix * vec4(position, 1.0); vW = w.xyz; vec4 mvPosition = viewMatrix * w; gl_Position = projectionMatrix * mvPosition;
+#include <fog_vertex>
+}`,
+    fragmentShader: `uniform sampler2D nt; uniform vec2 off; uniform vec3 col, hor, mid, top, sunC, sunD; varying vec3 vW;
+#include <common>
+#include <fog_pars_fragment>
+void main() {
+  vec3 V = normalize(cameraPosition - vW); vec2 q = texture2D(nt, vec2(vW.x, -vW.z) / 9.0 + off).xy * 2.0 - 1.0; vec3 N = normalize(vec3(q.x * 0.22, 1.0, -q.y * 0.22)), R = reflect(-V, N); R.y = abs(R.y);
+  float F = 0.04 + 0.96 * pow(1.0 - clamp(dot(N, V), 0.0, 1.0), 5.0), sd = max(dot(R, sunD), 0.0);
+  vec3 sky = R.y < 0.22 ? mix(hor, mid, R.y / 0.22) : mix(mid, top, smoothstep(0.22, 0.85, R.y));
+  sky += sunC * (pow(sd, 6.0) * 0.2 + pow(sd, 48.0) * 0.8 + pow(sd, 500.0) * 14.0);
+  gl_FragColor = vec4(col * 1.15 + sky * F * 0.5, 0.88);
+#include <tonemapping_fragment>
+#include <colorspace_fragment>
+#include <fog_fragment>
+}` });
   m.userData.noShadow = true;
-  const w = new THREE.Mesh(g, m); w.position.set(0, y, -3); w.renderOrder = 2; shadowHint(w, false, true); group.add(w);
-  animated.push({ update(dt) { nt.offset.x += dt * 0.006; nt.offset.y += dt * 0.004; } });
+  const w = new THREE.Mesh(g, m); w.position.set(0, y, -3); w.renderOrder = 2; w.name = 'water'; shadowHint(w, false, false); group.add(w);
+  animated.push({ update(dt) { off.x = (off.x + dt * 0.006) % 1; off.y = (off.y + dt * 0.004) % 1; } });
   return w;
 }
 BUILDERS.floor4 = {
@@ -2607,7 +2636,7 @@ BUILDERS.floor4 = {
     const dryK = (x, z) => Math.max(1 - smooth(2.6, 6.5, pathDist(x, z)), 1 - smooth(10, 14, Math.hypot(x, z - 80)), 1 - smooth(ARENA.r + 1, ARENA.r + 6, Math.hypot(x - ARENA.x, z - ARENA.z)), 1 - smooth(7, 11, Math.hypot(x, z - PORTAL_NZ)), Math.abs(x) < 4.5 && z < ARENA.z - ARENA.r && z > PORTAL_NZ ? 1 : 0);
     const hFn = (x, z) => { const h = lay(x, z); return lerp(h, Math.max(h, 0.12 + n(x * 0.3, z * 0.3) * 0.05), dryK(x, z)); };   // raised causeway: path, camp, arena, portals stay dry
     const ter = buildTerrain({
-      size: 230, res: 128, cx: 0, cz: -3, heightFn: hFn,
+      size: 230, res: 128, cx: 0, cz: -3, heightFn: hFn, murk: { y: WATER4 - 0.3, color: '#4a4a34' },
       splatFn: (x, z, y, s) => {
         const pd = pathDist(x, z), rock = smooth(0.55, 1.05, s);
         const wet = 1 - smooth(WATER4 - 0.05, WATER4 + 0.4, y);
@@ -2622,7 +2651,7 @@ BUILDERS.floor4 = {
     group.add(ter);
     group.add(mountainRing({}, 51, 250, 25, 70, '#5e6a62', '#9aa69a'));
     group.add(mountainRing({}, 52, 205, 8, 30, '#4a564c', '#8a9688'));
-    waterPlane(group, WATER4, '#26342c');
+    waterPlane(group, WATER4, '#26342c', cfg);
     const mats = {
       stone: pbr('stonewall', { vertexColors: true, color: '#a8b0a0', normalScale: 1.1 }),
       moss: pbr('moss', { vertexColors: true, color: '#c8d0a8' }),
@@ -2654,8 +2683,8 @@ BUILDERS.floor4 = {
     instancedChunks(group, dead, veg, deads, { cell: 96, maxDist: 110, colorFn: (o, i) => ['#a8a898', '#8e8e80', '#b4b0a0'][i % 3] });
     instancedChunks(group, willow, veg, wills, { cell: 96, maxDist: 110, colorFn: (o, i) => ['#c8c8a0', '#b4bc8c', '#d0c898'][i % 3] });
     deads.forEach(o => { colAddCircle(o.x, o.z, 0.35 * o.s); aoStamp(o.x, o.z, 1.8, 0.45); }); wills.forEach(o => { colAddCircle(o.x, o.z, 0.45 * o.s); aoStamp(o.x, o.z, 2.6, 0.5); });
-    grassField(group, { count: 4200, tile: 40, fade: 20, tint: '#a8a488', seed: 41 });                  // sedge
-    grassField(group, { count: 2600, tile: 36, fade: 18, tint: '#b4a884', h: 1.35, w: 0.45, seed: 42 });   // tall reeds (mostly in the shallows)
+    grassField(group, { count: 4200, tile: 40, fade: 20, tint: '#a8a488', seed: 41, water: WATER4 });                  // sedge
+    grassField(group, { count: 2600, tile: 36, fade: 18, tint: '#b4a884', h: 1.35, w: 0.45, seed: 42, water: WATER4 });   // tall reeds (mostly in the shallows)
     // ---------- mossy boulders (half sunk)
     const rg = rockGeo(43, 2, 1, 0.7, 1); areaGeos.push(rg);
     const rocks = dropSteep(scatter(80, 48, (r) => { const x = (r() - 0.5) * 190, z = (r() - 0.5) * 190; if (!inside(x, z) || occupied(x, z, -1.5)) return null; const s = 0.5 + r() * r() * 2.4; if (nearProp(x, z, s)) return null; return { x, y: heightAt(x, z) - 0.25 * s, z, s, sy: s * 0.6, ry: r() * 6 }; }));
