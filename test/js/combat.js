@@ -655,8 +655,8 @@ function finEvent(ev) {
     if (F.style === 'katana') { snd('whoosh', { vol: 1, pitch: 1.5 }); return; }
     snd('hit', { pitch: F.style === 'axe' || F.style === 'greatsword' ? 0.45 : 0.55, vol: 1 }); if (F.style !== 'axe') snd('grind', { vol: 0.9 }); finBurst(18, 3);
   } else if (ev === 'hold') { F.ev = 2; snd('thud', { vol: 1 }); finBurst(14, 2); }
-  else if (ev === 'through') { F.ev = 3; snd('thud', { vol: 1, pitch: 0.8 }); snd('whoosh', { vol: 0.9, pitch: 0.7 }); K.mark(F.C, F.v, 1.5 + r * 2, col, 0.4); burst(F.C, 26, col, 3.6); buzz(1, 120); }
-  else if (ev === 'line') { F.ev = 3; snd('parry', { vol: 0.5, pitch: 1.5 }); K.mark(F.C, F.v, 1.4 + r * 2, col, 0.55); burst(F.C, 8, col, 1.6); }
+  else if (ev === 'through') { F.ev = 3; snd('thud', { vol: 1, pitch: 0.8 }); snd('whoosh', { vol: 0.9, pitch: 0.7 }); K.mark(F.C, F.v, 1.5 + r * 2, col, 0.4); finBurst(26, 3.6); buzz(1, 120); }
+  else if (ev === 'line') { F.ev = 3; snd('parry', { vol: 0.5, pitch: 1.5 }); K.mark(F.C, F.v, 1.4 + r * 2, col, 0.55); finBurst(10, 1.6); }
   else if (ev === 'slash1' || ev === 'slash2') { const two = ev === 'slash2'; F.ev = two ? 2 : 1; if (two) _a.copy(F.v).multiplyScalar(-0.25).addScaledVector(F.v2, 0.97); else _a.copy(F.v); K.mark(at, _a, 0.9 + r, col, 0.42); snd('whoosh', { vol: 0.8, pitch: 1.5 }); snd('hit', { vol: 0.9, pitch: 1.05 }); finBurst(two ? 14 : 10, 2.6); buzz(0.9, 50); }
   else if (ev === 'jab') { F.ev = 1; snd('hit', { vol: 0.7, pitch: 1.3 }); snd('whoosh', { vol: 0.35, pitch: 1.8 }); burst(at, 6, col, 2.2); buzz(0.7, 35); game.enemies?.finisherJolt?.(F.id); }
   else if (ev === 'lunge') { F.ev = 2; snd('hit', { vol: 1, pitch: 0.8 }); snd('grind', { vol: 0.6, pitch: 1.4 }); finBurst(18, 3); buzz(1, 90); }

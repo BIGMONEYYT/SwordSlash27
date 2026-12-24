@@ -735,7 +735,7 @@ function peopleTex() {
 function peopleU(sh) { sh.uniforms.detMap = { value: peopleTex() }; sh.uniforms.surfA = { value: PP_U.a }; sh.uniforms.surfB = { value: PP_U.b }; sh.uniforms.surfC = { value: PP_U.c }; }
 function creatureMat(detK = 1, people = false) {
   const m = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 1, metalness: 0, envMapIntensity: 1.0, emissive: '#000000' });
-  const det = detailTex(), det2 = detailTex2(), rim = new THREE.Color(0, 0, 0); m.rim = rim; const stN = { value: 0 }, stP = { value: Array.from({ length: 6 }, () => new THREE.Vector4(0, 0, 0, 1)) }, stC = { value: new THREE.Color(0x860d08) }; m.stain = { stN, stP, stC };   // [polish] rim: coloured edge light (attack tell, boss phase 2); a uniform, so no extra shader variant
+  const det = detailTex(), det2 = detailTex2(), rim = new THREE.Color(0, 0, 0); m.rim = rim; const stN = { value: 0 }, stP = { value: Array.from({ length: 6 }, () => new THREE.Vector4(0, 0, 0, 1)) }, stC = { value: new THREE.Color(0x560705) }; m.stain = { stN, stP, stC }; m.detK = detK; m.people = people;   // [polish] rim: coloured edge light (attack tell, boss phase 2); a uniform, so no extra shader variant
   m.onBeforeCompile = (sh) => {
     sh.uniforms.rimCol = { value: rim }; Object.assign(sh.uniforms, m.stain);   // [gore] where this body was hit (rest-pose space), nothing to pay while it is clean
     sh.uniforms.detMap = { value: det }; sh.uniforms.detMap2 = { value: det2 };
@@ -774,12 +774,14 @@ vec3 detBump(vec3 pos, vec3 n, float h, float k) {
     detH = (dot(s, vSA.xyz) + dot(s2, vSC)) / max(0.001, wa + wb);
     diffuseColor.rgb *= clamp(1.0 + vSB.y * (detH - 0.5) * 2.0, 0.25, 1.6);
   }
+  if (vGlow > 1.9) diffuseColor.rgb *= 0.25;   // [vis] a light source is not lit by the sun as well`)
+      .replace('#include <color_fragment>', `#include <color_fragment>
   if (stN > 0.0) {   // [gore] blood on the body: ragged patch with runs below it
     for (int i = 0; i < 6; i++) { if (float(i) >= stN) break; vec3 d = vRest - stP[i].xyz; float r = stP[i].w; if (d.y < 0.0) d.y *= 0.42 + 0.3 * sin((vRest.x + vRest.z) * 55.0 / (0.6 + r)); wetK = max(wetK, 1.0 - length(d) / r); }
     float e1 = sin(vRest.x * 61.0 + vRest.y * 23.0) * sin(vRest.y * 47.0 + vRest.z * 31.0) * sin(vRest.z * 71.0 - vRest.x * 19.0); wetK = smoothstep(0.12, 0.34, wetK + e1 * 0.22 + (detH - 0.5) * 0.3);
     diffuseColor.rgb = mix(diffuseColor.rgb, stC, wetK * 0.92);
   }
-  if (vGlow > 1.9) diffuseColor.rgb *= 0.25;   // [vis] a light source is not lit by the sun as well`)
+  /*blood*/`)   // after the skin colour, or blood on a green body turns black
       .replace('#include <roughnessmap_fragment>', 'float roughnessFactor = mix(clamp(vPbr.x + vSB.z * (0.5 - detH) * 0.6, 0.04, 1.0), 0.55, wetK);')
       .replace('#include <metalnessmap_fragment>', 'float metalnessFactor = vPbr.y * (1.0 - wetK);')
       .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
@@ -791,7 +793,7 @@ vec3 detBump(vec3 pos, vec3 n, float h, float k) {
   totalEmissiveRadiance += vColor.rgb * (vSB.w > 0.5 ? vec3(1.0) : gc * gc) * min(vGlow, 0.62 + 0.09 * vGlow) * glowK;   // [final] soft ceiling`);
     sh.fragmentShader = sh.fragmentShader.replace('#include <lights_fragment_end>', GREY_SKY.replace('0.28)', '1.0 - 0.72 * metalnessFactor)'));   // [vis] armour is the same steel as the blades: no royal blue sky in it
   };
-  m.customProgramCacheKey = () => 'ss27creature8';
+  m.customProgramCacheKey = () => 'ss27creature9';
   return m;
 }
 function shadowFlags(o, cast = true, recv = true) { o.castShadow = cast; o.receiveShadow = recv; o.userData.castShadow = cast; o.userData.receiveShadow = recv; }
@@ -3171,4 +3173,45 @@ export function init(game) {
   return api;
 }
 export default api;
+/** [halves] the creature material for a body cut in two: keeps one side of a plane, moves it rigidly (uM) and closes the cut with a flat wet face.
+ *  m.cut = uniforms ; m.dress(source material) copies the look of the living body */
+export function cutMat() {
+  const m = creatureMat(1), base = m.onBeforeCompile, V4 = (n) => Array.from({ length: n }, () => new THREE.Vector4());
+  const U = m.cut = { uM: { value: new THREE.Matrix4() }, uN: { value: new THREE.Vector3(0, 1, 0) }, uC: { value: new THREE.Vector3() }, uS: { value: 1 }, uH: { value: 1 }, uCap: { value: new THREE.Color(0x5a0906) }, uEdge: { value: 0 }, uEm: { value: new THREE.Color(0, 0, 0) }, uIa: { value: V4(6) }, uIb: { value: V4(6) } };
+  const L = { detMap: { value: detailTex() }, surfA: { value: SURF_U.a }, surfB: { value: SURF_U.b }, surfC: { value: SURF_U.c }, detK: { value: 1 } };
+  m.side = THREE.DoubleSide;
+  m.dress = (src) => {
+    const pp = !!src.people; L.detMap.value = pp ? peopleTex() : detailTex(); L.surfA.value = pp ? PP_U.a : SURF_U.a; L.surfB.value = pp ? PP_U.b : SURF_U.b; L.surfC.value = pp ? PP_U.c : SURF_U.c; L.detK.value = src.detK || 1;
+    m.stain.stN.value = src.stain.stN.value; m.stain.stC.value.copy(src.stain.stC.value); src.stain.stP.value.forEach((v, i) => m.stain.stP.value[i].copy(v)); m.color.copy(src.color);
+  };
+  m.onBeforeCompile = (sh) => {
+    base(sh); Object.assign(sh.uniforms, U, L);
+    sh.vertexShader = sh.vertexShader.replace('#include <common>', '#include <common>\nuniform mat4 uM; varying vec3 vCutW;')
+      .replace('#include <defaultnormal_vertex>', '#include <defaultnormal_vertex>\n transformedNormal = (viewMatrix * vec4(mat3(uM) * (mat3(modelMatrix) * objectNormal), 0.0)).xyz;')
+      .replace('#include <project_vertex>', 'vec4 cutW = modelMatrix * vec4(transformed, 1.0); vCutW = cutW.xyz; cutW = uM * cutW; vec4 mvPosition = viewMatrix * cutW; gl_Position = projectionMatrix * mvPosition;')
+      .replace('#include <worldpos_vertex>', 'vec4 worldPosition = cutW;');
+    sh.fragmentShader = sh.fragmentShader.replace('#include <common>', `#include <common>
+uniform mat4 uM; uniform vec3 uN, uC, uCap, uEm; uniform float uS, uH, uEdge; uniform vec4 uIa[6]; uniform vec4 uIb[6]; varying vec3 vCutW; float capK = 0.0, capG = 0.0; vec3 capN;
+float cH(vec3 p) { return fract(sin(dot(p, vec3(12.9898, 78.233, 37.719))) * 43758.5453); }
+float cN(vec3 p) { vec3 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(mix(cH(i), cH(i + vec3(1,0,0)), f.x), mix(cH(i + vec3(0,1,0)), cH(i + vec3(1,1,0)), f.x), f.y), mix(mix(cH(i + vec3(0,0,1)), cH(i + vec3(1,0,1)), f.x), mix(cH(i + vec3(0,1,1)), cH(i + vec3(1,1,1)), f.x), f.y), f.z); }`)
+      .replace('#include <clipping_planes_fragment>', `#include <clipping_planes_fragment>
+  float cutS = dot(vCutW - uC, uN) * uS; if (cutS < 0.0) discard;   // the other half`)
+      .replace('/*blood*/', `if (gl_FrontFacing) {   // blood that ran down from the cut
+    if (dot((cameraPosition - uM[3].xyz) * mat3(uM) - uC, uN) * uS < 0.0) for (int i = 0; i < 6; i++) { vec3 ab = uIb[i].xyz - uIa[i].xyz, ap = vCutW - uIa[i].xyz; float t = clamp(dot(ap, ab) / max(1e-5, dot(ab, ab)), 0.0, 1.0); if (length(ap - ab * t) < uIa[i].w) { diffuseColor.rgb = uCap * 0.55; wetK = 1.0; } }   // roots of fur and horns deep inside: same colour as the cut
+    if (uEdge > 0.0) { float en = cN(vCutW * 26.0 / uH) * 0.65 + cN(vCutW * vec3(60.0, 12.0, 60.0) / uH) * 0.5; float ek = smoothstep(uEdge * uH, 0.0, cutS - uEdge * uH * (en - 0.35)); ek = smoothstep(0.1, 0.45, ek); wetK = max(wetK, ek); diffuseColor.rgb = mix(diffuseColor.rgb, uCap * (1.0 + 0.5 * en), ek * 0.94); }
+  } else {   // the inside is never seen: a ray through the open cut lands on a flat, wet face
+    mat3 cr = mat3(uM); vec3 ro = (cameraPosition - uM[3].xyz) * cr, rd = vCutW - ro; float dn = dot(rd, uN); vec3 q = abs(dn) > 1e-5 ? ro + rd * (dot(uC - ro, uN) / dn) : vCutW;
+    float n1 = cN(q * 17.0 / uH), n2 = cN(q * 52.0 / uH), n3 = cN(q * 130.0 / uH); capK = 1.0; wetK = 1.0;
+    diffuseColor.rgb = uCap * (0.4 + 0.7 * n1 * (0.6 + 0.8 * n2) + 0.2 * n3); capG = smoothstep(0.62, 0.8, n1 * 0.6 + n2 * 0.55);
+    capN = normalize(cr * (-uS * uN + (vec3(n2, n3, n1) - 0.5) * 0.18));
+  }
+`)
+      .replace('if (vSB.x > 0.0) normal = detBump', 'if (capK > 0.5) normal = normalize((viewMatrix * vec4(capN, 0.0)).xyz); else if (vSB.x > 0.0) normal = detBump')
+      .replace('0.55, wetK);', 'capK > 0.5 ? 0.68 : 0.5, wetK);')
+      .replace('* min(vGlow, 0.62', '* (1.0 - capK) * min(vGlow, 0.62').replace('float glowK =', 'totalEmissiveRadiance += uEm * capK * capG; float glowK =');
+  };
+  m.customProgramCacheKey = () => 'ss27creature12cut';
+  return m;
+}
 export { creatureMat };   // [anim] animals.js dresses premade animals in the same fur shader

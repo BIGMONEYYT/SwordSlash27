@@ -136,3 +136,5 @@ Always: `node --check` your files; no page errors; look at your screenshots (Rea
 
 ## Report back (keep it short)
 What you built, files, public APIs/events added, how you tested (what you saw), known gaps.
+
+- [halves] axe/katana finishers cut monsters in two: `kills.split` uses `models.cutMat()` (the creature skin + a flat cut face: blood, sap, stone, lava or ice by `ENEMIES.blood`/floor), each half is a small rigid body, lies ~6 s, then sinks. Never players. No organs/bones. `settings.blood='off'` = grey cut, no blood.

@@ -672,6 +672,7 @@ function updateEnemy(e, dt) {
     case 'dead': {
       if (e.finT > 0) return;   // [u6] still skewered: death anim/sink/removal wait for the finisher
       e.deadT += dt;
+      if (e.cut) { if (e.cutDone || e.deadT > 14) { removeModel(e); enemies.splice(enemies.indexOf(e), 1); } return; }   // [halves] kills.js lets them lie and sink
       if (e.deadT > 2.6) e.pos.y -= dt * 0.5;
       if (e.deadT > 4) { removeModel(e); enemies.splice(enemies.indexOf(e), 1); }
       return;
@@ -917,7 +918,7 @@ function finReact(e, dt) {
     if (e.finT <= 0 && e.dead && e.finV) {   // [kills]
       if (e.finK === 'axe' || e.finK === 'katana') {
         let ok = false; try { ok = !!game.combat?.kills?.split(e, { style: e.finK, n: e.finV.n, c: e.finV.c, slide: e.finV.s, d: e.finV.d, hex: e.finHex ?? undefined }); if (ok) game.blood?.cut?.(e, e.finV.c, e.finV.s, e.finV.d); } catch (err) { console.warn('[enemies] split', err); }
-        if (ok) { e.finT = 0; e.cut = true; r.rotation.z = 0; e.deadT = Math.max(e.deadT, 1.6); if (e.finK === 'katana') { game.audio?.play?.('parry', { pos: e.pos, vol: 0.6, pitch: 1.2 }); game.combat?.sparks?.(e.finV.c, 22, 0x9fdcff, 3); } return; }
+        if (ok) { e.finT = 0; e.cut = true; r.rotation.z = 0; e.flyV = 0; if (e.finK === 'katana') game.audio?.play?.('hit', { pos: e.pos, vol: 1, pitch: 0.6 }); if (!(game.blood?.on && game.blood.kindOf(e))) game.combat?.sparks?.(e.finV.c, 18, 0xffc070, 2.6); return; }
       } else if (e.finK === 'spear') { e.flyV = e.isBoss ? 1.2 : e.radius > 0.75 ? 2.6 : 6; }
     }
     if (e.finT <= 0) { e.finT = 0; r.rotation.z = 0; setAnim(e, e.dead ? 'die' : 'idle'); if (e.dead) try { e.model.setAnim?.('die', 0); } catch (err) { /* optional */ } }

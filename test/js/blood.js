@@ -37,7 +37,7 @@ export function init(g) {
   _m = new THREE.Matrix4(); _q = new THREE.Quaternion(); _q2 = new THREE.Quaternion(); _s = new THREE.Vector3(); _c = new THREE.Color();
   makePoints(); makeDecals();
   Object.defineProperties(api, Object.getOwnPropertyDescriptors({
-    get on() { return isOn(); }, get extra() { return extra(); }, cut,
+    get on() { return isOn(); }, get extra() { return extra(); }, cut, drip, landed,
     kindOf, hitEnemy, hitPlayer, spray, splat, wetBlade, dressWeapon, undressWeapon, finBurst, update, clear,
   }));
   game.on('areaChanged', () => clear());
@@ -254,9 +254,13 @@ function splat(x, z, size = 0.4, kind = 'red') {
 }
 /** [gore] a pool that spreads slowly under a fallen body */
 function pool(x, z, size, kind) { const i = splat(x, z, size, kind); if (i == null) return; const D = decals[i]; D.grow = 3.2; dMesh.getMatrixAt(i, D.m || (D.m = new THREE.Matrix4())); D.gs = 0.25; dMesh.setMatrixAt(i, _m.copy(D.m).scale(_s.set(0.25, 1, 0.25))); dMesh.instanceMatrix.needsUpdate = true; }
-/** [gore] a body comes apart in light (axe, katana): one hard burst along the cut (Extra only) */
+/** [halves] drops from an open cut ; a half hits the ground */
+function drip(p, kind, spread) { if (isOn()) drips(p, extra() ? 4 : 1, kind, spread, 0.05); }
+function landed(p, kind, k) { if (!isOn()) return; if (extra()) { pool(p.x, p.z, 1.1 * k, kind); _v.set(p.x, groundY(p.x, p.z) + 0.08, p.z); _w.set(Math.random() - 0.5, 0.7, Math.random() - 0.5); spray(_v, _w, 0.5, kind, 0.6); } else splat(p.x, p.z, 0.55 * k, kind); }
+/** [halves] a body comes apart (axe, katana): a burst along the cut */
 function cut(e, c, slide, d) {
-  if (!extra()) return; const kind = kindOf(e); if (!kind || !c) return;
+  if (!isOn()) return; const kind = kindOf(e); if (!kind || !c) return;
+  if (!extra()) { _w.copy(slide); _w.y += 0.35; spray(c, _w, 0.8, kind, 1); return; }
   _w.copy(slide); _w.y += 0.35; spray(c, _w, 1, kind, 1.3); _w.copy(slide).multiplyScalar(-0.5).addScaledVector(d, 0.8); _w.y += 0.5; spray(c, _w, 0.8, kind, 0.8);
 }
 function updateDecals(dt) {
@@ -358,7 +362,7 @@ function hitEnemy(e, dealt, opts = {}) {
   _w.y = Math.max(_w.y, -0.15) + 0.3; _w.normalize();
   _v.copy(pos).addScaledVector(_n, 0.03);
   spray(_v, _w, k * (opts.crit ? 1.15 : 1), kind);
-  if (extra()) { try { e.model?.stain?.(pos, Math.min(0.3, (0.08 + 0.1 * k) * Math.max(1, (e.height || 1.6) / 1.8)), kind === 'sap' ? 0x46591a : 0x860d08); } catch (_) { /* a mark only */ } }
+  if (extra()) { try { e.model?.stain?.(pos, Math.min(0.3, (0.08 + 0.1 * k) * Math.max(1, (e.height || 1.6) / 1.8)), kind === 'sap' ? 0x46591a : 0x560705); } catch (_) { /* a mark only */ } }
   if (!skill) wetBlade(pos, (0.18 + 0.3 * k) * (extra() ? 1.8 : 1), kind); else wetBlade(null, 0.25, kind);
   if (k > 0.65 || (opts.crit && k > 0.4)) splat(pos.x + _w.x * 0.35 + (Math.random() - 0.5) * 0.2, pos.z + _w.z * 0.35 + (Math.random() - 0.5) * 0.2, 0.22 + 0.2 * k, kind);
   return true;
@@ -411,7 +415,7 @@ function pollRemote(dt) {
 }
 
 /* ---------------- finisher (combat.js F state): blood at entry/exit, drips from the blade during the hold ---------------- */
-function finKindOf(F) { if (!F || F.clean) return null;   /* [kills] cut in two = light, no blood */ return F.kind === 'player' ? 'red' : kindOf(F.tgt); }
+function finKindOf(F) { if (!F || F.clean) return null;return F.kind === 'player' ? 'red' : kindOf(F.tgt); }
 function finBurst(F, n, speed) {
   if (!isOn() || !F) return false;
   const kind = finKindOf(F); if (!kind) return false;
@@ -419,7 +423,7 @@ function finBurst(F, n, speed) {
   if (n >= 10) {
     _w.copy(d).multiplyScalar(-0.45); _w.y += 0.2;                       // out of the entry wound, back along the blade
     spray(F.entry, _w, 0.45, kind, 0.7);
-    if (extra() && F.kind === 'enemy') { try { F.tgt?.model?.stain?.(F.entry, 0.2 * Math.max(1, F.r * 1.4), kind === 'sap' ? 0x46591a : 0x860d08); if (F.ev === 2) F.tgt?.model?.stain?.(_u.copy(F.C).addScaledVector(d, F.r), 0.2 * Math.max(1, F.r * 1.4)); } catch (_) { /* a mark only */ } }
+    if (extra() && F.kind === 'enemy') { try { F.tgt?.model?.stain?.(F.entry, 0.2 * Math.max(1, F.r * 1.4), kind === 'sap' ? 0x46591a : 0x560705); if (F.ev === 2) F.tgt?.model?.stain?.(_u.copy(F.C).addScaledVector(d, F.r), 0.2 * Math.max(1, F.r * 1.4)); } catch (_) { /* a mark only */ } }
     if (F.ev === 2) {                                                     // hold: blade through -> exit side
       _v.copy(F.C).addScaledVector(d, F.r + 0.02); _w.copy(d); _w.y += 0.1;
       spray(_v, _w, 0.4, kind, 0.6);
