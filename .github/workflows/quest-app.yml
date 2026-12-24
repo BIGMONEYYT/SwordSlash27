@@ -23,7 +23,7 @@ jobs:
         run: |
           SDKM=$(ls -d "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | head -1)
           (yes || true) | "$SDKM" --licenses >/dev/null || true
-          "$SDKM" "platforms;android-32" "build-tools;35.0.0" >/dev/null
+          "$SDKM" "platforms;android-34" "build-tools;35.0.0" >/dev/null
           mkdir -p "$ANDROID_HOME/bin" && ln -sf "$SDKM" "$ANDROID_HOME/bin/sdkmanager"
           npm install --global @meta-quest/bubblewrap-cli@1.24.1
           mkdir -p ~/.bubblewrap
@@ -39,14 +39,23 @@ jobs:
           p='app/src/main/AndroidManifest.xml'; s=open(p).read()
           s,a=re.subn(r'\s*<uses-permission android:name="com\.oculus\.permission\.HAND_TRACKING"\s*/>','',s)
           s,b=re.subn(r'\s*<uses-feature\s+android:name="oculus\.software\.handtracking"\s+android:required="false"\s*/>','',s)
-          assert a==1 and b==1,(a,b); open(p,'w').write(s)
+          assert a==1 and b==1,(a,b)
+          # Meta's rules for new immersive apps: target SDK 34, head tracking required, not kept in "recent apps", supported headsets named
+          s,c=re.subn(r'(android:name="android\.hardware\.vr\.headtracking"\s+android:required=)"false"',r'\1"true"',s)
+          s,d=re.subn(r'(<activity android:name="LauncherActivity")',r'\1 android:excludeFromRecents="true"',s)
+          s,e=re.subn(r'(<meta-data\s+android:name="asset_statements")',r'<meta-data android:name="com.oculus.supportedDevices" android:value="quest2|questpro|quest3|quest3s" />\n        \1',s)
+          assert c==1 and d==1 and e==1,(c,d,e); open(p,'w').write(s)
+          p='app/build.gradle'; s=open(p).read()
+          s,f=re.subn(r'compileSdkVersion 32','compileSdkVersion 34',s); s,g=re.subn(r'targetSdkVersion 32','targetSdkVersion 34',s)
+          assert f==1 and g==1,(f,g); open(p,'w').write(s)
           PY
       - name: Build
         working-directory: quest-app
         run: |
           chmod +x gradlew && ./gradlew assembleRelease --no-daemon
           "$ANDROID_HOME/build-tools/35.0.0/zipalign" -f -p 4 app/build/outputs/apk/release/app-release-unsigned.apk aligned.apk
-          "$ANDROID_HOME/build-tools/35.0.0/aapt2" dump badging aligned.apk | grep -E "^package|sdkVersion|targetSdk|application-label:|uses-permission"
+          "$ANDROID_HOME/build-tools/35.0.0/aapt2" dump badging aligned.apk | grep -E "^package|sdkVersion|targetSdk|application-label:|uses-permission|headtracking|launchable"
+          "$ANDROID_HOME/build-tools/35.0.0/aapt2" dump xmltree --file AndroidManifest.xml aligned.apk | grep -E -A1 "excludeFromRecents|supportedDevices|APP_MODE|category"
       - name: Sign
         if: env.KEYSTORE_BASE64 != ''
         working-directory: quest-app
