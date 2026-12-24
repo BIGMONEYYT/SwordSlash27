@@ -415,9 +415,9 @@ function drawSettings(P) {
   row('Volume'); P.btn('vol-', 420, y, 90, 64, '', () => set('vol', Math.max(0, Math.round(((s.vol ?? 0.8) - 0.1) * 10) / 10)), { icon: 'minus', iconSize: 28 });
   P.bar(530, y + 16, 300, 32, s.vol ?? 0.8, C.gold, '#0008', Math.round((s.vol ?? 0.8) * 100) + '%');
   P.btn('vol+', 850, y, 90, 64, '', () => set('vol', Math.min(1, Math.round(((s.vol ?? 0.8) + 0.1) * 10) / 10)), { icon: 'plus', iconSize: 28 }); y += 86;
-  { const bv = s.blood === 'off' ? 'off' : 'on';   // [blood] Blood: On / Off, shares the Graphics row (state.settings.blood, default 'on')
+  { const bv = s.blood === 'off' || s.blood === 'more' ? s.blood : 'on';   // [blood] Blood: On / Off, shares the Graphics row (state.settings.blood, default 'on')
     P.text('Blood', 790, y + 32, { size: 32, color: C.text, weight: 700 });
-    ['on', 'off'].forEach((v, i) => P.btn('set:blood' + v, 900 + i * 140, y, 128, 64, v === 'on' ? 'On' : 'Off', () => set('blood', v), { active: bv === v, size: 28 })); }
+    ['off', 'on', 'more'].forEach((v, i) => P.btn('set:blood' + v, 892 + i * 96, y, 90, 64, ['Off', 'Normal', 'Extra'][i], () => set('blood', v), { active: bv === v, size: 22 })); }
   row('Graphics'); opts('gfx', ['high', 'fast'], ['High', 'Fast']);
   row('Main hand'); opts('dominant', ['left', 'right'], ['Left', 'Right']);
   row('Name'); P.text(S().name || '', 420, y + 32, { size: 34, weight: 800, color: C.gold });

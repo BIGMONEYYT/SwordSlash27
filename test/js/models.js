@@ -735,22 +735,23 @@ function peopleTex() {
 function peopleU(sh) { sh.uniforms.detMap = { value: peopleTex() }; sh.uniforms.surfA = { value: PP_U.a }; sh.uniforms.surfB = { value: PP_U.b }; sh.uniforms.surfC = { value: PP_U.c }; }
 function creatureMat(detK = 1, people = false) {
   const m = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 1, metalness: 0, envMapIntensity: 1.0, emissive: '#000000' });
-  const det = detailTex(), det2 = detailTex2(), rim = new THREE.Color(0, 0, 0); m.rim = rim;   // [polish] rim: coloured edge light (attack tell, boss phase 2); a uniform, so no extra shader variant
+  const det = detailTex(), det2 = detailTex2(), rim = new THREE.Color(0, 0, 0); m.rim = rim; const stN = { value: 0 }, stP = { value: Array.from({ length: 6 }, () => new THREE.Vector4(0, 0, 0, 1)) }, stC = { value: new THREE.Color(0x860d08) }; m.stain = { stN, stP, stC };   // [polish] rim: coloured edge light (attack tell, boss phase 2); a uniform, so no extra shader variant
   m.onBeforeCompile = (sh) => {
-    sh.uniforms.rimCol = { value: rim };
+    sh.uniforms.rimCol = { value: rim }; Object.assign(sh.uniforms, m.stain);   // [gore] where this body was hit (rest-pose space), nothing to pay while it is clean
     sh.uniforms.detMap = { value: det }; sh.uniforms.detMap2 = { value: det2 };
     sh.uniforms.surfA = { value: SURF_U.a }; sh.uniforms.surfB = { value: SURF_U.b }; sh.uniforms.surfC = { value: SURF_U.c }; sh.uniforms.detK = { value: detK };
     if (people) peopleU(sh);   // [vis]
     sh.vertexShader = sh.vertexShader.replace('#include <common>', `#include <common>
 attribute float glow; attribute vec2 pbr; attribute float surf;
 uniform vec4 surfA[${SURF_LIST.length}]; uniform vec4 surfB[${SURF_LIST.length}]; uniform vec4 surfC[${SURF_LIST.length}]; uniform float detK;
-varying float vGlow; varying vec2 vPbr; varying vec3 vObjP; varying vec3 vObjN; varying vec4 vSA; varying vec4 vSB; varying vec3 vSC;`)
+varying float vGlow; varying vec2 vPbr; varying vec3 vObjP; varying vec3 vObjN; varying vec4 vSA; varying vec4 vSB; varying vec3 vSC; varying vec3 vRest;`)
       .replace('#include <begin_vertex>', `#include <begin_vertex>
 vGlow = glow; vPbr = pbr; int si = int(surf + 0.5); vSA = surfA[si]; vSB = surfB[si]; vSC = surfC[si].xyz;
-vObjP = position * vSA.w * detK; vObjN = normal;`);
+vObjP = position * vSA.w * detK; vObjN = normal; vRest = position;`);
     sh.fragmentShader = sh.fragmentShader.replace('#include <common>', `#include <common>
 uniform sampler2D detMap; uniform sampler2D detMap2; uniform vec3 rimCol;
-varying float vGlow; varying vec2 vPbr; varying vec3 vObjP; varying vec3 vObjN; varying vec4 vSA; varying vec4 vSB; varying vec3 vSC;
+varying float vGlow; varying vec2 vPbr; varying vec3 vObjP; varying vec3 vObjN; varying vec4 vSA; varying vec4 vSB; varying vec3 vSC; varying vec3 vRest;
+uniform float stN; uniform vec4 stP[6]; uniform vec3 stC; float wetK = 0.0;
 float detH;
 vec3 detBump(vec3 pos, vec3 n, float h, float k) {
   vec3 dpdx = dFdx(pos), dpdy = dFdy(pos);
@@ -773,9 +774,14 @@ vec3 detBump(vec3 pos, vec3 n, float h, float k) {
     detH = (dot(s, vSA.xyz) + dot(s2, vSC)) / max(0.001, wa + wb);
     diffuseColor.rgb *= clamp(1.0 + vSB.y * (detH - 0.5) * 2.0, 0.25, 1.6);
   }
+  if (stN > 0.0) {   // [gore] blood on the body: ragged patch with runs below it
+    for (int i = 0; i < 6; i++) { if (float(i) >= stN) break; vec3 d = vRest - stP[i].xyz; float r = stP[i].w; if (d.y < 0.0) d.y *= 0.42 + 0.3 * sin((vRest.x + vRest.z) * 55.0 / (0.6 + r)); wetK = max(wetK, 1.0 - length(d) / r); }
+    float e1 = sin(vRest.x * 61.0 + vRest.y * 23.0) * sin(vRest.y * 47.0 + vRest.z * 31.0) * sin(vRest.z * 71.0 - vRest.x * 19.0); wetK = smoothstep(0.12, 0.34, wetK + e1 * 0.22 + (detH - 0.5) * 0.3);
+    diffuseColor.rgb = mix(diffuseColor.rgb, stC, wetK * 0.92);
+  }
   if (vGlow > 1.9) diffuseColor.rgb *= 0.25;   // [vis] a light source is not lit by the sun as well`)
-      .replace('#include <roughnessmap_fragment>', 'float roughnessFactor = clamp(vPbr.x + vSB.z * (0.5 - detH) * 0.6, 0.04, 1.0);')
-      .replace('#include <metalnessmap_fragment>', 'float metalnessFactor = vPbr.y;')
+      .replace('#include <roughnessmap_fragment>', 'float roughnessFactor = mix(clamp(vPbr.x + vSB.z * (0.5 - detH) * 0.6, 0.04, 1.0), 0.55, wetK);')
+      .replace('#include <metalnessmap_fragment>', 'float metalnessFactor = vPbr.y * (1.0 - wetK);')
       .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
   if (vSB.x > 0.0) normal = detBump(-vViewPosition, normal, detH, vSB.x);`)
       .replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
@@ -785,7 +791,7 @@ vec3 detBump(vec3 pos, vec3 n, float h, float k) {
   totalEmissiveRadiance += vColor.rgb * (vSB.w > 0.5 ? vec3(1.0) : gc * gc) * min(vGlow, 0.62 + 0.09 * vGlow) * glowK;   // [final] soft ceiling`);
     sh.fragmentShader = sh.fragmentShader.replace('#include <lights_fragment_end>', GREY_SKY.replace('0.28)', '1.0 - 0.72 * metalnessFactor)'));   // [vis] armour is the same steel as the blades: no royal blue sky in it
   };
-  m.customProgramCacheKey = () => 'ss27creature7';
+  m.customProgramCacheKey = () => 'ss27creature8';
   return m;
 }
 function shadowFlags(o, cast = true, recv = true) { o.castShadow = cast; o.receiveShadow = recv; o.userData.castShadow = cast; o.userData.receiveShadow = recv; }
@@ -1480,6 +1486,14 @@ function makeCreature(typeId, R, P) {
     setWindup(s) { st.wu = P.wuTime = Math.max(0.2, s); },   // [polish] real length of the coming telegraph, so the pose peaks exactly when the blow lands
     setAura(hex) { st.aura = hex == null ? null : (st.aura || new THREE.Color()).set(hex); if (hex == null) mat.rim?.setRGB(0, 0, 0); },   // [polish] phase 2 edge light
     flash(k = 1) { st.flash = Math.max(st.flash, k); },
+    /** [gore] a hit at a world point leaves a mark there that moves with the body (r in metres) */
+    stain(p, r = 0.16, hex) {
+      const S = mat.stain; if (!S || !caps.length) return; let best = null, bd = 1e9;
+      for (const c of self.capsules()) { _lv.subVectors(c.b, c.a); const t = clamp(_gx.subVectors(p, c.a).dot(_lv) / Math.max(1e-6, _lv.lengthSq()), 0, 1), d = _gx.addScaledVector(_lv, -t).length() - c.r; if (d < bd) { bd = d; best = c; } }
+      const bone = B[best.def.bone], i = bones.indexOf(bone), inv = mesh.skeleton.boneInverses[i]; if (!inv) return;
+      bone.worldToLocal(_lv.copy(p)).applyMatrix4(_sm.copy(inv).invert());   // where that spot is in the rest pose
+      const k = S.stI = ((S.stI ?? -1) + 1) % 6; S.stP.value[k].set(_lv.x, _lv.y, _lv.z, r); S.stN.value = Math.min(6, S.stN.value + 1); if (hex != null) S.stC.value.setHex(hex);
+    },
     lookAt(p) { if (p) { lookTarget.copy(p); looking = true; } else looking = false; },
     update(dt) {
       st.t += dt;
@@ -1544,7 +1558,7 @@ function makeCreature(typeId, R, P) {
   self.update(0);
   return self;
 }
-const _lv = new V3(), _tq = new THREE.Quaternion(), _gx = new V3();
+const _lv = new V3(), _tq = new THREE.Quaternion(), _gx = new V3(), _sm = new THREE.Matrix4();
 const TELLS = { attack: 1, attack2: 1, slam: 1, spikes: 1 };   // [polish]
 // [polish] measured on the finished rigs: how far the soles stood in the ground, and how far each death clip left the body in (or above) it (m)
 const GROUND = {   // type: [soles, die clip, die2 clip]

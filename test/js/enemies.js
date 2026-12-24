@@ -916,7 +916,7 @@ function finReact(e, dt) {
     if (e.finK === 'greatsword' && !e.isBoss && e.radius < 0.75) { const h = 0.24 * THREE.MathUtils.smoothstep(e.finEl, 0.52, 0.8), up = e.finT > 0 ? h : 0; e.pos.y += up - e.finY; if (e.finY > 0.1 && !up) { game.audio?.play?.('thud', { pos: e.pos, vol: 1 }); fxRing(e.pos, 0.2, 1.5, 0.35, 0xc8b89a); } e.finY = up; }   // [kills] lifted on the blade, then dropped
     if (e.finT <= 0 && e.dead && e.finV) {   // [kills]
       if (e.finK === 'axe' || e.finK === 'katana') {
-        let ok = false; try { ok = !!game.combat?.kills?.split(e, { style: e.finK, n: e.finV.n, c: e.finV.c, slide: e.finV.s, d: e.finV.d, hex: e.finHex ?? undefined }); } catch (err) { console.warn('[enemies] split', err); }
+        let ok = false; try { ok = !!game.combat?.kills?.split(e, { style: e.finK, n: e.finV.n, c: e.finV.c, slide: e.finV.s, d: e.finV.d, hex: e.finHex ?? undefined }); if (ok) game.blood?.cut?.(e, e.finV.c, e.finV.s, e.finV.d); } catch (err) { console.warn('[enemies] split', err); }
         if (ok) { e.finT = 0; e.cut = true; r.rotation.z = 0; e.deadT = Math.max(e.deadT, 1.6); if (e.finK === 'katana') { game.audio?.play?.('parry', { pos: e.pos, vol: 0.6, pitch: 1.2 }); game.combat?.sparks?.(e.finV.c, 22, 0x9fdcff, 3); } return; }
       } else if (e.finK === 'spear') { e.flyV = e.isBoss ? 1.2 : e.radius > 0.75 ? 2.6 : 6; }
     }
