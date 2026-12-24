@@ -36,7 +36,7 @@ export function init(g) {
     get twoHanded() { return st.twoHanded; }, get gripped() { return st.gripped; }, get limp() { return st.limp; },
     get speed() { return st.speed; }, get factor() { return st.factor; },
     base, tip, prevBase, prevTip, guardBase, get solid() { return solid; }, get pushed() { return !!solid && holder.visible && solid.push > 0.004; },
-    baseDamage, swingFactor, sparks: burst, guards, bladeNear, rebuild: () => { weaponKey = ''; }, update, segSegDist,
+    baseDamage, swingFactor, sparks: burst, motes, guards, bladeNear, rebuild: () => { weaponKey = ''; }, update, segSegDist,
     hitEnemy, flashBlade,
     // [u6] final-hit finisher: active while the blade is guided through a defeated target; timeScale = local slow-motion factor
     get finisher() { return F; }, get finisherActive() { return !!F?.active; }, get timeScale() { return hitStop > 0 ? 0.06 : F ? F.ts : 1; },   // [final] + hit-stop on heavy hits (enemies/sparks only, never the view)
@@ -141,6 +141,15 @@ function burst(at, n = 14, color = 0xffc070, speed = 3) {
     const s = sparks[sparkHead = (sparkHead + 1) % SPARK_N];
     s.p.copy(at); s.v.set(Math.random() - 0.5, Math.random() * 0.9 - 0.1, Math.random() - 0.5).normalize().multiplyScalar(speed * (0.4 + Math.random()));
     s.gr = 9.8; s.sz = 1.25; s.life = s.max = 0.2 + Math.random() * 0.35; s.r = _col.r; s.g = _col.g; s.b = _col.b;
+  }
+}
+/** [feel] slow lights that rise and go out: a body of light drifting away */
+function motes(at, n = 2, color = 0xffe0a0) {
+  const c = _tmpColor.setHex(color);
+  for (let i = 0; i < n; i++) {
+    const s = sparks[sparkHead = (sparkHead + 1) % SPARK_N];
+    s.p.set(at.x + (Math.random() - 0.5) * 0.12, at.y + (Math.random() - 0.5) * 0.12, at.z + (Math.random() - 0.5) * 0.12); s.v.set((Math.random() - 0.5) * 0.35, 0.25 + Math.random() * 0.45, (Math.random() - 0.5) * 0.35);
+    s.gr = -0.5; s.sz = 0.8 + Math.random() * 0.8; s.life = s.max = 0.7 + Math.random() * 0.7; s.r = c.r; s.g = c.g; s.b = c.b;
   }
 }
 // [final] ---- hit feel: light taps vs heavy blows ----

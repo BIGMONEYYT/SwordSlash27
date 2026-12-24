@@ -561,7 +561,8 @@ function createRemote(opts = {}) {
     idx: remoteSeq++, lod: -1, wantLod: 1, dist: 1e9, inView: true, cast: false, alive: true, fade: null, acc: 0 };
   REMOTES.add(inst);
   const tq = Q(), _wp = V(), _wq = Q(), _ws = V();
-  const keyFor = (lod) => (armorId ?? 'none') + '|h|' + lod + (lod > 0 ? '|' + wKey : '');
+  const face = (opts.face | 0) % 5;   // [vis] which of the five faces
+  const keyFor = (lod) => (armorId ?? 'none') + '|h' + face + '|' + lod + (lod > 0 ? '|' + wKey : '');
   function dropLods() { for (let i = 0; i < 3; i++) { const b = inst.Bs[i]; if (b) { b.dispose(); inst.Bs[i] = null; } } inst.B = null; inst.fade = null; inst.lod = -1; }
   function getLod(lod, force) {   // built LOD body or null (at most one geometry build per frame unless forced)
     const k = keyFor(lod); let b = inst.Bs[lod];
@@ -572,7 +573,7 @@ function createRemote(opts = {}) {
     try {
       buildsThisFrame++;
       const w = weapon;
-      const nb = M.buildPlayerBody(armorId, { head: true, lod, cacheKey: k, weapon: lod > 0 && w && M.weaponLodParts ? () => M.weaponLodParts(w, lod) : null });
+      const nb = M.buildPlayerBody(armorId, { head: true, face, lod, cacheKey: k, weapon: lod > 0 && w && M.weaponLodParts ? () => M.weaponLodParts(w, lod) : null });
       nb.key = k; nb.mesh.name = 'remoteBody' + lod; nb.mesh.visible = false; game.scene.add(nb.mesh);
       if (b) b.dispose(); inst.Bs[lod] = nb; return nb;
     } catch (e) { console.error('[body] remote build failed', e); return null; }

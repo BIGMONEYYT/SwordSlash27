@@ -680,7 +680,8 @@ function buildAvatarFor(r) {
 // [u4] other players use the SAME body as the local player (body.js instance: hands gripping the weapon, IK arms, walking legs)
 function bodyAvatar(r, wdef) {
   const BD = game.body; if (!BD?.createRemote || !game.models?.buildPlayerBody) return null;
-  const rb = BD.createRemote({ armorId: r.armor ?? null });
+  let fh = 0; for (const c of String(r.uid || r.pid)) fh = (fh * 31 + c.charCodeAt(0)) >>> 0;   // [vis] everyone keeps their own face
+  const rb = BD.createRemote({ armorId: r.armor ?? null, face: fh % 5 });
   rb.setWeapon(wdef, r.wupg | 0, r.dom);
   const root = new T.Group(); root.name = 'remotePlayer:' + r.pid;
   return {
