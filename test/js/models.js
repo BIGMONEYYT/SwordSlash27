@@ -476,19 +476,19 @@ export function buildWeapon(itemDef = {}, opts = {}) {
         const pts = head === 'bearded'
           ? [[0.015, 0.032], [W * 0.55, 0.036], [W * 0.92, 0.06, W, 0.05], [W * 1.06, -0.01, W * 0.96, -0.085], [W * 0.75, -0.05], [W * 0.45, -0.034], [0.015, -0.03]]
           : [[0.015, 0.028], [W * 0.5, 0.03], [W * 1.02, 0.085, W * 0.98, 0.08], [W * 1.1, 0.0, W * 0.98, -0.08], [W * 1.02, -0.085, W * 0.5, -0.03], [0.015, -0.028]];
-        const g = extrudeShape(pts, 0.012, 0.0045, 8);
+        const g = extrudeShape(s < 0 ? pts.map(q => q.map((v, i) => i % 2 ? v : -v)) : pts, 0.012, 0.0045, 8);   // mirror the outline, not the mesh (a negative scale turns the faces inside out)
         // taper: thin out toward the edge
         const p = g.attributes.position;
-        for (let i = 0; i < p.count; i++) { const x = p.getX(i); const k = 1 - 0.75 * smooth(0.02, W * 0.95, x); p.setZ(i, p.getZ(i) * k); }
+        for (let i = 0; i < p.count; i++) { const x = Math.abs(p.getX(i)); const k = 1 - 0.75 * smooth(0.02, W * 0.95, x); p.setZ(i, p.getZ(i) * k); }
         g.computeVertexNormals();
-        return X(g, [0, hy, 0], [0, 0, 0], [s, 1, 1]);
+        return X(g, [0, hy, 0]);
       };
-      const bits = [{ geo: bit(1), color: '#ffffff' }];
-      if (head === 'double') bits.push({ geo: bit(-1), color: '#ffffff' });
-      else fitParts.push({ geo: X(cone(0.012, 0.05, 6), [-0.045, hy, 0], [0, 0, Math.PI / 2]) });  // back spike
+      const bits = [{ geo: bit(-1), color: '#ffffff' }];   // the cutting edge sits on -X: local +X points up and back at the holder (GRIP_Q in combat.js)
+      if (head === 'double') bits.push({ geo: bit(1), color: '#ffffff' });
+      else fitParts.push({ geo: X(cone(0.012, 0.05, 6), [0.045, hy, 0], [0, 0, -Math.PI / 2]) });  // back spike
       add(boxUV(mergeParts(bits, { colors: true })), bladeMat(look.metal, rarity, 1));
       if (glow) fitParts.push({ geo: X(sph(0.012, 10, 8), [0, hy, 0.02]), gem: true });
-      base.set(0, 0.0, 0); tip.set(W * 0.9, hy, 0); hitBase = new V3(0, hy - 0.06, 0);
+      base.set(0, 0.0, 0); tip.set(-W * 0.9, hy, 0); hitBase = new V3(0, hy - 0.06, 0);
     }
   } else {
     // ---------------- hilted blades ----------------

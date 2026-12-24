@@ -72,7 +72,7 @@ function fallbackWeapon(d) {
   const h = new THREE.Mesh(new THREE.CylinderGeometry(0.016, 0.018, handle, 8), wood); h.position.y = two && d.type === 'spear' ? handle / 2 - 0.45 : handle / 2 - 0.08 - (two ? 0.18 : 0); g.add(h);
   const gd = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.025, 0.035), metal); gd.position.y = 0.09; if (d?.type !== 'spear') g.add(gd);
   const bl = new THREE.Mesh(new THREE.BoxGeometry(d?.type === 'axe' ? 0.03 : 0.05, len, 0.008), metal); bl.position.y = 0.1 + len / 2; g.add(bl);
-  if (d?.type === 'axe') { const hd = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.14, 0.01), metal); hd.position.set(0.07, 0.1 + len - 0.1, 0); g.add(hd); }
+  if (d?.type === 'axe') { const hd = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.14, 0.01), metal); hd.position.set(-0.07, 0.1 + len - 0.1, 0); g.add(hd); }
   const second = two ? new THREE.Vector3(0, d.type === 'spear' ? -0.35 : -0.2, 0) : null;
   return { group: g, gripOffset: new THREE.Vector3(), secondGrip: second, base: new THREE.Vector3(0, 0.12, 0), tip: new THREE.Vector3(0, 0.1 + len, 0), length: len,
     dispose() { g.traverse((o) => { o.geometry?.dispose?.(); }); metal.dispose(); wood.dispose(); } };
@@ -148,6 +148,7 @@ let hitStop = 0, dragT = 0, tailT = 0; const waves = [];
 // steer = how far the hands turn the weapon away from the main hand (filtered: relative motion only, so swings don't lag),
 // sagV = angular velocity of a two-hander dropping out of one hand, relT = time since the second hand let go
 let gripRef = null, steer = null, sagV = null, relT = 9;
+let slackT = 0, swingT = 0;   // [grip] how long the second hand has been open
 const HIT_MAT = { slagbrute: 'stone', thundergolem: 'stone', ashcrawler: 'armor', rimesentinel: 'armor', stormknight: 'armor', caeric: 'armor', isveld: 'armor', gnarlroot: 'wood', mossling: 'wood' };
 /** strength 0..1.3 of a hit: swing speed x weapon weight; >= 0.72 (or a solid crit) counts as heavy */
 function hitPower(f, crit) { const p = f * (0.74 + 0.2 * Math.min(3, typeInfo?.mass || 1.2)) + (crit ? 0.12 : 0); return p; }
@@ -334,9 +335,13 @@ function update(dt) {
     }
     dOff = Math.min(dOff, dStraight);
     const dHands = oh.pos.distanceTo(mh.pos); let grab = false;
-    if (!st.gripped && oh.connected && oh.squeeze > 0.35 && (dOff < 0.18 || (oh.pressed.squeeze && dOff < 0.27))) { st.gripped = grab = true; if (weapon.grips) weapon.secondGrip.copy(weapon.grips[front ? 1 : 0]); inp.haptic(offHand, 0.75, 45); inp.haptic(mainHand, 0.4, 35); }
-    if (st.gripped && (oh.squeeze < 0.2 || dHands > Math.abs(weapon.secondGrip.y) + 0.42)) {   // the full weight drops into the main hand
-      st.gripped = false; relT = 0; inp.haptic(offHand, 0.2, 30); inp.haptic(mainHand, 0.55, 90);
+    if (!st.gripped && oh.connected && oh.squeeze > 0.35 && (dOff < 0.24 || (oh.pressed.squeeze && dOff < 0.4))) { st.gripped = grab = true; slackT = 0; if (weapon.grips) weapon.secondGrip.copy(weapon.grips[front ? 1 : 0]); inp.haptic(offHand, 0.75, 45); inp.haptic(mainHand, 0.4, 35); }
+    // [grip] once held it stays held: only really opening the hand lets go. Fingers that loosen for a moment in a swing, hands drifting
+    // apart, or a controller the headset can't see for a moment (behind the head, one behind the other) don't drop it
+    const seen = !!(oh.grip && oh.connected), slack = !seen || oh.squeeze < 0.12;
+    slackT = slack ? slackT + dt : 0; swingT = Math.max(oh.vel.length(), mh.vel.length()) > 1 ? 0.4 : swingT - dt;   // swingT: still counts as swinging at the turning point
+    if (st.gripped && slackT > (!seen ? 0.7 : swingT > 0 ? 0.35 : 0.1)) {   // the full weight drops into the main hand
+      st.gripped = false; slackT = 0; relT = 0; inp.haptic(offHand, 0.2, 30); inp.haptic(mainHand, 0.55, 90);
       sagV.set(0, 0, 0);
     }
     if (st.gripped) {
@@ -350,7 +355,7 @@ function update(dt) {
       // the main hand say nothing useful: there the main hand decides, faded in, so nothing ever snaps over
       const ang = gripRef.angleTo(_a), k = THREE.MathUtils.smoothstep(dHands, 0.06, 0.15) * (1 - THREE.MathUtils.smoothstep(ang, 1.2, 2.3));
       _q3.setFromUnitVectors(gripRef, _a); if (k < 1) _q3.slerp(_qI, 1 - k);
-      steer.slerp(_q3, 1 - Math.exp(-dt * Math.min(70, 14 + 170 * steer.angleTo(_q3))));   // hand tremor is smoothed away, real steering is not
+      if (seen) steer.slerp(_q3, 1 - Math.exp(-dt * Math.min(70, 14 + 170 * steer.angleTo(_q3))));   // hand tremor is smoothed away, real steering is not
       _q.copy(_q2).multiply(steer);
       rate = 80 / mass; st.limp = false;
     } else {
