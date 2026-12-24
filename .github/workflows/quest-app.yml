@@ -52,7 +52,9 @@ jobs:
       - name: Build
         working-directory: quest-app
         run: |
-          chmod +x gradlew && ./gradlew assembleRelease --no-daemon
+          chmod +x gradlew
+          grep -rl 'jcenter()' --include=*.gradle . | xargs -r sed -i 's/jcenter()/mavenCentral()/'   # jcenter is closed
+          for i in 1 2 3 4; do ./gradlew assembleRelease --no-daemon && break; [ $i = 4 ] && exit 1; echo "retry $i"; sleep $((i*45)); done   # download servers sometimes answer 'too many requests'
           "$ANDROID_HOME/build-tools/35.0.0/zipalign" -f -p 4 app/build/outputs/apk/release/app-release-unsigned.apk aligned.apk
           "$ANDROID_HOME/build-tools/35.0.0/aapt2" dump badging aligned.apk | grep -E "^package|sdkVersion|targetSdk|application-label:|uses-permission|headtracking|launchable"
           "$ANDROID_HOME/build-tools/35.0.0/aapt2" dump xmltree --file AndroidManifest.xml aligned.apk | grep -E -A1 "excludeFromRecents|supportedDevices|APP_MODE|category"
