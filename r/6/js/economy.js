@@ -289,13 +289,27 @@ export function applyTrade(myOffer, theirOffer) {
 }
 
 /* ---------------- loot ---------------- */
+let dry = 0;   // [polish] kills in a row without any drop
 function rollLoot(e) {
   const ITEMS = Object.values(items());
   const floorIdx = typeof e.floor === 'number' ? e.floor : parseInt(String(e.floor || game.world?.area || 'floor1').replace(/\D/g, '')) || 1;
   const fl = D().FLOORS?.[floorIdx - 1]; const [lo, hi] = fl?.levelRange || [1, 10];
   if (D().rollLoot) {
-    let ids = []; try { ids = D().rollLoot(floorIdx, !!e.isBoss) || []; } catch (_) {}
-    for (const id of ids) { const d = def(id); if (!d) continue; addItem(id, 0, { silent: true }); toast('Loot: ' + d.name + '!', d.rarity); game.audio?.play?.('loot'); }
+    let ids = []; try { ids = D().rollLoot(floorIdx, !!e.isBoss, { typeId: e.typeId, level: game.state.level }) || []; } catch (_) {}
+    if (e.enemy?.minion) ids = [];   // [polish] a boss's summoned helpers can't be farmed for gear
+    for (const id of ids) {
+      const d = def(id); if (!d) continue;
+      dry = 0;
+      // [polish] no pile of copies: a plain piece you already own (or a full backpack) turns straight into its crystal
+      const full = game.state.inventory.length >= 120;
+      if (full || ((d.rarity === 'common' || d.rarity === 'uncommon') && game.state.inventory.some((x) => x.id === id))) { const y = salvageYield({ id, upg: 0 }); addCrystal(y.id, y.count); toast(`${full ? 'Backpack full' : 'Spare ' + d.name}: +${y.count} ${tierName(y.tier)} ${y.kind} crystal${y.count > 1 ? 's' : ''}`, y.tier); continue; }
+      addItem(id, 0, { silent: true }); toast('Loot: ' + d.name + '!', d.rarity); game.audio?.play?.('loot');
+    }
+    if (e.enemy?.minion || !D().rollCrystal) return;
+    // [polish] crystals: often, and never more than two empty kills in a row; mostly ones that fit your gear
+    const c = ids.length && !e.isBoss ? null : D().rollCrystal(floorIdx, !!e.isBoss, { weapon: equipped('weapon')?.def, armor: equipped('armor')?.def }, dry);
+    if (c) { dry = 0; addCrystal(c.id, c.n); const [kind, tier] = c.id.split('_'); toast(`+${c.n} ${tierName(tier)} ${kind} crystal${c.n > 1 ? 's' : ''}`, tier); } else if (!ids.length) dry++;
+    return;
   } else if (Math.random() < (e.isBoss ? 1 : 0.05)) {
     const pool = ITEMS.filter((d) => (d.level || 1) >= lo - 2 && (d.level || 1) <= hi && (d.price || 0) > 0);
     if (pool.length) {

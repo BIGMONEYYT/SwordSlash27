@@ -1,5 +1,7 @@
 // SwordSlash 27 RPG — life.js [anim] (Helper 3): ambient life. Hub townspeople + courier + sparring guards, wildlife on the floors.
 // Everything here is LOCAL ONLY (never networked), gives no XP and can't be attacked. Models: models.buildPerson(look), animals.buildAnimal(kind).
+// [polish] talkers = the same people as npc-like records { role, name, pos, obj, model, mover, reach, actor } for ui.js (Y) and dialogue.js;
+// hold(n, on): stop, turn to the player, go on afterwards. canTalk(n): false while a guard lies on the ground.
 // api: { people, animals, spar, update(dt), clear() }   Loads per area on 'areaChanged', disposes on leaving.
 let game, THREE, V3;
 let actors = [], queue = [], spar = null, props = [], areaId = null, animalsMod = null, seq = 0;
@@ -49,7 +51,7 @@ export async function init(g) {
 }
 const api = {
   get actors() { return actors; }, get people() { return actors.filter((a) => a.type === 'person'); }, get animals() { return actors.filter((a) => a.type === 'animal'); },
-  get spar() { return spar; }, clear, update, flush, RUN_LOOP, NODES, EDGES,
+  get spar() { return spar; }, talkers: [], version: 0, hold, canTalk, clear, update, flush, RUN_LOOP, NODES, EDGES,
 };
 export default api;
 let arriving = null;
@@ -59,7 +61,7 @@ async function flush() { await arriving; while (queue.length) { const f = queue.
 function clear() {
   for (const a of actors) { a.root.removeFromParent(); try { a.model.dispose?.(); } catch (e) { /* ignore */ } }
   for (const m of props) { m.removeFromParent(); m.geometry.dispose(); m.material.dispose(); }
-  actors = []; queue = []; props = []; spar = null;
+  actors = []; queue = []; props = []; spar = null; api.talkers.length = 0; api.version++;
 }
 async function onArea(area) {
   const s = ++seq; clear(); areaId = area;
@@ -117,11 +119,26 @@ function step(a, dt, collide = true) {
   const x = a.pos.x, z = a.pos.z; game.world.collide(a.pos, a.rad); return Math.hypot(a.pos.x - x, a.pos.z - z) < 0.4 * d + 1e-4;
 }
 
+/* ===================================================== [polish] talking to the player */
+function addTalker(a, look, reach = 2.3) {
+  const n = { id: 'life:' + look.id, role: look.id, name: look.id, pos: a.pos, obj: a.root, model: a.model, interactPos: null, mover: true, reach, actor: a };
+  a.hold = false; a.saying = false; api.talkers.push(n); api.version++; return a;
+}
+function hold(n, on) { const a = n?.actor; if (!a || a.hold === !!on) return; a.hold = !!on; a.saying = false; if (on) { if (a.state === 'talk' && a.mate) a.mate.t = Math.min(a.mate.t, 0.4); } else { a.model.lookAt?.(null); if (a.think === villager) { a.state = 'walk'; a.chatT = rnd(12, 24); } } }
+function canTalk(n) { const a = n?.actor; if (!a) return false; if (!spar || (a !== spar.g[0] && a !== spar.g[1])) return true; return a.hold || !(spar.phase === 'won' || spar.phase === 'rise' || (spar.phase === 'swing' && spar.out === 'down')); }
+/** standing with the player: brake, turn, look at them, gesture while speaking */
+function held(a, dt) {
+  accel(a, 0, dt, 9); step(a, dt);
+  if (a.speed < 1.3) turnTo(a, yawTo(a, _head.x, _head.z), 6, dt);
+  anim(a, a.speed > 2 ? 'run' : a.speed > 0.25 ? 'walk' : a.saying ? 'talk' : 'idle');
+  a.model.lookAt?.(_head);
+}
+
 /* ===================================================== townspeople */
 const person = (look) => { const m = game.models?.buildPerson?.(look); if (!m) throw new Error('no buildPerson'); return m; };
 function addVillager(look, at, to) {
   const n = NODES[at];
-  addActor('person', person(look), n[0], n[1], Math.atan2(NODES[to][0] - n[0], NODES[to][1] - n[1]), { think: villager, node: at, next: to, prev: at, state: 'walk', off: rnd(-0.5, 0.5), pace: rnd(1.05, 1.35), chatT: rnd(4, 14), idleN: 'idle' });
+  addTalker(addActor('person', person(look), n[0], n[1], Math.atan2(NODES[to][0] - n[0], NODES[to][1] - n[1]), { think: villager, node: at, next: to, prev: at, state: 'walk', off: rnd(-0.5, 0.5), pace: rnd(1.05, 1.35), chatT: rnd(4, 14), idleN: 'idle' }), look);
 }
 function villager(a, dt) {
   a.t -= dt; a.chatT -= dt;
@@ -132,6 +149,8 @@ function villager(a, dt) {
     const err = turnTo(a, yawTo(a, tx, tz), 2.6, dt);
     let want = a.pace * Math.max(0.15, Math.cos(Math.min(1.5, err)));
     if (aheadBlocked(a, 1.3)) want = 0;
+    if (a.seenT > 0) { a.seenT -= dt; if ((a.waited = (a.waited || 0) + dt) < 4) { accel(a, 0, dt, 2.5); step(a, dt); turnTo(a, yawTo(a, _head.x, _head.z), 3, dt); anim(a, a.speed > 0.2 ? 'walk' : 'idle'); a.model.lookAt?.(_head); return; } }   // [polish] you walked up to them: they stop a moment
+    else a.waited = 0;
     if (want === 0) { a.stuck = (a.stuck || 0) + dt; if (a.stuck > 2.5) { a.stuck = 0; const p = a.prev; a.prev = a.next; a.next = p; } } else a.stuck = 0;
     accel(a, want, dt, 2.2); step(a, dt);
     anim(a, a.speed > 0.2 ? 'walk' : 'idle');
@@ -141,9 +160,9 @@ function villager(a, dt) {
       if (Math.random() < 0.35) { a.state = 'rest'; a.t = rnd(3, 7); a.idleN = Math.random() < 0.5 ? 'idle2' : 'idle'; a.face = a.yaw + rnd(-1, 1); }
     }
     if (a.chatT < 0) {   // meet somebody nearby: both stop and talk
-      for (const b of actors) if (b !== a && b.think === villager && b.state !== 'talk' && b.chatT < 4) {
+      for (const b of actors) if (b !== a && b.think === villager && !b.hold && b.state !== 'talk' && b.chatT < 4) {
         const d = Math.hypot(b.pos.x - a.pos.x, b.pos.z - a.pos.z);
-        if (d < 3.2 && d > 0.9) { const T = rnd(7, 13); for (const [p, o, k] of [[a, b, 0], [b, a, 1]]) { p.state = 'talk'; p.t = T; p.mate = o; p.lead = k; p.swap = rnd(2, 3.5); } break; }
+        if (d < 3.2 && d > 0.9) { const T = rnd(7, 13); for (const [p, o, k] of [[a, b, 0], [b, a, 1]]) { p.state = 'talk'; p.t = T; p.mate = o; p.lead = k; p.swap = rnd(2, 3.5); } game.emit('lifeMeet', { a, b }); break; }
       }
     }
   } else {
@@ -165,13 +184,18 @@ function aheadBlocked(a, d) {
   for (const b of actors) if (b !== a && test(b.pos.x, b.pos.z)) return true;
   return false;
 }
+/** [polish] people never stand inside each other: whoever is free to move steps aside */
+function apart(a, dt) {
+  if (a.hold) return;
+  for (const b of actors) if (b !== a && !b.sp) { const dx = a.pos.x - b.pos.x, dz = a.pos.z - b.pos.z, d = Math.hypot(dx, dz); if (d < 0.62 && d > 1e-3) { const k = (0.62 - d) * Math.min(1, dt * 8) / d; a.pos.x += dx * k; a.pos.z += dz * k; } }
+}
 function buildCrate() {
   const g = new THREE.BoxGeometry(CRATE.w, CRATE.h, CRATE.d); const map = game.modules?.textures?.tex?.('planks') || null;
   const m = new THREE.Mesh(g, new THREE.MeshStandardMaterial({ color: '#b89a78', map, roughness: 0.9 }));
   m.position.set(CRATE.x, ground(CRATE.x, CRATE.z) + CRATE.h / 2 - 0.01, CRATE.z); m.castShadow = false; m.receiveShadow = true; m.userData.receiveShadow = true;
   game.scene.add(m); props.push(m);
 }
-function addCourier() { addActor('person', person(COURIER), RUN_LOOP[0][0], RUN_LOOP[0][1], 0, { think: courier, i: 1, state: 'run', laps: 0, rad: 0.25 }); }
+function addCourier() { addTalker(addActor('person', person(COURIER), RUN_LOOP[0][0], RUN_LOOP[0][1], 0, { think: courier, i: 1, state: 'run', laps: 0, rad: 0.25 }), COURIER, 3.2); }
 function courier(a, dt) {
   a.t -= dt;
   if (a.state === 'rest') { accel(a, 0, dt, 5); step(a, dt); turnTo(a, a.face, 2, dt); anim(a, a.speed > 0.3 ? 'walk' : a.lookN); if (a.t <= 0) a.state = 'run'; return; }
@@ -185,6 +209,7 @@ function courier(a, dt) {
   const err = turnTo(a, yawTo(a, w[0], w[1]), 4.2, dt);
   let want = 3.5 * Math.max(0.3, Math.cos(Math.min(1.4, err))); if (aheadBlocked(a, 1.5)) { a.stuck = (a.stuck || 0) + dt; want = Math.min(want, 1.4); a.yaw += dt * 2.4; a.dodgeT = 0.5; }   // swerve round people
   else if (a.dodgeT > 0) { a.dodgeT -= dt; a.yaw += dt * 3.4; }
+  if (a.seenT > 0) { a.seenT -= dt; want = Math.min(want, 1.9); }   // [polish]
   accel(a, want, dt, 5); step(a, dt);
   anim(a, a.speed > 2 ? 'run' : a.speed > 0.2 ? 'walk' : 'idle');
   if (Math.hypot(w[0] - a.pos.x, w[1] - a.pos.z) < (w[2] ? 0.35 : 0.8)) {
@@ -198,7 +223,7 @@ function courier(a, dt) {
 function addGuard(i) {
   const s = i ? 1 : -1; const a = addActor('person', person(GUARDS[i]), SPAR.x + s * 2.3, SPAR.z, s > 0 ? -Math.PI / 2 : Math.PI / 2, { think: null, side: s, rad: 0.3 });
   if (!spar) spar = { g: [], phase: 'ready', t: 1, n: 0, atk: 0, out: 'block', max: 4 };
-  spar.g[i] = a;
+  spar.g[i] = a; addTalker(a, GUARDS[i], 3.2);
 }
 function goTo(a, x, z, sp, dt, face) {   // walk (also backwards / sideways) while keeping the eyes on the opponent
   const dx = x - a.pos.x, dz = z - a.pos.z, d = Math.hypot(dx, dz), s = Math.min(d, sp * dt);
@@ -208,6 +233,13 @@ function goTo(a, x, z, sp, dt, face) {   // walk (also backwards / sideways) whi
 function updateSpar(dt) {
   const S = spar; if (!S || !S.g[0] || !S.g[1]) return; S.t -= dt; S.clk = (S.clk || 0) + dt;
   const [A, B] = S.g, at = S.g[S.atk], df = S.g[S.atk ^ 1];
+  const close = !A.hold && !B.hold && (S.phase === 'ready' || S.phase === 'close' || S.phase === 'guard') && Math.min(Math.hypot(_head.x - A.pos.x, _head.z - A.pos.z), Math.hypot(_head.x - B.pos.x, _head.z - B.pos.z)) < (S.pause ? 1.5 : 1.2);
+  if (A.hold || B.hold || close) {   // [polish] drill paused: the one you talk to faces you, the other rests and listens (also when you step into their ring)
+    S.pause = true; S.phase = 'ready'; S.rung = false; S.done = false;
+    for (const g of S.g) if (!g.hold) { turnTo(g, yawTo(g, _head.x, _head.z), 3, dt); anim(g, 'idle'); g.model.lookAt?.(_head); }
+    return;
+  }
+  if (S.pause) { S.pause = false; S.t = 0.9; S.clk = 0; A.model.lookAt?.(null); B.model.lookAt?.(null); }
   const next = (p, t) => { S.phase = p; S.t = t; S.clk = 0; S.done = false; };
   switch (S.phase) {
     case 'ready': for (const g of S.g) { turnTo(g, yawTo(g, (g === A ? B : A).pos.x, (g === A ? B : A).pos.z), 4, dt); anim(g, 'combat_idle'); } if (S.t <= 0) next('close', 5); break;
@@ -325,7 +357,8 @@ export function update(dt) {
     a.acc += dt; a.tick++;
     if (a.dist > 20 && (a.tick & (vis ? 1 : 7))) continue;   // half rate beyond 20 m, a trickle when hidden
     const d = Math.min(0.12, a.acc); a.acc = 0;
-    try { a.think?.(a, d); } catch (e) { if (!a._err) { a._err = 1; console.warn('[life] think', e); } }
+    try { if (a.hold && a.state !== 'hop') held(a, d); else a.think?.(a, d); } catch (e) { if (!a._err) { a._err = 1; console.warn('[life] think', e); } }
+    if (a.think && !a.sp && a.state !== 'hop') apart(a, d);
     a.pos.y = ground(a.pos.x, a.pos.z) + a.lift; a.root.rotation.y = a.yaw;
     if (a.sp) {   // four legs: tilt the body with the ground so no foot hangs or sinks
       const L = a.sp.len, W = a.rad * 0.6, sn = Math.sin(a.yaw), cs = Math.cos(a.yaw), k = 1 - Math.exp(-d * 9), air = a.state === 'jump' ? 0.4 : 1;

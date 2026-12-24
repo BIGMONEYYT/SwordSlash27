@@ -4,9 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>SwordSlash 27</title>
-<link rel="icon" type="image/png" sizes="64x64" href="r/5/assets/favicon.png">
-<link rel="icon" type="image/png" sizes="192x192" href="r/5/assets/icon-192.png">
-<link rel="apple-touch-icon" href="r/5/assets/icon-180.png">
+<link rel="icon" type="image/png" sizes="64x64" href="r/6/assets/favicon.png">
+<link rel="icon" type="image/png" sizes="192x192" href="r/6/assets/icon-192.png">
+<link rel="apple-touch-icon" href="r/6/assets/icon-180.png">
 <link rel="manifest" href="manifest.webmanifest">
 <meta name="theme-color" content="#221a15">
 <style>
@@ -17,7 +17,7 @@
     padding-top: 7vh; box-sizing: border-box; color: #fbf1dc; text-shadow: 0 3px 12px #000a;
     background: radial-gradient(ellipse at 50% 0%, #4a3c33 0%, #2c231d 40%, #221a15 70%); }
   #menu::before { content: ''; position: absolute; left: 0; right: 0; top: 26vh; bottom: 0; z-index: -1;
-    background: linear-gradient(to bottom, #221a15 0%, #221a15cc 14%, #221a1500 42%), url(r/5/assets/menu_bg.jpg) center 10% / cover no-repeat; }
+    background: linear-gradient(to bottom, #221a15 0%, #221a15cc 14%, #221a1500 42%), url(r/6/assets/menu_bg.jpg) center 10% / cover no-repeat; }
   @media (min-aspect-ratio: 5/4) { #menu::before { top: 33vh; background-position: 0 0, center 4%; } }
   #menu h1 { margin: 0; font-size: clamp(40px, 7.4vw, 92px); letter-spacing: 0.14em; font-weight: 800; line-height: 1.05; text-align: center; padding-left: 0.14em; }
   #menu h2 { margin: 0.55em 0 0; font-size: clamp(18px, 3.1vw, 40px); letter-spacing: 0.34em; font-weight: 500; text-transform: uppercase; text-align: center; padding-left: 0.34em; opacity: 0.95; }
@@ -42,7 +42,7 @@
 } }
 </script>
 <link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js">
-<link rel="modulepreload" href="./r/5/js/main.js">
+<link rel="modulepreload" href="./r/6/js/main.js">
 <script defer src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
 </head>
 <body>
@@ -78,6 +78,6 @@
     new MutationObserver(() => { const t = note.textContent || ''; note.className = /could not|error|open this page/i.test(t) ? 'err' : ''; }).observe(note, { childList: true, characterData: true, subtree: true });
   })();
 </script>
-<script type="module" src="./r/5/js/main.js"></script>
+<script type="module" src="./r/6/js/main.js"></script>
 </body>
 </html>

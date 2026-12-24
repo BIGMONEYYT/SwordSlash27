@@ -20,10 +20,13 @@ const fmt = (n) => (Math.abs(n) >= 10000 ? (n / 1000).toFixed(n >= 100000 ? 0 : 
 /* ================= Panel ================= */
 // [shop] menus are depth-tested as if they were 40% nearer (same place and size for the eyes): a counter, post or wall right behind or
 // through the menu can no longer cut a piece out of it, while things really in front of your face still cover it
-export function nearDepth(mat) {
+// [polish] ONE depth policy for everything readable in the world: transparent, depthTest on, depthWrite off (menus on, they are opaque), fog off,
+// near factor by kind (0.6 menus + laser, 0.85 speech bubbles / name tags / HP bars) and a renderOrder of its own per layer:
+// ground signs 4 < glow 8 < name tag 15 < menus 20 < bubbles 24 < request popup 30 < laser 40 < dot 41 < fade 10000 < death screen 10001.
+export function nearDepth(mat, k = 0.6) {
   mat.onBeforeCompile = (sh) => { sh.vertexShader = sh.vertexShader.replace('#include <project_vertex>', `#include <project_vertex>
-  { vec4 nq = projectionMatrix * vec4( mvPosition.xyz * 0.6, 1.0 ); gl_Position.z = nq.z / nq.w * gl_Position.w; }`); };
-  mat.customProgramCacheKey = () => 'uinear'; return mat;
+  { vec4 nq = projectionMatrix * vec4( mvPosition.xyz * ${k.toFixed(2)}, 1.0 ); gl_Position.z = nq.z / nq.w * gl_Position.w; }`); };
+  mat.customProgramCacheKey = () => 'uinear' + k; return mat;
 }
 class Panel {
   constructor(name, pxW, pxH, meters, opts = {}) {
@@ -821,7 +824,7 @@ ui.inBackpackZone = () => false;   // [u4] shoulder-reach gesture removed (menu 
 ui._click = (id) => { for (const P of Object.values(panels)) { if (!P.visible) continue; if (P.dirty) P.redraw(); const w = P.widgets.find((w) => w.id === id); if (w) { w.onClick?.(); P.dirty = true; if (main.visible) main.dirty = true; return true; } } return false; };
 ui._widgets = (name) => { const P = panels[name]; if (P?.dirty) P.redraw(); return P ? P.widgets.map((w) => w.id) : []; };
 ui._redrawAll = () => { for (const P of Object.values(panels)) if (P.visible) P.redraw(); };
-ui.state = st;
+ui.state = st; ui.nearDepth = nearDepth;
 ui.panels = panels;
 // [u6] other modules (dialogue.js) can add world-locked panels that the laser pointer can click
 ui.addPanel = (name, pxW, pxH, meters, opts) => { const P = new Panel(name, pxW, pxH, meters, opts); panels[name] = P; panelList.push(P); game.scene.add(P.mesh); return P; };
@@ -831,7 +834,7 @@ function makePointer(hand) {
   const geo = new T.CylinderGeometry(0.0022, 0.0022, 1, 6, 1, true); geo.rotateX(Math.PI / 2); geo.translate(0, 0, -0.5);
   const line = new T.Mesh(geo, nearDepth(new T.MeshBasicMaterial({ color: 0xffe2a0, transparent: true, opacity: 0.75, toneMapped: false, depthWrite: false, fog: false })));
   line.renderOrder = 40; line.visible = false; line.frustumCulled = false;
-  const dot = new T.Mesh(new T.SphereGeometry(0.008, 10, 8), new T.MeshBasicMaterial({ color: 0xffffff, toneMapped: false, depthTest: false, fog: false }));
+  const dot = new T.Mesh(new T.SphereGeometry(0.008, 10, 8), nearDepth(new T.MeshBasicMaterial({ color: 0xffffff, transparent: true, toneMapped: false, fog: false })));   // [polish] transparent = drawn after the menu (as a solid it was painted over by the menu and the sky: no dot at all)
   dot.renderOrder = 41; dot.visible = false;
   game.scene.add(line, dot);
   return { hand, line, dot, hit: null, hoverW: null, hoverP: null, scrollT: 0, origin: new T.Vector3(), dir: new T.Vector3() };
@@ -877,8 +880,8 @@ function updatePointer(ptr, dt) {
   if (valid) {
     const w = hit.P.widgetAt(hit.x, hit.y); setHover(ptr, hit.P, w);
     ptr.line.visible = true; ptr.dot.visible = true;
-    ptr.line.position.copy(ptr.origin); ptr.line.quaternion.copy(src.quat); ptr.line.quaternion.multiply(_q.tilt); ptr.line.scale.set(1, 1, hit.t);
-    ptr.dot.position.copy(ptr.origin).addScaledVector(ptr.dir, hit.t - 0.002);
+    ptr.line.position.copy(ptr.origin); ptr.line.quaternion.copy(src.quat); ptr.line.quaternion.multiply(_q.tilt); ptr.line.scale.set(1, 1, Math.max(0.01, hit.t - 0.006)); const top = hit.P === deathP ? 10002 : 40; ptr.line.renderOrder = top; ptr.dot.renderOrder = top + 1; ptr.dot.material.depthTest = ptr.line.material.depthTest = hit.P.mat.depthTest;   // [polish] ends just before the page; over the death screen too
+    ptr.dot.position.copy(ptr.origin).addScaledVector(ptr.dir, hit.t - 0.006);
     ptr.line.material.color.setHex(w ? 0xffd070 : 0xbfb6d0);
     if (src.pressed?.trigger) click(ptr);
     ptr.scrollT -= dt; const sy = src.stick?.y || 0;
@@ -902,6 +905,12 @@ function makeGlow() {
   x.fillStyle = g; x.fillRect(0, 0, 4, 64);
   const tex = new T.CanvasTexture(c);
   const mat = new T.MeshBasicMaterial({ map: tex, color: 0xffb453, transparent: true, opacity: 0, blending: T.AdditiveBlending, depthWrite: false, side: T.DoubleSide, toneMapped: false, fog: false });
+  // [polish] soft sides: seen from close by the plain cylinder was a hard-edged yellow pane across the person
+  mat.onBeforeCompile = (sh) => {
+    sh.vertexShader = sh.vertexShader.replace('#include <common>', '#include <common>\nvarying float vRim;').replace('#include <project_vertex>', '#include <project_vertex>\n vRim = abs( dot( normalize( normalMatrix * normal ), normalize( mvPosition.xyz ) ) );');
+    sh.fragmentShader = sh.fragmentShader.replace('#include <common>', '#include <common>\nvarying float vRim;').replace('#include <opaque_fragment>', '#include <opaque_fragment>\n gl_FragColor.a *= smoothstep( 0.0, 0.9, vRim );');
+  };
+  mat.customProgramCacheKey = () => 'uiglow';
   const geo = new T.CylinderGeometry(1, 1, 1, 40, 1, true); geo.translate(0, 0.5, 0);
   const m = new T.Mesh(geo, mat); m.name = 'ui:interactGlow'; m.renderOrder = 8; m.visible = false; m.frustumCulled = false;
   m.userData.castShadow = false; m.userData.receiveShadow = false;
@@ -914,23 +923,46 @@ function findTarget() {
   // 1) standing on a portal / Rift Gate pad
   for (const p of w.portals || []) {
     if (!p?.pos) continue; const dx = _o.hp.x - p.pos.x, dz = _o.hp.z - p.pos.z; const r = (p.radius || 1) + 0.1;
-    if (dx * dx + dz * dz < r * r) return { kind: 'portal', key: p, p };
+    if (dx * dx + dz * dz < r * r) return (p._tg = p._tg || { kind: 'portal', key: p, p });
   }
-  // 2) the nearest NPC / interactable in reach
+  // 2) the nearest shop / interactable in reach
   let best = null, bd = 2.4;
   for (const n of w.npcs || []) {
     const a = n.interactPos, b = n.pos; let d = Infinity;
     if (a) d = Math.min(d, Math.hypot(a.x - _o.hp.x, a.z - _o.hp.z));
     if (b) d = Math.min(d, Math.hypot(b.x - _o.hp.x, b.z - _o.hp.z) - 0.3);
-    if (d < bd) { bd = d; best = { kind: 'npc', key: n, n }; }
+    if (d < bd) { bd = d; best = n; }
   }
-  return best;
+  // 3) [polish] the plaza people (life.js): only somebody you look at. The shop you stand at keeps you unless you turn your back on it.
+  const L = game.life?.talkers;
+  if (L && L.length) {
+    const yaw = yawOf(_q.hq), fx = -Math.sin(yaw), fz = -Math.cos(yaw);
+    const stone = best?.role === 'barter' ? Math.hypot(best.pos.x - _o.hp.x, best.pos.z - _o.hp.z) - 1.2 : 0;   // somebody between you and the Barter Stone comes first
+    if (!best || stone || facing(best.pos, fx, fz) < 0.2) {
+      let who = null, bs = 1e9;
+      for (let i = 0; i < L.length; i++) {
+        const n = L[i], d = Math.hypot(n.pos.x - _o.hp.x, n.pos.z - _o.hp.z), held = n === target?.n;
+        if (d > n.reach + (held ? 0.7 : 0) || !game.life.canTalk(n)) continue;
+        const c = facing(n.pos, fx, fz); if (c < (held ? 0.55 : 0.8) || (stone && !held && d > stone && facing(best.pos, fx, fz) > 0.75)) continue;
+        const s = d * 0.35 - c * 3 - (held ? 0.35 : 0);
+        if (s < bs) { bs = s; who = n; }
+      }
+      if (who) {
+        if (who !== passer) { passer = who; passT = game.time; }
+        if (game.time - passT >= 0.2 || who === target?.n) best = who;   // somebody just running past doesn't count
+      } else passer = null;
+    }
+  }
+  return best ? npcTarget(best) : null;
 }
+let passer = null, passT = 0;
+const facing = (p, fx, fz) => { const dx = p.x - _o.hp.x, dz = p.z - _o.hp.z, d = Math.hypot(dx, dz); return d < 0.3 ? 1 : (dx * fx + dz * fz) / d; };
+const npcTarget = (n) => (n._tg = n._tg || { kind: 'npc', key: n, n });
 function glowPlace(t) {
   if (t.kind === 'portal') { const p = t.p; _gp.x = p.pos.x; _gp.z = p.pos.z; _gp.y = Math.max(groundY(p.pos.x, p.pos.z, p.pos.y), p.pos.y || 0); _gp.r = (p.radius || 1) * 1.02; _gp.h = 1.5; _gp.col = 0x9fc4ff; return; }
   const n = t.n; let x = n.pos?.x ?? 0, z = n.pos?.z ?? 0;
   if (n.obj?.getWorldPosition) { n.obj.getWorldPosition(_v[5]); x = _v[5].x; z = _v[5].z; }
-  _gp.x = x; _gp.z = z; _gp.y = groundY(x, z, n.interactPos?.y ?? 0); _gp.r = n.role === 'barter' ? 1.65 : 0.6; _gp.h = n.role === 'barter' ? 2.4 : 2.0; _gp.col = 0xffb453;   // [polish] clear the new plinth  [final] the colour had slipped into this comment: no glow at the shops
+  _gp.x = x; _gp.z = z; _gp.y = groundY(x, z, n.interactPos?.y ?? 0); _gp.r = n.role === 'barter' ? 1.65 : n.mover ? 0.45 : 0.6; _gp.h = n.role === 'barter' ? 2.4 : n.mover ? 1.1 : 2.0; _gp.col = 0xffb453;   // [polish] clear the new plinth  [final] the colour had slipped into this comment: no glow at the shops
 }
 function interactWith(t) {
   const hand = interactHand();
@@ -961,14 +993,17 @@ function updateInteract(dt) {
     interactT = 0.1; const t = findTarget(); const key = t?.key || null;
     if (key !== targetKey) {
       targetKey = key; target = t;
-      if (t) { haptic(interactHand(), 0.22, 18); sfx('hover', { vol: 0.55 }); glowPlace(t); glowK = 0; }
+      if (t) { const soft = t.n?.mover; haptic(interactHand(), soft ? 0.12 : 0.22, 18); sfx('hover', { vol: soft ? 0.25 : 0.55 }); glowPlace(t); glowK = 0; }
     } else if (t) { target = t; glowPlace(t); }
   }
+  if (target?.n?.mover) glowPlace(target);   // [polish] the glow walks with them (10 times a second it stuttered along)
   // press Y (or B when left-handed)
   const inp = input(); const hand = interactHand(); const h = inp[hand];
   let pressed = !!(h?.connected && h.pressed?.b);
   if (keyInteract) { pressed = true; keyInteract = false; }
+  if (pressed && !target && !deathShown) { passT = -9; targetKey = null; target = findTarget(); passT = -9; target = target || findTarget(); if (target) { targetKey = target.key; glowPlace(target); } }   // [polish] Y at somebody hurrying past
   if (pressed && target && !deathShown) interactWith(target);
+  if (target?.n?.actor) target.n.actor.seenT = 0.3;   // life.js: they slow down for somebody who is looking at them
   // glow column (one additive draw, world-anchored)
   if (!glow) glow = makeGlow();
   const want = !!target && !game.loading; glowK = Math.max(0, Math.min(1, glowK + (want ? dt * 4 : -dt * 5)));
@@ -1071,6 +1106,7 @@ export function init(g) {
   deathP.mesh.renderOrder = 10001;   // above main.js's fade sphere
   ui.interactTravel = true;   // [u4] main.js: portals only by pressing Y on the pad (no walk-in travel)
   pointers.left = makePointer('left'); pointers.right = makePointer('right');
+  glow = makeGlow();   // [polish] exists from the start, so its shader is built behind the loading fade
   setupMouse();
   setupModeSelect();   // [u3] start-screen mode choice
   if (window.getDigitalGoodsService !== undefined) {   // [mode] installed app

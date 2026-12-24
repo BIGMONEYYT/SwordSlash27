@@ -589,15 +589,50 @@ function healthCheck() {
 }
 
 /* ======================= remotes / avatars ======================= */
+// [polish] last resort (models.js / body.js both failed): still a person in simple clothes with a face, hair, belt, arms, legs and the weapon
+// in the hand, never a ball on a tube. Everything hangs on the tracked head and hands.
 function fallbackAvatar() {
-  const g = new T.Group(); const mat = new T.MeshStandardMaterial({ color: 0xd8cfc0, roughness: 0.6 });
-  const head = new T.Mesh(new T.SphereGeometry(0.11, 14, 10), mat); const body = new T.Mesh(new T.CylinderGeometry(0.16, 0.12, 0.6, 10), mat);
-  const lh = new T.Mesh(new T.BoxGeometry(0.07, 0.09, 0.12), mat), rh = lh.clone();
-  g.add(head, body, lh, rh);
+  const g = new T.Group(), M = (c, r = 0.85) => new T.MeshStandardMaterial({ color: c, roughness: r }), geos = [], mats = [];
+  const skin = M(0xc99272, 0.6), cloth = M(0x5d6f58), dark = M(0x3a3028), boot = M(0x2e2119, 0.7), hair = M(0x3b2a1c); mats.push(skin, cloth, dark, boot, hair);
+  const add = (par, geo, m, p, s) => { geos.push(geo); const o = new T.Mesh(geo, m); if (p) o.position.set(...p); if (s) o.scale.set(...s); o.castShadow = true; o.userData.castShadow = true; par.add(o); return o; };
+  const ball = (par, m, p, s) => add(par, new T.SphereGeometry(1, 16, 12), m, p, s);
+  const head = new T.Group(), trunk = new T.Group(); g.add(head, trunk);
+  ball(head, skin, [0, 0.03, 0.06], [0.078, 0.1, 0.098]); ball(head, skin, [0, -0.045, 0.03], [0.062, 0.062, 0.068]); ball(head, hair, [0, 0.05, 0.072], [0.085, 0.092, 0.1]); ball(head, skin, [0, -0.03, -0.045], [0.012, 0.018, 0.014]);
+  for (const s of [-1, 1]) { ball(head, dark, [s * 0.031, 0, -0.034], [0.009, 0.007, 0.005]); ball(head, skin, [s * 0.077, -0.01, 0.07], [0.01, 0.026, 0.018]); }
+  add(head, new T.CylinderGeometry(0.05, 0.058, 0.14, 12), skin, [0, -0.13, 0.078]);
+  // trunk: origin at the neck, hangs down
+  ball(trunk, cloth, [0, -0.13, 0], [0.19, 0.16, 0.115]); add(trunk, new T.CylinderGeometry(0.165, 0.15, 0.34, 16), cloth, [0, -0.27, 0], [1, 1, 0.66]);
+  add(trunk, new T.CylinderGeometry(0.155, 0.158, 0.05, 16), dark, [0, -0.42, 0], [1, 1, 0.68]); add(trunk, new T.CylinderGeometry(0.15, 0.2, 0.18, 16), cloth, [0, -0.52, 0], [1, 1, 0.7]);
+  const seg = (m, r1, r2) => add(g, new T.CylinderGeometry(r2, r1, 1, 12), m), joint = (m, r) => ball(g, m, null, [r, r, r]);
+  const limbs = [-1, 1].map((s) => ({ s, up: seg(cloth, 0.052, 0.044), fo: seg(skin, 0.04, 0.03), el: joint(cloth, 0.045), sh: joint(cloth, 0.06), th: seg(dark, 0.082, 0.058), sn: seg(boot, 0.057, 0.042), kn: joint(dark, 0.058), ft: ball(g, boot, null, [0.045, 0.04, 0.12]) }));
+  const hand = (s) => { const h = new T.Group(); g.add(h); ball(h, skin, [s * 0.014, 0, 0.012], [0.03, 0.045, 0.05]); for (let i = 0; i < 4; i++) add(h, new T.TorusGeometry(0.026, 0.0105, 6, 10, Math.PI * 1.3), skin, [0, 0, -0.03 + i * 0.021]); ball(h, skin, [-s * 0.012, 0.032, -0.026], [0.012, 0.014, 0.03]); return h; };
+  const lh = hand(-1), rh = hand(1), v = () => new T.Vector3(), A = v(), B = v(), E = v(), D = v(), pole = v(), Y = v().set(0, 1, 0), eu = new T.Euler(), qy = new T.Quaternion(); let weapon = null;
+  const span = (o, a, b) => { D.subVectors(b, a); const l = D.length() || 1e-3; o.position.copy(a).addScaledVector(D, 0.5); o.quaternion.setFromUnitVectors(Y, D.divideScalar(l)); o.scale.set(1, l, 1); };
+  const bend = (a, b, p, l1, l2) => { D.subVectors(b, a); let d = D.length() || 1e-3; D.divideScalar(d); if (d > (l1 + l2) * 0.98) { l1 = l2 = d * 0.51; } const x = (l1 * l1 - l2 * l2 + d * d) / (2 * d), h = Math.sqrt(Math.max(0, l1 * l1 - x * x)); p.addScaledVector(D, -p.dot(D)).normalize(); return E.copy(a).addScaledVector(D, x).addScaledVector(p, h); };
+  let ph = 0, lx = null, lz = 0, amp = 0;
   return {
     root: g,
-    setPose(hp, hq, lp, lq, rp, rq) { head.position.copy(hp); head.quaternion.copy(hq); body.position.set(hp.x, hp.y - 0.5, hp.z); lh.position.copy(lp); lh.quaternion.copy(lq); rh.position.copy(rp); rh.quaternion.copy(rq); },
-    setArmor() {}, setWeapon() {}, dispose() { g.traverse((o) => o.geometry?.dispose?.()); mat.dispose(); },
+    setPose(hp, hq, lp, lq, rp, rq) {
+      head.position.copy(hp); head.quaternion.copy(hq); eu.setFromQuaternion(hq, 'YXZ'); qy.setFromAxisAngle(Y, eu.y);
+      trunk.quaternion.copy(qy); trunk.position.set(0, 0, 0.085).applyQuaternion(qy).add(hp); trunk.position.y -= 0.17;
+      const gy = game.world?.groundAt?.(hp.x, hp.z) ?? game.world?.heightAt?.(hp.x, hp.z) ?? hp.y - 1.62;
+      if (lx !== null) { const d = Math.hypot(hp.x - lx, hp.z - lz); if (d < 0.5) { ph += d * 4.2; amp += (Math.min(1, d * 60) - amp) * 0.15; } } lx = hp.x; lz = hp.z;
+      for (const L of limbs) {
+        A.set(L.s * 0.18, -0.06, 0).applyQuaternion(qy).add(trunk.position); B.set(L.s * 0.012, -0.01, 0.075).applyQuaternion(L.s < 0 ? lq : rq).add(L.s < 0 ? lp : rp);
+        bend(A, B, pole.set(L.s * 0.6, -0.7, 0.4).applyQuaternion(qy), 0.29, 0.26); L.sh.position.copy(A); L.el.position.copy(E); span(L.up, A, E); span(L.fo, E, B);
+        A.set(L.s * 0.09, -0.58, 0).applyQuaternion(qy).add(trunk.position); const c = Math.sin(ph + (L.s > 0 ? Math.PI : 0)) * amp;
+        B.set(L.s * 0.11, 0, -0.26 * c).applyQuaternion(qy).add(trunk.position); B.y = gy + 0.08 + Math.max(0, Math.cos(ph + (L.s > 0 ? Math.PI : 0))) * 0.1 * amp;
+        bend(A, B, pole.set(0, 0, -1).applyQuaternion(qy), 0.44, 0.42); L.kn.position.copy(E); span(L.th, A, E); span(L.sn, E, B); L.ft.position.set(0, -0.04, -0.06).applyQuaternion(qy).add(B); L.ft.quaternion.copy(qy);
+      }
+      lh.position.copy(lp); lh.quaternion.copy(lq); rh.position.copy(rp); rh.quaternion.copy(rq);
+    },
+    setArmor() {},
+    setWeapon(def) {
+      if (weapon) { try { weapon.dispose?.(); } catch (_) {} weapon.group.removeFromParent(); weapon = null; } if (!def) return;
+      try { weapon = game.models?.buildWeapon?.(def, {}); } catch (_) { weapon = null; } if (!weapon?.group) { weapon = null; return; }
+      weapon.group.quaternion.setFromUnitVectors(Y, D.set(0, 0.34, -0.94).normalize()); weapon.group.position.copy(weapon.gripOffset).negate().applyQuaternion(weapon.group.quaternion); rh.add(weapon.group);
+    },
+    dispose() { try { weapon?.dispose?.(); } catch (_) {} for (const o of geos) o.dispose(); for (const m of mats) m.dispose(); },
   };
 }
 function tagKeyOf(r) { return r.name + r.level + (r.zone === 'pvp' ? '#pvp' : ''); }   // [u3] red tag in PvP zones
@@ -611,6 +646,16 @@ function nameSprite(text, sub, pvp) {
   const tex = new T.CanvasTexture(c); tex.colorSpace = T.SRGBColorSpace;
   const s = new T.Sprite(new T.SpriteMaterial({ map: tex, transparent: true, depthWrite: false, toneMapped: false, fog: false })); s.scale.set(0.28, 0.07, 1); s.renderOrder = 15; return s;   // [u4] tiny, world-anchored above the head
 }
+function dropTag(t) { t.parent?.remove(t); try { t.material.map.dispose(); t.material.dispose(); } catch (_) {} }
+/* [polish] name tag: follows the head softly (no shake from tracking noise), keeps a readable size up to ~10 m, fades out far away.
+   Depth policy of world-anchored tags: tested against the world, never written, renderOrder 15 (nothing else shares that plane). */
+function placeTag(r, dt) {
+  const t = r.tag, h = r.v[0], cam = game.input?.head?.pos, d = cam ? cam.distanceTo(h) : 3, k = Math.min(3, Math.max(1, d / 3.2));
+  t.scale.set(0.28 * k, 0.07 * k, 1); const y = h.y + 0.265 + 0.035 * k, p = t.position;
+  if (dt <= 0 || !t.userData.on || Math.abs(p.x - h.x) + Math.abs(p.z - h.z) + Math.abs(p.y - y) > 0.8) { p.set(h.x, y, h.z); t.userData.on = true; }
+  else { p.x = h.x; p.z = h.z; const e = y - p.y; p.y += e * (1 - Math.exp(-dt * (4 + 120 * Math.abs(e)))); }
+  const o = Math.min(1, Math.max(0, (42 - d) / 10)); t.material.opacity = o; if (o <= 0) t.visible = false;
+}
 function ensureRemote(pid) {
   let r = remotes.get(pid); if (r) return r;
   r = { pid, name: 'Player',   // [u4] buf/off/flags/ext: snapshot interpolation + body extras
@@ -623,13 +668,13 @@ function ensureRemote(pid) {
 function buildAvatarFor(r) {
   if (r.avatar) { r.avatar.root.parent?.remove(r.avatar.root); try { r.avatar.dispose?.(); } catch (_) {} }
   let av = null; const wdef = r.weapon ? game.economy?.def?.(r.weapon) : null;
-  try { av = bodyAvatar(r, wdef); } catch (err) { console.warn('[net] remote body', err); av = null; }   // [u4] same body as the local player
+  if (!r.noBody) try { av = bodyAvatar(r, wdef); } catch (err) { console.warn('[net] remote body', err); av = null; }   // [u4] same body as the local player
   if (!av) try { av = game.models?.buildAvatar?.({ armorId: r.armor, weaponItem: wdef, upg: r.wupg }); } catch (err) { console.warn('[net] buildAvatar', err); }
-  if (!av?.root) av = fallbackAvatar();
+  if (!av?.root) { av = fallbackAvatar(); av.setWeapon(wdef); }
   r.avatar = av; if (!av.root.parent) game.scene.add(av.root); av.root.visible = r.hasPose;
   r.builtArmor = r.armor; r.builtWeapon = r.weapon;
-  if (r.tag) r.tag.parent?.remove(r.tag);
-  r.tag = tagFor(r); game.scene.add(r.tag); r.tagKey = tagKeyOf(r);
+  if (r.tag) dropTag(r.tag);
+  r.tag = tagFor(r); r.tag.visible = false; game.scene.add(r.tag); r.tagKey = tagKeyOf(r);
   try { av.nameTag?.(null); } catch (_) {}   // [u3] one tag only: net.js draws it (name, level, red in PvP zones)
 }
 // [u4] other players use the SAME body as the local player (body.js instance: hands gripping the weapon, IK arms, walking legs)
@@ -650,7 +695,7 @@ function dropRemote(pid) {
   const r = remotes.get(pid); if (!r) return; log('drop', pid);
   try { game.netsync?.forget?.(r); } catch (_) {}   // [u5]
   if (r.avatar) { r.avatar.root.parent?.remove(r.avatar.root); try { r.avatar.dispose?.(); } catch (_) {} }
-  if (r.tag) { r.tag.parent?.remove(r.tag); r.tag.material.map.dispose(); r.tag.material.dispose(); }
+  if (r.tag) dropTag(r.tag);
   remotes.delete(pid);
   if (trade?.with.pid === pid) closeTrade(r.name + ' left');
   if (duel?.opp === pid) endDuel(null, 'left');
@@ -1016,9 +1061,9 @@ const _zp = { x: 0, z: 0 };
 function zoneOf(pos) { if (gameMode !== 'pvp' || !pos) return 'safe'; try { return game.world?.zoneAt?.(pos) || 'safe'; } catch (_) { return 'safe'; } }
 function myHeadPos() { return game.input?.head?.pos || game.player?.headPos || null; }
 function retag(r) {
-  if (!r.tag) return; r.tag.parent?.remove(r.tag); try { r.tag.material.map.dispose(); r.tag.material.dispose(); } catch (_) {}
+  if (!r.tag) return; const vis = r.tag.visible; dropTag(r.tag);
   r.tag = tagFor(r); game.scene.add(r.tag); r.tagKey = tagKeyOf(r);
-  if (r.hasPose) r.tag.position.set(r.head.x, r.head.y + 0.3, r.head.z);
+  r.tag.visible = vis; if (r.hasPose) placeTag(r, 0);
 }
 function loadMode() {
   const q = new URLSearchParams(location.search).get('mode');
@@ -1211,11 +1256,12 @@ function sendFinisher(o) {
   const d = Math.round(Math.max(0.3, Math.min(2, +o.d || 0.9)) * 100) / 100;
   if (o.v) { const v = remotes.get(o.v); if (v) startHunch(v, d, game.input?.head?.pos); }
   if (!room || room.closed) return;
-  send(o.e != null ? { t: 'fin', e: o.e, d } : { t: 'fin', v: o.v, d });
+  const L = o.look, a3 = (v) => [v.x, v.y, v.z].map((x) => Math.round(x * 100) / 100);
+  send(o.e != null ? { t: 'fin', e: o.e, d, ...(L ? { k: L.k, n: a3(L.n), c: a3(L.c), s: a3(L.s), a: a3(L.d) } : null) } : { t: 'fin', v: o.v, d });   // [kills] + which finishing move and how the cut lies
 }
 function onFinisher(pid, r, m) {
   const d = Math.max(0.3, Math.min(2, +m.d || 0.9)), from = r?.head;
-  if (m.e != null) { try { game.enemies?.finisher?.(+m.e, { dur: d, from }); } catch (err) { console.warn('[net] fin', err); } return; }
+  if (m.e != null) { try { const v3 = (a) => (Array.isArray(a) && a.length === 3 && a.every((x) => Number.isFinite(x) && Math.abs(x) < 1e4) ? new T.Vector3(a[0], a[1], a[2]) : null); game.enemies?.finisher?.(+m.e, { dur: d, from, k: typeof m.k === 'string' ? m.k.slice(0, 12) : null, n: v3(m.n), c: v3(m.c), s: v3(m.s), d: v3(m.a) }); } catch (err) { console.warn('[net] fin', err); } return; }
   if (!m.v || isHidden(pid)) return;
   if (m.v === selfPid) { try { game.combat?.finisherVictim?.(d, from); } catch (_) {} return; }
   const v = remotes.get(m.v); if (v) startHunch(v, d, from);
@@ -1237,7 +1283,7 @@ function finHunch(r, S, dt) {   // bend the remote body over the blade: head dro
 //  0 u8 type=1 | 1 u8 sender slot (stamped by host/self) | 2 u16 seq | 4 u32 sender time ms
 //  8 f32x3 head pos | 20 i16x4 head quat | 28 i16x3 L pos (mm, rel. head) | 34 i16x4 L quat | 42 i16x3 R pos | 48 i16x4 R quat
 // 56 i16x3 blade base (mm rel. head) | 62 i16x3 blade tip | 68 i16x4 held-weapon (holder) quat | 76 u8x4 curls lTrig lGrip rTrig rGrip
-// 80 u16 flags (1 L tracked, 2 R tracked, 4 L pointing, 8 R pointing, 16 holding, 32 two-hand grip, 64 left-handed, 128 blade, 256 holder quat)
+// 80 u16 flags (1 L tracked, 2 R tracked, 4 L pointing, 8 R pointing, 16 holding, 32 two-hand grip, 64 left-handed, 128 blade, 256 holder quat, 512 second hand in front of the main hand)
 // 82 i16x2 head velocity x,z (cm/s) | 86 u16 hp | 88 u16 maxHp | 90 u16 reserved
 const PKT = 92, _pkt = new ArrayBuffer(PKT), _pd = new DataView(_pkt); let poseSeq = 0;
 const q16 = (v) => Math.max(-32767, Math.min(32767, Math.round((v || 0) * 32767)));
@@ -1255,7 +1301,7 @@ function encodePose() {
   const pt = (hd) => !!(ui && ((ui.wantsInput && ui.wantsInput(hd)) || (ui.isOpen && ui.isOpen())));
   try { if (pt('left')) f |= 4; if (pt('right')) f |= 8; } catch (_) {}
   const holding = !!(C?.weapon && C.holder?.visible);
-  if (holding) f |= 16; if (C?.twoHanded && C.gripped) f |= 32; if (me().settings?.dominant === 'left') f |= 64;
+  if (holding) f |= 16; if (C?.twoHanded && C.gripped) { f |= 32; if (C.weapon?.grips && C.weapon.secondGrip.y > 0) f |= 512; } if (me().settings?.dominant === 'left') f |= 64;
   const b = myBlade(); if (b) { wrel(56, b.base, hp); wrel(62, b.tip, hp); f |= 128; } else for (let o = 56; o < 68; o += 2) D.setInt16(o, 0, true);
   if (holding) { wq(68, C.holder.quaternion); f |= 256; } else for (let o = 68; o < 76; o += 2) D.setInt16(o, 0, true);
   const c8 = (v) => Math.max(0, Math.min(255, Math.round((v || 0) * 255)));
@@ -1279,7 +1325,7 @@ function onPose(pid, buf) {   // binary pose from another player (unreliable; ma
   const rp = (o, i) => { t[i] = hx + D.getInt16(o, true) / 1000; t[i + 1] = hy + D.getInt16(o + 2, true) / 1000; t[i + 2] = hz + D.getInt16(o + 4, true) / 1000; };
   t[0] = hx; t[1] = hy; t[2] = hz; rq(20, 3); rp(28, 7); rq(34, 10); rp(42, 14); rq(48, 17); rp(56, 21); rp(62, 24);
   const f = D.getUint16(80, true); r.blade.has = !!(f & 128);
-  _px[0] = D.getUint8(76) / 255; _px[1] = D.getUint8(77) / 255; _px[2] = D.getUint8(78) / 255; _px[3] = D.getUint8(79) / 255; _px[4] = f & 127;
+  _px[0] = D.getUint8(76) / 255; _px[1] = D.getUint8(77) / 255; _px[2] = D.getUint8(78) / 255; _px[3] = D.getUint8(79) / 255; _px[4] = f & 639;
   if (f & 256) { _px.length = 9; _px[5] = D.getInt16(68, true) / 32767; _px[6] = D.getInt16(70, true) / 32767; _px[7] = D.getInt16(72, true) / 32767; _px[8] = D.getInt16(74, true) / 32767; } else _px.length = 5;
   r.velX = D.getInt16(82, true) / 100; r.velZ = D.getInt16(84, true) / 100;
   r.hp = D.getUint16(86, true); r.maxHp = D.getUint16(88, true) || r.maxHp;
@@ -1341,9 +1387,11 @@ function updateRemotes(dt) {
       if (r.hasHQ) S.holderQuat.set(c[31], c[32], c[33], c[34]);
       const dom = f & 64 ? 'left' : 'right'; if (r.ext && dom !== r.dom) { r.dom = dom; av.setWeapon(r.weapon ? game.economy?.def?.(r.weapon) : null); }
       if (r.finT > 0 || r.finK) finHunch(r, S, dt);   // [u6] victim of a finisher: hunches over the blade
-      try { av.rb.update(dt); } catch (err) { if (!r.bodyErr) { r.bodyErr = 1; console.warn('[net] remote body', err); } }
+      S.front = !!(f & 512);   // [polish] second hand in front of the main hand (spears)
+      let ok = true; try { av.rb.update(dt); ok = !!av.rb.mesh; } catch (err) { ok = false; if (!r.bodyErr) console.warn('[net] remote body', err); }
+      if (ok) r.bodyErr = 0; else if ((r.bodyErr = (r.bodyErr || 0) + 1) > 30) { r.noBody = true; r.bodyErr = 0; buildAvatarFor(r); }   // [polish] a body that keeps failing is replaced, not left frozen or invisible
     } else { try { av.setPose(r.v[0], r.q[0], r.v[1], r.q[1], r.v[2], r.q[2]); } catch (_) {} }
-    if (r.tag) r.tag.position.set(r.v[0].x, r.v[0].y + 0.3, r.v[0].z);
+    if (r.tag) placeTag(r, dt);
   }
 }
 export function update(dt) {

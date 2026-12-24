@@ -160,8 +160,9 @@ export function instancedLod(group, src, { farGeo = null, lodDist = 26, maxDist 
 
 /* ---------------- grass ---------------- */
 // io = all tufts of the wrapping tile (x, z, turn, size) ; attr = the instanced attribute that is drawn
-export function grassCull(geo, attr, io, { tile, fade, hd, info, h }, U) {
+export function grassCull(geo, attr, io, { tile, fade, hd, info, h, water = null }, U) {
   const n = io.length / 4, out = attr.array, MOVE = 1; attr.setUsage(THREE.DynamicDrawUsage);
+  const RINGS = 6, ring = new Uint8Array(n), pick = new Uint16Array(n), start = new Uint32Array(RINGS + 1);   // [perf] nearest tufts first: what they cover is never shaded
   const W = info.w, fr = (x) => x - Math.floor(x);
   addView({ fill() {
     const cx = VIEW.pos.x, cz = VIEW.pos.z, R = fade * VIEW.k; U.fadeR.value = R; let k = 0;
@@ -174,9 +175,12 @@ export function grassCull(geo, attr, io, { tile, fade, hd, info, h }, U) {
       const den = (hd[o + 1] * (1 - fx) + hd[o + 5] * fx) * (1 - fz) + (hd[q + 1] * (1 - fx) + hd[q + 5] * fx) * fz;
       if (den <= 0) continue;
       const rnd = fr(io[i * 4 + 3] * 7.31 + Math.floor(wx / T) * 0.31 + Math.floor(wz / T) * 0.57); if (rnd > den + 0.03 && rnd < 0.98) continue;   // the shader makes the exact decision
+      if (water !== null) { const u = io[i * 4 + 3], y = (hd[o] * (1 - fx) + hd[o + 4] * fx) * (1 - fz) + (hd[q] * (1 - fx) + hd[q + 4] * fx) * fz; if (y - 0.04 + h * (0.65 + 0.7 * u) * (0.8 + 0.4 * fr(u * 3.7)) < water - 0.1) continue; }   // all of it under water
       if (!inCone(wx, hd[o] + h * 0.5, wz, 0.8 + h * 0.5, MOVE)) continue;
-      out[k * 4] = ax; out[k * 4 + 1] = az; out[k * 4 + 2] = io[i * 4 + 2]; out[k * 4 + 3] = io[i * 4 + 3]; k++;
+      ring[k] = Math.min(RINGS - 1, Math.floor(Math.sqrt(dx * dx + dz * dz) / R * RINGS)); pick[k++] = i;
     }
+    start.fill(0); for (let a = 0; a < k; a++) start[ring[a] + 1]++; for (let a = 1; a <= RINGS; a++) start[a] += start[a - 1];
+    for (let a = 0; a < k; a++) { const i = pick[a] * 4, b = start[ring[a]]++ * 4; out[b] = io[i]; out[b + 1] = io[i + 1]; out[b + 2] = io[i + 2]; out[b + 3] = io[i + 3]; }
     geo.instanceCount = k; if (!k) return;
     attr.clearUpdateRanges(); attr.addUpdateRange(0, k * 4); attr.needsUpdate = true;
   } }, MOVE);
