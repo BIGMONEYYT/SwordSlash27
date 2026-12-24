@@ -39,7 +39,8 @@ export function init(g) {
     baseDamage, swingFactor, sparks: burst, motes, guards, bladeNear, rebuild: () => { weaponKey = ''; }, update, segSegDist,
     hitEnemy, flashBlade,
     // [u6] final-hit finisher: active while the blade is guided through a defeated target; timeScale = local slow-motion factor
-    get finisher() { return F; }, get finisherActive() { return !!F?.active; }, get timeScale() { return hitStop > 0 ? 0.06 : F ? F.ts : 1; },   // [final] + hit-stop on heavy hits (enemies/sparks only, never the view)
+    get trailMaterial() { return trail?.material; },   // [play]
+    get finisher() { return F; }, get finisherActive() { return !!F?.active; }, get timeScale() { return (hitStop > 0 ? 0.06 : F ? F.ts : 1) * (game.slowmo ?? 1); }   /* [play] slowmo: training yard slider */,   // [final] + hit-stop on heavy hits (enemies/sparks only, never the view)
     celebrate,
     finisherVictim, startFinisher,
   });
@@ -80,9 +81,10 @@ function fallbackWeapon(d) {
 }
 function rebuildIfNeeded() {
   const s = game.state; const pref = s?.settings?.dominant === 'left' ? 'left' : 'right';
-  const uid = s?.equipped?.weapon; const it = uid ? s.inventory?.find((i) => i.uid === uid) : null;
+  const uid = s?.equipped?.weapon; const loan = game.player?.loan?.weapon;   // [play] borrowed weapon (versus, trials, training yard)
+  const it = loan || (uid ? s.inventory?.find((i) => i.uid === uid) : null);
   const d = it ? D.ITEMS[it.id] : null;
-  const key = (d ? d.id + ':' + (it.upg || 0) : 'none') + ':' + pref + (game.blood?.on ? ':b' : '');   // [blood] re-dress the blade when the setting changes
+  const key = (d ? d.id + ':' + (it.upg || 0) : 'none') + ':' + pref + (loan ? ':l' + (loan.scale || 1) : '') + (game.blood?.on ? ':b' : '');   // [blood] re-dress the blade when the setting changes
   if (key === weaponKey) return;
   weaponKey = key; mainHand = pref; offHand = pref === 'right' ? 'left' : 'right';
   if (weapon) { try { game.blood?.undressWeapon?.(weapon); } catch (e) { /* ignore */ } holder.remove(weapon.group); try { weapon.dispose?.(); } catch (e) { /* ignore */ } weapon = null; }   // [blood] undress
@@ -91,6 +93,7 @@ function rebuildIfNeeded() {
   let w = null;
   try { w = game.models?.buildWeapon ? game.models.buildWeapon(d, { upg: it.upg || 0 }) : null; } catch (e) { console.warn('[combat] buildWeapon failed', e); }
   if (!w || !w.group) w = fallbackWeapon(d);
+  if (loan?.scale && loan.scale !== 1) scaleWeapon(w, loan.scale);   // [play]
   if (!w.base) w.base = new THREE.Vector3(0, 0.12, 0);
   if (!w.tip) w.tip = new THREE.Vector3(0, 0.12 + (w.length || typeInfo?.reach || 0.85), 0);
   if (typeInfo?.hands === 2 && !w.secondGrip) w.secondGrip = new THREE.Vector3(0, d.type === 'spear' ? -0.35 : -0.2, 0);
@@ -103,9 +106,17 @@ function rebuildIfNeeded() {
   try { game.blood?.dressWeapon?.(w); } catch (e) { console.warn('[combat] blood dress', e); }   // [blood] wet-blade tint (cloned metal materials, compiled at equip time)
 }
 
+/** [play] training yard: a giant or a toy-sized weapon (the sizes used for hits and contact are baked in, the groups stay unscaled) */
+function scaleWeapon(w, k) {
+  if (!w.base) w.base = new THREE.Vector3(0, 0.12, 0); if (!w.tip) w.tip = new THREE.Vector3(0, 0.12 + (w.length || 0.85), 0);
+  const inner = new THREE.Group(); inner.scale.setScalar(k); for (const c of [...w.group.children]) inner.add(c); w.group.add(inner);
+  const done = new Set(); for (const v of [w.base, w.tip, w.hitBase, w.gripOffset, w.secondGrip, ...(w.grips || [])]) if (v?.isVector3 && !done.has(v)) { done.add(v); v.multiplyScalar(k); }
+}
+
 /* ---------------- damage ---------------- */
 function baseDamage() {
   if (!def) return 3;
+  if (item?.dmg) return item.dmg;   // [play] loaned gear hits equally hard at every level
   return def.dmg * D.upgradeMult(item?.upg || 0) * (game.skills?.dmgMult?.() ?? 1);
 }
 function swingFactor(speed = st.speed) {
@@ -268,7 +279,8 @@ function updateTrail(dt) {
   const want = weapon && !st.limp && holder.visible ? THREE.MathUtils.smoothstep(st.speed, 2.2 * kk, 5.5 * kk) : 0;
   flashT -= dt;
   s.k = flashT > 0 && flashColor != null ? Math.max(want, 0.45) : want;
-  const col = flashT > 0 && flashColor != null ? trailFlash.set(flashColor).lerp(trailColor, 0.35) : trailColor;
+  const lk = game.looks?.trail?.() || null, own = lk ? lk.c : trailColor, tA = lk ? lk.a : TRAIL_ALPHA;   // [play] bought trail colours (looks.js)
+  const col = flashT > 0 && flashColor != null ? trailFlash.set(flashColor).lerp(own, 0.35) : own;
   const P = trailPos.array, Cc = trailCol.array; let any = false;
   const smp = (i) => trailBuf[(trailHead - Math.max(0, Math.min(TRAIL_N - 1, i)) + TRAIL_N) % TRAIL_N];
   for (let i = 0; i < TRAIL_N - 1; i++) {
@@ -278,7 +290,7 @@ function updateTrail(dt) {
       crPt(e0.b, e1.b, e2.b, e3.b, f, cA); crPt(e0.t, e1.t, e2.t, e3.t, f, cB);
       const age = trailClock - (e1.at + (e2.at - e1.at) * f);
       const life = Math.max(0, 1 - age / TRAIL_LIFE);
-      const k = (e1.k + (e2.k - e1.k) * f) * life * life * TRAIL_ALPHA;
+      const k = (e1.k + (e2.k - e1.k) * f) * life * life * tA;
       if (k > 0.004) any = true;
       const o = col_i * 6, q = col_i * 8;
       P[o] = cA.x; P[o + 1] = cA.y; P[o + 2] = cA.z; P[o + 3] = cB.x; P[o + 4] = cB.y; P[o + 5] = cB.z;
@@ -415,7 +427,7 @@ function update(dt) {
 }
 
 // [solid] what a creature is made of, whose bodies are solid for my blade, and the hum of leaning on something
-function enemyMat(e) { const m = HIT_MAT[e.typeId]; return m || 'flesh'; }
+function enemyMat(e) { const m = HIT_MAT[e.typeId]; return m || e.def?.mat || 'flesh'; }   // [play] def.mat
 const _foes = [];
 function foes() {
   const N = game.net, peer = game.player?.inDuel; if (!N) return null;
@@ -443,6 +455,7 @@ function checkClashes() {
     } else if (ev.kind === 'world' || ev.kind === 'ground') {
       if (hv < 0.12 || st.limp || (clashCd.get('w') || 0) > now) continue; clashCd.set('w', now + 0.18);
       game.input.haptic(mainHand, 0.25 + 0.7 * hv, 45); if (st.gripped) game.input.haptic(offHand, 0.2 + 0.6 * hv, 45);
+      if (game.area === 'hub') game.emit('townHit', { mat: ev.mat });   // [play] a secret deed
       if (ev.mat === 'stone') { burst(clashPt, 5 + (hv * 12 | 0), 0xffc878, 2.6); game.audio?.play?.('hitStone', { pos: clashPt, vol: 0.25 + 0.6 * hv }); }
       else if (ev.mat === 'earth') game.audio?.play?.('thud', { pos: clashPt, vol: 0.12 + 0.3 * hv, pitch: 1.6 });
       else if (ev.mat === 'steel') { burst(clashPt, 6 + (hv * 10 | 0), 0xffd27a, 2.8); game.audio?.play?.('clang', { pos: clashPt, vol: 0.2 + 0.4 * hv }); }
@@ -598,7 +611,8 @@ function startFinisher(kind, obj, caps, hitCap) {
   F.id = kind === 'enemy' ? obj.id : null; F.peer = kind === 'player' ? obj.peerId : null;
   const [, , , t4] = finTimes();
   const holdFor = F.reactAt;              // [kills] when the target falls, flies off or comes apart
-  const look = { k: F.style, n: F.n, c: F.C, s: F.sd, d };
+  F.hex = game.looks?.killHex?.() ?? null;   // [play] bought colour of the last light
+  const look = { k: F.style, n: F.n, c: F.C, s: F.sd, d, hex: F.hex };
   F.from.copy(head.pos);
   if (kind === 'enemy') { try { game.enemies?.finisher?.(obj.id, { dur: holdFor, from: head.pos, ...look }); } catch (err) { console.warn('[combat] finisher hook', err); } }
   try { game.net?.sendFinisher?.(kind === 'enemy' ? { e: obj.id, d: holdFor, look } : { v: obj.peerId, d: holdFor }); } catch (err) { /* offline */ }
@@ -634,7 +648,7 @@ function finPose(dt, mh) {
 }
 /** [kills] sound, sparks and lines at the turning points of a finishing move */
 function finEvent(ev) {
-  const at = F.entry, snd = (n, o) => game.audio?.play?.(n, { pos: at, ...o }), col = K.colorOf(F.style), r = Math.min(1.1, F.r);
+  const at = F.entry, snd = (n, o) => game.audio?.play?.(n, { pos: at, ...o }), col = F.hex ?? K.colorOf(F.style), r = Math.min(1.1, F.r);
   const buzz = (k, ms) => { game.input.haptic(mainHand, k, ms); if (st.gripped) game.input.haptic(offHand, k, ms); };
   if (ev === 'bite') {
     F.ev = 1;

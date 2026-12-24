@@ -155,7 +155,7 @@ void main() {
 /** e: enemy whose model turns to light ; o: { n (cut plane), c (point on it), slide (way the blade went), d (into the target), style } */
 export function split(e, o) {
   const mesh = e.model?.mesh; if (!mesh?.isSkinnedMesh || !mesh.parent || !mesh.geometry.attributes.color) return false;
-  const h = Math.max(0.8, e.model.height || 1.7), S = { e, mesh, t: 0, T: (e.isBoss ? 1.7 : 1.15) * (o.style === 'katana' ? 1.1 : 1), n: o.n.clone().normalize(), c: o.c.clone(), slide: o.slide.clone(), d: o.d.clone().setY(0).normalize(), k: Math.min(2.4, h / 1.7), foot: e.pos.y, style: o.style, fx: 0, halves: [] };
+  const h = Math.max(0.8, e.model.height || 1.7), S = { e, mesh, t: 0, T: (e.isBoss ? 1.7 : 1.15) * (o.style === 'katana' ? 1.1 : 1), n: o.n.clone().normalize(), c: o.c.clone(), slide: o.slide.clone(), d: o.d.clone().setY(0).normalize(), k: Math.min(2.4, h / 1.7), foot: e.pos.y, style: o.style, hex: o.hex ?? colorOf(o.style), fx: 0, halves: [] };   // [play] hex
   if (S.n.y < 0) S.n.negate();
   // the target staggered while the blade went through: lay the cut (almost) through the middle of the body as it stands now
   { let best = null, bs = -1; for (const c of e.capsules?.() || []) { if (c.part && c.part !== 'body') continue; const v = c.r * (1 + c.a.distanceTo(c.b)); if (v > bs) { bs = v; best = c; } } if (best) { _a.addVectors(best.a, best.b).multiplyScalar(0.5).sub(S.c); S.c.addScaledVector(S.n, _a.dot(S.n) * 0.9); } }
@@ -163,7 +163,7 @@ export function split(e, o) {
   if (free.length < 2) end(splits[0]);   // three at once is plenty: the oldest is almost gone
   for (const side of [1, -1]) {
     const m = free.pop(), g = new T.SkinnedMesh(mesh.geometry, m); g.bindMode = mesh.bindMode; g.bind(mesh.skeleton, mesh.bindMatrix); g.position.copy(mesh.position); g.quaternion.copy(mesh.quaternion); g.scale.copy(mesh.scale);
-    g.userData._gfxProxy = true; g.frustumCulled = false; g.castShadow = g.receiveShadow = false; g.name = 'killHalf'; m.uniforms.uN.value.copy(S.n); m.uniforms.uC.value.copy(S.c); m.uniforms.uS.value = side; m.uniforms.uL.value.set(colorOf(S.style)); m.uniforms.uH.value = S.k; mesh.parent.add(g); S.halves.push(g);
+    g.userData._gfxProxy = true; g.frustumCulled = false; g.castShadow = g.receiveShadow = false; g.name = 'killHalf'; m.uniforms.uN.value.copy(S.n); m.uniforms.uC.value.copy(S.c); m.uniforms.uS.value = side; m.uniforms.uL.value.set(S.hex); m.uniforms.uH.value = S.k; mesh.parent.add(g); S.halves.push(g);
   }
   mesh.visible = false; splits.push(S); step(S, 0); return true;
 }
@@ -185,7 +185,7 @@ function step(S, dt) {
     U.uM.value.setPosition(px - _p.v.x + off.x, py - _p.v.y + off.y, pz - _p.v.z + off.z);
     U.uK.value = Math.min(1, S.t / 0.16) * 0.8; U.uF.value = u < 0.38 ? 0 : (u - 0.38) / 0.62 * 1.02;
   });
-  S.fx -= dt; if (dt > 0 && S.fx <= 0 && u > 0.2 && u < 0.95) { S.fx = 0.07; const r = (S.e.radius || 0.4) * 1.1, h = (S.e.model.height || 1.7) * 0.8; for (let i = 0; i < 2; i++) G.combat?.motes?.(_a.set(S.c.x + (Math.random() - 0.5) * 2 * r, S.foot + 0.15 + Math.random() * h, S.c.z + (Math.random() - 0.5) * 2 * r), 2, colorOf(S.style)); }
+  S.fx -= dt; if (dt > 0 && S.fx <= 0 && u > 0.2 && u < 0.95) { S.fx = 0.07; const r = (S.e.radius || 0.4) * 1.1, h = (S.e.model.height || 1.7) * 0.8; for (let i = 0; i < 2; i++) G.combat?.motes?.(_a.set(S.c.x + (Math.random() - 0.5) * 2 * r, S.foot + 0.15 + Math.random() * h, S.c.z + (Math.random() - 0.5) * 2 * r), 2, S.hex); }
   if (u >= 1) end(S);
 }
 function end(S) { const i = splits.indexOf(S); if (i >= 0) splits.splice(i, 1); for (const g of S.halves) { g.removeFromParent(); free.push(g.material); } }   // the real mesh stays hidden until the enemy is removed

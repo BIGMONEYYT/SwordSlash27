@@ -2,8 +2,8 @@
 import * as THREE from 'three';
 
 const MODULES = ['data', 'textures', 'anim', 'models', 'world', 'gfx', 'audio',  // [gfx] gfx.js = lighting & shadows
-  'economy', 'ui', 'player', 'combat', 'blood', 'skills', 'animals', 'enemies', 'netsync', 'net', 'body', 'life'];  // [blood] blood.js  // [anim] animals, life  // [u3] body.js = first-person body (hands/arms/legs)  [u5] netsync.js = interpolation + lag comp
-const UPDATE_ORDER = ['player', 'combat', 'skills', 'body', 'enemies', 'life', 'netsync', 'net', 'blood', 'world', 'gfx', 'ui', 'economy', 'audio'];  // [final] economy = autosave (it was never run: shopping and forging were lost in a crash)  [u5] netsync  // [blood] after net (sees this frame's hits/HP)  // [gfx] [u3] body after combat (hands follow the held weapon)
+  'economy', 'activities', 'ui', 'player', 'combat', 'blood', 'skills', 'animals', 'enemies', 'netsync', 'net', 'body', 'life', 'quests', 'modes', 'versus', 'sandbox', 'trials'];  // [play] activities + the modes that plug into it  // [blood] blood.js  // [anim] animals, life  // [u3] body.js = first-person body (hands/arms/legs)  [u5] netsync.js = interpolation + lag comp
+const UPDATE_ORDER = ['player', 'combat', 'skills', 'body', 'enemies', 'activities', 'quests', 'life', 'netsync', 'net', 'blood', 'world', 'gfx', 'ui', 'economy', 'audio'];  // [final] economy = autosave (it was never run: shopping and forging were lost in a crash)  [u5] netsync  // [blood] after net (sees this frame's hits/HP)  // [gfx] [u3] body after combat (hands follow the held weapon)
 
 /* ---------------- renderer / scene ---------------- */
 const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
@@ -210,7 +210,7 @@ function isFloorUnlocked(areaId) {
 let portalArmed = false, portalToastT = 0, loadSeq = 0;
 async function loadArea(areaId, opts = {}) {
   if (game.loading && !opts.force) return false;
-  if (!isFloorUnlocked(areaId)) { emit('toast', { text: 'That floor is sealed. Defeat the previous floor\'s boss first.' }); return false; }
+  if (!opts.activity && !isFloorUnlocked(areaId)) { emit('toast', { text: 'That floor is sealed. Defeat the previous floor\'s boss first.' }); return false; }
   const seq = ++loadSeq; game.loading = true;
   try {
     if (!opts.instant) await fadeTo(1, 0.22);

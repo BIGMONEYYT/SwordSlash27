@@ -2691,7 +2691,7 @@ export function thumbRestQuat(d = PLAYER_HAND.thumb.d, n = PLAYER_HAND.thumb.n) 
 // (HMD), -Z forward, +Y up. Face, ears, eyes, hair + armour-style headgear (hood / leather cap / mail coif + nasal helm / great helm).
 const tor = (r, t, rs, ts, arc) => new THREE.TorusGeometry(r, t, segK(rs, 3), segK(ts, 6), arc);   // [u5] LOD-aware torus
 // [vis] other players get the townspeople's faces (humanHead), turned into head-bone space: eyes at the headset, -Z forward
-const FACES = [{ hair: '#3b2a1c', iris: '#5a4a2c', cut: 'swept' }, { hair: '#6a4422', iris: '#4f7086', cut: 'crop', beard: 'short' }, { hair: '#1c1511', iris: '#3a2616', cut: 'crop', stubble: 0.55 }, { hair: '#a8773a', iris: '#5b7d5a', cut: 'swept', stubble: 0.12 }, { hair: '#7a3a1c', iris: '#4a6a86', cut: 'swept', beard: 'full' }];
+const FACES = [{ hair: '#3b2a1c', iris: '#5a4a2c', cut: 'swept' }, { hair: '#6a4422', iris: '#4f7086', cut: 'crop', beard: 'short' }, { hair: '#1c1511', iris: '#3a2616', cut: 'crop', stubble: 0.55 }, { hair: '#a8773a', iris: '#5b7d5a', cut: 'swept', stubble: 0.12 }, { hair: '#7a3a1c', iris: '#4a6a86', cut: 'swept', beard: 'full' }, /* [play] 5..7: the women of the Rival Ladder */ { hair: '#1a1418', iris: '#6a5a8a', fem: true, bun: true, lips: '#9a5058' }, { hair: '#c8a05a', iris: '#4a7a8a', fem: true, braid: true, lips: '#a85a58' }, { hair: '#b8b4ac', iris: '#5a7a90', fem: true, bun: true, lips: '#a06a62' }];
 const FACE_CACHE = new Map();
 function facePieces(face, skin, covered) {   // covered: hood or coif over the hair
   const key = face + '|' + LODK + (covered ? 'c' : ''); let l = FACE_CACHE.get(key);

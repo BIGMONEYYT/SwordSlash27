@@ -21,7 +21,7 @@ export function init(g) {
   game = g; THREE = g.THREE; D = g.data;
   _v = new THREE.Vector3(); _v2 = new THREE.Vector3(); _v3 = new THREE.Vector3(); _q = new THREE.Quaternion(); dashVel = new THREE.Vector3();
   P.vel = new THREE.Vector3(); P.headPos = new THREE.Vector3();
-  Object.assign(P, { teleport, damage, heal, addXp, addMoney, equip, canEquip, unequipCheck, equippedItem, equippedDef, recalc, dash, hop, level, update, kill: () => damage(1e9, 'debug') });
+  Object.assign(P, { teleport, damage, heal, addXp, addMoney, equip, canEquip, unequipCheck, equippedItem, equippedDef, recalc, dash, hop, level, update, setLoan, loan: null, noRegen: false, noDamage: false, kill: () => damage(1e9, 'debug') });
   game.player = P;
 
   // red hurt flash around the head
@@ -32,6 +32,9 @@ export function init(g) {
   game.on('enemyKilled', (e) => { if (e && !e.netSkip && e.noReward !== true) { addXp(e.xp || 0); if (!game.economy?.addMoney) addMoney(e.money || 0); } });
   for (const ev of ['itemsChanged', 'equip', 'levelUp', 'areaChanged']) game.on(ev, () => recalc());
   game.on('areaChanged', (e) => { P.area = e.area; });
+  // [play] loaned gear and special rules end with the activity they belong to (a loan is never part of the save)
+  game.on('activityEnd', () => { P.noRegen = P.noDamage = false; setLoan(null); });
+  game.on('areaChanged', () => { if (P.loan && !game.activities?.active) setLoan(null); });
   // PvP damage arriving from net.js (only counts during an accepted duel with that peer)
   const pvp = (e) => { if (e && P.inDuel && (e.from === P.inDuel || e.peerId === P.inDuel)) damage(e.damage || e.amount || 0, 'pvp:' + P.inDuel); };
   game.on('net:hit', pvp); game.on('pvpDamage', pvp);
@@ -49,10 +52,18 @@ function recalc() {
   const armorIt = equippedItem('armor'), armorDef = armorIt && D.ITEMS[armorIt.id];
   const armorHp = armorDef && canEquip(armorDef) ? armorDef.hp * D.upgradeMult(armorIt.upg) : 0;
   const old = P.maxHp;
-  P.maxHp = Math.round(D.baseMaxHp(level()) + armorHp);
+  P.maxHp = P.loan?.maxHp || Math.round(D.baseMaxHp(level()) + armorHp);   // [play] loan
   if (P.maxHp > old && P.alive) P.hp += P.maxHp - old;
   P.hp = Math.min(P.hp, P.maxHp);
   refreshHands(armorDef?.id || null);
+}
+
+/** [play] fight with borrowed gear: { weapon: { id, upg, dmg?, scale? }, maxHp?, noSkills? } or null. dmg = damage of a full swing whatever the level.
+ *  Lives only in memory: game.state (inventory, equipped) is never touched. */
+function setLoan(l) {
+  if (!l && !P.loan) return; const had = P.maxHp;
+  P.loan = l || null; recalc(); if (P.alive && P.maxHp !== had) P.hp = P.maxHp;
+  game.combat?.rebuild?.(); game.net?.refreshMe?.(); game.emit('loan', { loan: P.loan });
 }
 
 function equip(uid) {
@@ -108,6 +119,7 @@ function addMoney(amount) {
 function heal(n) { if (P.alive) P.hp = Math.min(P.maxHp, P.hp + n); }
 function damage(amount, source = 'enemy') {
   if (!P.alive || P.invuln > 0 || !(amount > 0)) return 0;
+  if (P.noDamage) { if (game.time - P.lastHitT > 0.3) { P.lastHitT = game.time; game.input.haptic('left', 0.35, 50); game.input.haptic('right', 0.35, 50); } return 0; }   // [play] training yard: you feel it, it costs nothing
   if (game.loading) return 0;
   const def = game.skills?.defMult?.() ?? 1;
   const dmg = Math.max(1, Math.round(amount * def));
@@ -120,13 +132,16 @@ function damage(amount, source = 'enemy') {
   return dmg;
 }
 function die(source) {
-  P.hp = 0; P.alive = false; respawnT = 3.2;
+  P.hp = 0; P.alive = false; respawnT = game.activities?.active?.def.deathSecs || 3.2;   // [play] deathSecs
   deathDuel = P.inDuel && String(source).startsWith('pvp') ? P.inDuel : null;
   game.emit('playerDied', { source, duel: deathDuel });
   game.fadeTo?.(0.85, 1.2, 0x2a0000);
 }
 function respawn() {
   P.alive = true; recalc(); P.hp = P.maxHp; P.invuln = 2;
+  // [play] an activity may bring you back in its own arena: def.respawn(source) -> { pos, yaw } (nothing = back to town as usual)
+  const act = game.activities?.active; let as = null; if (act?.def.respawn && !deathDuel) try { as = act.def.respawn(); } catch (e) { console.warn('[player] respawn', e); }
+  if (as) { teleport(as.pos, as.yaw || 0); game.fadeTo?.(0, 0.4); game.emit('playerRespawn', { activity: true }); return; }
   if (deathDuel) { P.inDuel = null; deathDuel = null; game.fadeTo?.(0, 0.6); }
   else if (game.net?.pvpDeath) { const sp = game.net.pvpRespawnSpot(true); if (sp) teleport(sp.pos, sp.yaw || 0); game.fadeTo?.(0, 0.6); }   // [u3] PvP death: nearest safe spot, same area
   else if (game.area !== 'hub' && game.loadArea) game.loadArea('hub', { force: true }).then(() => {}, () => {});
@@ -260,7 +275,7 @@ function update(dt) {
   const calm = game.time - P.lastHitT;
   // [final] never heal during a duel or while tagged in PvP; the fast town heal waits until you've been out of a fight for 4 s
   const fighting = P.inDuel || game.net?.inCombat;
-  if (P.hp < P.maxHp && !fighting && calm > (game.area === 'hub' ? 4 : 8)) P.hp = Math.min(P.maxHp, P.hp + P.maxHp * (game.area === 'hub' ? 0.25 : 0.025) * dt);
+  if (P.hp < P.maxHp && !fighting && !P.noRegen && calm > (game.area === 'hub' ? 4 : 8)) P.hp = Math.min(P.maxHp, P.hp + P.maxHp * (game.area === 'hub' ? 0.25 : 0.025) * dt);
 
   const uiBusy = !!(game.ui?.isOpen?.() || game.ui?.menuOpen);
   // --- turning (right stick x)

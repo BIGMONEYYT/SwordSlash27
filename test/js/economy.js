@@ -345,10 +345,10 @@ export async function init(g) {
   // main.js may have made a default state already; replace it with the real save.
   g.state = st; if (fresh) save();
   g.on?.('enemyKilled', (e) => {
-    if (!e || e.netSkip) return;
+    if (!e || e.netSkip || e.noReward) return;   // [play] noReward
     if (e.money) addMoney(e.money);
     game.state.kills = (game.state.kills || 0) + 1; markDirty();
-    if (autoLoot) rollLoot(e);
+    if (autoLoot && !e.enemy?.noLoot) rollLoot(e);   // [play] noLoot: endless waves pay their gear at the end
   });
   g.on?.('loot', (l) => {
     autoLoot = false;

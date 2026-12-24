@@ -4,6 +4,7 @@
 // no text that floats in the view (toasts/banners are only logged in ui.log); death + request popups are world-locked.
 // Public: ui.open(screen, opts) / ui.close() / ui.isOpen / ui.toast(text, kind) / ui.wantsInput(hand) / ui.inBackpackZone(hand)
 //         ui.openShop(role|npc) / ui.openForge() / ui.openGate() / ui.openSocial() / ui.openTrade() / ui.panels / ui._click(id) (tests)
+import { createPlayUI } from './playui.js';   // [play]
 let game = null, T = null;
 
 /* ================= theme ================= */
@@ -39,7 +40,7 @@ class Panel {
     this.mat = new T.MeshBasicMaterial({ map: this.tex, transparent: true, alphaTest: 0.04, toneMapped: false, depthWrite: true, side: T.FrontSide, fog: false });
     this.mesh = new T.Mesh(new T.PlaneGeometry(this.mw, this.mh), this.mat);
     this.mesh.renderOrder = opts.renderOrder ?? 20; this.mesh.visible = false; this.mesh.name = 'ui:' + name; this.mesh.frustumCulled = false;
-    nearDepth(this.mat);
+    nearDepth(this.mat, opts.near);   // [play] opts.near
     if (opts.onTop) { this.mat.depthTest = false; this.mat.depthWrite = false; this.mesh.renderOrder = 30; }
     this.interactive = opts.interactive !== false;
     this.widgets = []; this.hover = new Set(); this.dirty = true; this.screen = null; this.onScroll = null; this.confirm = null;
@@ -181,6 +182,19 @@ export function drawIcon(c, kind, cx, cy, size, color = '#fff', rarity) {
     case 'hammer': c.rotate(-Math.PI / 4); c.fillStyle = wood; c.fillRect(-4, -14, 8, 58); c.fillStyle = metalGrad(c, -40, -12); c.fillRect(-26, -38, 52, 24); break;
     case 'portal': { const g = c.createRadialGradient(0, 0, 4, 0, 0, 46); g.addColorStop(0, '#ffffff'); g.addColorStop(0.35, '#b98aff'); g.addColorStop(1, 'rgba(90,40,200,0)'); c.fillStyle = g; c.beginPath(); c.ellipse(0, 0, 32, 46, 0, 0, 7); c.fill(); c.strokeStyle = gold; c.lineWidth = 6; c.beginPath(); c.ellipse(0, 0, 34, 48, 0, 0, 7); c.stroke(); break; }
     case 'skull': c.fillStyle = color; c.beginPath(); c.arc(0, -8, 32, Math.PI * 0.85, Math.PI * 2.15); c.lineTo(16, 34); c.lineTo(-16, 34); c.closePath(); c.fill(); c.fillStyle = dark; c.beginPath(); c.arc(-12, -6, 9, 0, 7); c.arc(12, -6, 9, 0, 7); c.fill(); break;
+    // [play] icons for the Challenge Board, quests, medals and Ember Marks
+    case 'ember': { const g = c.createLinearGradient(0, -46, 0, 44); g.addColorStop(0, '#fff0a8'); g.addColorStop(0.45, '#ff9a3a'); g.addColorStop(1, '#d8361c'); c.fillStyle = g; c.beginPath(); c.moveTo(4, -48); c.bezierCurveTo(14, -24, 38, -12, 34, 14); c.bezierCurveTo(32, 36, 14, 46, 0, 46); c.bezierCurveTo(-20, 46, -36, 32, -34, 10); c.bezierCurveTo(-32, -6, -20, -12, -18, -28); c.bezierCurveTo(-8, -22, -6, -14, -6, -6); c.bezierCurveTo(4, -16, 8, -32, 4, -48); c.fill(); c.fillStyle = 'rgba(255,246,200,0.85)'; c.beginPath(); c.moveTo(2, 4); c.bezierCurveTo(8, 14, 16, 20, 12, 32); c.bezierCurveTo(6, 42, -10, 42, -13, 30); c.bezierCurveTo(-14, 20, -2, 16, 2, 4); c.fill(); break; }
+    case 'medal': c.fillStyle = '#b03a3a'; c.beginPath(); c.moveTo(-26, -48); c.lineTo(-6, -48); c.lineTo(8, -10); c.lineTo(-8, -4); c.closePath(); c.fill(); c.fillStyle = '#d85a4a'; c.beginPath(); c.moveTo(26, -48); c.lineTo(6, -48); c.lineTo(-8, -10); c.lineTo(8, -4); c.closePath(); c.fill();
+      { const g = c.createRadialGradient(-9, 6, 3, 0, 16, 32); g.addColorStop(0, '#ffffff'); g.addColorStop(0.35, color); g.addColorStop(1, color); c.fillStyle = g; c.beginPath(); c.arc(0, 17, 29, 0, 7); c.fill(); c.strokeStyle = 'rgba(0,0,0,0.35)'; c.lineWidth = 3; c.stroke(); c.beginPath(); c.arc(0, 17, 21, 0, 7); c.stroke(); c.fillStyle = 'rgba(0,0,0,0.35)'; c.beginPath(); for (let i = 0; i < 10; i++) { const r = i % 2 ? 6 : 14, a = i * Math.PI / 5 - Math.PI / 2; c.lineTo(Math.cos(a) * r, 17 + Math.sin(a) * r); } c.fill(); } break;
+    case 'scroll': c.fillStyle = '#e8d6aa'; c.fillRect(-26, -36, 52, 72); c.fillStyle = '#c0a468'; for (const y of [-38, 38]) { c.beginPath(); c.ellipse(0, y, 34, 9, 0, 0, 7); c.fill(); } c.strokeStyle = '#7a5a30'; c.lineWidth = 4; for (const y of [-18, -4, 10]) { c.beginPath(); c.moveTo(-17, y); c.lineTo(y === 10 ? 4 : 17, y); c.stroke(); } break;
+    case 'trophy': c.fillStyle = color; c.beginPath(); c.moveTo(-26, -40); c.lineTo(26, -40); c.bezierCurveTo(26, 0, 14, 12, 5, 14); c.lineTo(5, 28); c.lineTo(20, 32); c.lineTo(20, 42); c.lineTo(-20, 42); c.lineTo(-20, 32); c.lineTo(-5, 28); c.lineTo(-5, 14); c.bezierCurveTo(-14, 12, -26, 0, -26, -40); c.fill(); c.strokeStyle = color; c.lineWidth = 7; c.beginPath(); c.arc(-28, -22, 13, Math.PI * 0.5, Math.PI * 1.6); c.stroke(); c.beginPath(); c.arc(28, -22, 13, Math.PI * 1.4, Math.PI * 0.5); c.stroke(); break;
+    case 'book': c.fillStyle = '#6a2c26'; c.fillRect(-40, -34, 80, 68); c.fillStyle = '#f0e2c0'; c.beginPath(); c.moveTo(0, -26); c.quadraticCurveTo(-18, -36, -34, -28); c.lineTo(-34, 26); c.quadraticCurveTo(-18, 18, 0, 28); c.quadraticCurveTo(18, 18, 34, 26); c.lineTo(34, -28); c.quadraticCurveTo(18, -36, 0, -26); c.fill(); c.strokeStyle = '#8a6a40'; c.lineWidth = 3; c.beginPath(); c.moveTo(0, -26); c.lineTo(0, 28); for (const y of [-14, -2, 10]) { c.moveTo(-28, y); c.lineTo(-8, y + 3); c.moveTo(28, y); c.lineTo(8, y + 3); } c.stroke(); break;
+    case 'check': c.strokeStyle = color; c.lineWidth = 15; c.beginPath(); c.moveTo(-32, 2); c.lineTo(-8, 26); c.lineTo(34, -26); c.stroke(); break;
+    case 'dice': c.fillStyle = color; c.save(); c.rotate(0.2); c.fillRect(-30, -30, 60, 60); c.fillStyle = dark; for (const [a, b] of [[-15, -15], [15, 15], [0, 0], [15, -15], [-15, 15]]) { c.beginPath(); c.arc(a, b, 6, 0, 7); c.fill(); } c.restore(); break;
+    case 'leaf': c.fillStyle = color; for (let i = 0; i < 6; i++) { c.save(); c.rotate(i * Math.PI / 3); c.beginPath(); c.ellipse(0, -25, 11, 20, 0, 0, 7); c.fill(); c.restore(); } c.fillStyle = '#fff4c0'; c.beginPath(); c.arc(0, 0, 11, 0, 7); c.fill(); break;
+    case 'target': c.lineWidth = 9; for (const [r, col] of [[40, color], [24, color]]) { c.strokeStyle = col; c.beginPath(); c.arc(0, 0, r, 0, 7); c.stroke(); } c.fillStyle = color; c.beginPath(); c.arc(0, 0, 9, 0, 7); c.fill(); break;
+    case 'moon': c.fillStyle = color; c.beginPath(); c.arc(0, 0, 38, 0.6, Math.PI * 1.55); c.arc(16, -10, 30, Math.PI * 1.42, 0.75, true); c.fill(); break;
+    case 'shield': c.fillStyle = color; c.beginPath(); c.moveTo(0, -44); c.lineTo(34, -32); c.quadraticCurveTo(36, 20, 0, 44); c.quadraticCurveTo(-36, 20, -34, -32); c.closePath(); c.fill(); c.strokeStyle = 'rgba(0,0,0,0.4)'; c.lineWidth = 5; c.beginPath(); c.moveTo(0, -36); c.lineTo(0, 36); c.moveTo(-28, -8); c.lineTo(28, -8); c.stroke(); break;
     default: c.fillStyle = color; c.beginPath(); c.arc(0, 0, 30, 0, 7); c.fill();
   }
   c.restore();
@@ -233,6 +247,8 @@ function scr_backpack(P) {
   P.panelBg('Backpack', { titleW: 260 });
   P.tabs([{ id: 'items', label: 'Items', icon: 'bag' }, { id: 'crystals', label: 'Crystals', icon: 'crystal', w: 170 }, { id: 'social', label: 'Party', icon: 'party' }, { id: 'room', label: 'Room', icon: 'portal' }, { id: 'settings', label: '', icon: 'gear', w: 70 }],   // [u5] Room page
     st.tab, (t) => { st.tab = t; st.page = 0; st.roomKeypad = false; fitMain(); }, 270, 18);
+  { const a = game.activities?.active;   // [play] the way out of a running mode
+    if (a || game.activities?.inArena) P.btn('giveup', P.W - 82 - 250, 18, 236, 58, a ? 'Give up' : 'Back to town', () => { ui.close(); playUI?.giveUp(); }, { danger: true, confirm: !!a, confirmLabel: 'Sure?', size: 28 }); }
   if (st.tab === 'items') { if (P.W >= WIDE_W) { drawStatsColumn(P, 24, 100, 372, 680); drawItems(P, 410); } else drawItems(P, 0); }
   else if (st.tab === 'crystals') drawCrystals(P);
   else if (st.tab === 'stats') drawStats(P);
@@ -798,14 +814,14 @@ ui.open = (screen, opts = {}) => {
 ui.close = () => { if (!main.visible) return; main.show(false); ui.screen = null; st.screen = null; sfx('close'); };
 ui.openShop = (roleOrNpc) => { const role = typeof roleOrNpc === 'string' ? roleOrNpc : roleOrNpc?.role; ui.open('shop', { role, near: roleOrNpc?.pos || roleOrNpc?.interactPos, over: counterTop(roleOrNpc) }); };
 /** [shop] height a menu's lower edge must stay above at a stand (counter top 1.1 m) */
-export function counterTop(n) { return n?.interactPos && n.role !== 'barter' ? n.interactPos.y + 1.16 : undefined; }
+export function counterTop(n) { return n?.interactPos && n.role !== 'barter' && n.role !== 'board' ? n.interactPos.y + 1.16 : undefined; }
 ui.openForge = (npc) => ui.open('forge', { near: npc?.pos, over: counterTop(npc) }); ui.openGate = () => ui.open('gate'); ui.openSocial = () => ui.open('social');
 ui.openTrade = () => ui.open('trade');
 ui.toggleBackpack = () => { if (main.visible && st.screen === 'backpack') ui.close(); else ui.open('backpack'); };
 // [u4] no floating text in the view any more: toasts/banners are only logged (ui.log, for tests) + a soft non-text cue
 ui.log = toasts;
 ui.toast = (text, kind) => { if (!text) return; toasts.push({ text: String(text), kind, t: performance.now() }); if (toasts.length > 12) toasts.shift(); if (kind === 'legendary') sfx('toast', { vol: 0.5 }); };
-ui.banner = (title, sub) => { toasts.push({ text: String(title) + (sub ? ' — ' + sub : ''), kind: 'banner', t: performance.now() }); if (toasts.length > 12) toasts.shift(); };
+ui.banner = (title, o) => { const real = o && typeof o === 'object'; toasts.push({ text: String(title) + (real ? (o.sub ? ' — ' + o.sub : '') : o ? ' — ' + o : ''), kind: 'banner', t: performance.now() }); if (toasts.length > 12) toasts.shift(); if (real) playUI?.banner(String(title), o); };   // [play] with an options object it is shown for a moment, standing in the world
 ui.travel = (areaId) => {
   const s = S(); const m = /^floor(\d+)/.exec(areaId); if (m && +m[1] > (s.unlockedFloor || 1)) { toast('That floor is still sealed', 'error'); return; }
   ui.close(); sfx('portal'); game.emit?.('travel', { area: areaId });
@@ -828,6 +844,13 @@ ui.state = st; ui.nearDepth = nearDepth;
 ui.panels = panels;
 // [u6] other modules (dialogue.js) can add world-locked panels that the laser pointer can click
 ui.addPanel = (name, pxW, pxH, meters, opts) => { const P = new Panel(name, pxW, pxH, meters, opts); panels[name] = P; panelList.push(P); game.scene.add(P.mesh); return P; };
+
+// [play] shared calls for the game modes (playui.js): boards that stand in the world, choice cards, banners, the result panel
+let playUI = null;
+ui.board = (id, o) => playUI?.board(id, o); ui.choose = (o) => playUI?.choose(o); ui.closeChoose = () => playUI?.closeChoose();
+ui.addScreen = (name, fn) => { SCREENS[name] = fn; };   // more pages for the main menu panel (quests.js: the Challenge Board)
+ui.dirty = () => { if (main?.visible) main.dirty = true; };
+ui.kit = { C, SERIF, SANS, drawIcon, iconFor: (d) => iconFor(d), rc, cap, fmt, sfx, haptic, headPose, yawOf, placeInFront, get deathShown() { return deathShown; } };
 
 /* ================= pointer / interaction ================= */
 function makePointer(hand) {
@@ -888,7 +911,7 @@ function updatePointer(ptr, dt) {
     if (Math.abs(sy) > 0.6 && ptr.scrollT <= 0 && hit.P.onScroll) { if (hit.P.onScroll(sy > 0 ? 1 : -1)) { hit.P.dirty = true; haptic(ptr.hand, 0.2, 10); } ptr.scrollT = 0.22; }
   } else {
     setHover(ptr, null, null);
-    if (main.visible || modeP?.visible) { ptr.line.visible = true; ptr.dot.visible = false; ptr.line.position.copy(ptr.origin); ptr.line.quaternion.copy(src.quat).multiply(_q.tilt); ptr.line.scale.set(1, 1, 0.6); ptr.line.material.color.setHex(0x8a8298); }
+    if (main.visible || modeP?.visible || playUI?.wantsLaser) { ptr.line.visible = true; ptr.dot.visible = false; ptr.line.position.copy(ptr.origin); ptr.line.quaternion.copy(src.quat).multiply(_q.tilt); ptr.line.scale.set(1, 1, 0.6); ptr.line.material.color.setHex(0x8a8298); }
     else ptr.line.visible = ptr.dot.visible = false;
   }
 }
@@ -1103,6 +1126,7 @@ export function init(g) {
   deathP = mk('death', 800, 420, 0.8, { onTop: true }); deathP.setScreen(scr_death);
   popup = mk('popup', 800, 320, 0.62, { onTop: true }); popup.setScreen(scr_popup);
   for (const P of Object.values(panels)) { g.scene.add(P.mesh); panelList.push(P); }
+  playUI = createPlayUI(g, ui);   // [play]
   deathP.mesh.renderOrder = 10001;   // above main.js's fade sphere
   ui.interactTravel = true;   // [u4] main.js: portals only by pressing Y on the pad (no walk-in travel)
   pointers.left = makePointer('left'); pointers.right = makePointer('right');
@@ -1124,7 +1148,7 @@ export function init(g) {
   g.on?.('levelUp', (e) => { ui.banner('LEVEL UP!', `level ${e?.level ?? S().level}`); haptic('left', 0.6, 120); haptic('right', 0.6, 120); if (main.visible) main.dirty = true; });
   g.on?.('playerHit', () => { if (main.visible && st.screen === 'backpack') main.dirty = true; });
   g.on?.('bossDefeated', (e) => ui.banner('VICTORY', `floor ${String(e?.floor ?? '').replace(/\D/g, '') || '?'}`));
-  g.on?.('playerDied', (e) => { if (e?.duel) return; deathShown = true; deathP.dirty = true; ui.close(); placeInFront(deathP.mesh, 1.2, -0.05, 0); deathP.show(true); });   // [u4] world-locked once
+  g.on?.('playerDied', (e) => { if (e?.duel || game.activities?.active?.def.respawn) return; /* [play] you stand up again in the arena */ deathShown = true; deathP.dirty = true; ui.close(); placeInFront(deathP.mesh, 1.2, -0.05, 0); deathP.show(true); });   // [u4] world-locked once
   g.on?.('playerRespawn', () => { deathShown = false; deathP.show(false); });
   g.on?.('areaChanged', (e) => { ui.close(); target = null; targetKey = null; interactT = 0; ui.banner(String(e?.area || '')); hideWorldLabels(); labelsDirty = 3; });
   g.on?.('modeChanged', () => { labelsDirty = 2; });
@@ -1176,6 +1200,7 @@ export function update(dt) {
   if (labelsDirty > 0) { labelsDirty--; hideWorldLabels(); }
   for (const h of ['left', 'right']) updatePointer(pointers[h], dt);
   mouse?.update?.();
+  try { playUI?.update(dt); } catch (err) { if (!playUI._err) { playUI._err = 1; console.warn('[ui] play', err); } }   // [play]
   // auto-close the main panel when walking away from it
   closeCheckT -= dt;
   if (main.visible && closeCheckT <= 0) { closeCheckT = 0.3; headPose(_o.hp, _q.hq); if (_o.hp.distanceTo(main.mesh.position) > 3.2) ui.close(); }

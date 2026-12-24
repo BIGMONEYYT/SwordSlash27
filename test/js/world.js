@@ -1412,6 +1412,7 @@ BUILDERS.hub = {
       { role: 'forge', name: 'The Crucible', npc: 'Brannoc', x: 11.5, z: 4.5, color: '#3a2a22', emblem: 'anvil' },
     ];
     for (const s of shops) stall(group, B, mats, s, glows);
+    challengeBoard(group, B, mats, glows); trophyShelf(group, B, mats, glows);   // [play]
     // ---------- cliff edge balustrade + overlook (south)
     {
       const pts = []; for (let i = 0; i <= 12; i++) { const x = -24 + i * 4; let z = 17.2; for (; z < 26; z += 0.25) if (heightAt(x, z + 1.0) < -0.6) break; pts.push([x, z]); }
@@ -1807,6 +1808,53 @@ function stall(group, B, mats, s, glows) {
   const [nx, nz] = L(0, 0.15); npc.root.position.set(nx, y, nz); npc.root.rotation.y = face; group.add(npc.root);
   const [ix, iz] = L(0, 2.3);
   world.npcs.push({ id: s.role, role: s.role, name: s.npc, shop: s.name, pos: new V3(nx, y + 1.6, nz), obj: npc.root, interactPos: new V3(ix, y, iz), model: npc });
+}
+
+// [play] the Challenge Board: a roofed notice board beside the plaza, facing the arrival point. quests.js paints its face (today's quests) and opens the pages.
+function challengeBoard(group, B, mats, glows) {
+  const X = 3.7, Z = 2.5, yaw = Math.atan2(-X, 9 - Z), y = heightAt(X, Z), c = Math.cos(yaw), sn = Math.sin(yaw), pm = mats.planks || mats.timber;
+  const L = (lx, lz) => [X + lx * c + lz * sn, Z - lx * sn + lz * c];
+  const add = (m, g, lx, ly, lz, col, ao = 0) => { if (col) setColor(g, col, ao); T(g, [0, 0, 0], [0, yaw, 0]); const [wx, wz] = L(lx, lz); T(g, [wx, y + ly, wz]); B.add(m, g); };
+  for (const s of [-1, 1]) {
+    add(mats.timber, grainUV(box(0.17, 2.95, 0.17), 0.7), s * 1.32, 1.47, 0, '#b89878', 0.2);
+    add(mats.stone, wuv(box(0.46, 0.34, 0.46), 0.6), s * 1.32, 0.12, 0, '#cfc4b2', 0.3);
+    add(mats.timber, T(grainUV(box(0.09, 0.62, 0.09), 0.7), [0, 0, 0], [0, 0, s * 0.78]), s * 1.1, 2.62, 0, '#a08060');
+    const [px, pz] = L(s * 1.32, 0); bldBox(px, pz, 0.17, 0.17, yaw, y, y + 2.95, 'wood');
+  }
+  add(pm, wuv(box(2.5, 1.56, 0.07), 0.75), 0, 1.62, -0.02, '#a88868', 0.15);
+  for (const [w, h, lx, ly] of [[2.62, 0.11, 0, 2.43], [2.62, 0.13, 0, 0.82], [0.1, 1.6, -1.22, 1.62], [0.1, 1.6, 1.22, 1.62]]) add(mats.timber, grainUV(box(w, h, 0.13), 0.7), lx, ly, 0, '#7a5a40');
+  // little gable roof, front and back slope, ridge
+  for (const s of [-1, 1]) { const g = wuv(box(3.2, 0.07, 0.62), 0.6); T(g, [0, 0, 0], [s * 0.62, 0, 0]); add(mats.roof, g, 0, 3.08, s * 0.22); }
+  add(mats.timber, grainUV(box(3.3, 0.1, 0.1), 0.7), 0, 3.29, 0, '#7a5a40');
+  add(mats.timber, grainUV(box(2.9, 0.12, 0.14), 0.7), 0, 2.86, 0, '#8a6a4a');
+  // crest: crossed swords over the middle
+  for (const s of [-1, 1]) { const g = box(0.045, 0.72, 0.014); g.translate(0, 0.08, 0); T(g, [0, 0, 0], [0, 0, s * 0.86]); add(mats.iron, g, 0, 2.62, 0.1, '#d8dce4'); const h = box(0.17, 0.035, 0.03); h.translate(0, -0.24, 0); T(h, [0, 0, 0], [0, 0, s * 0.86]); add(mats.iron, h, 0, 2.62, 0.1, '#e0a848'); }
+  // two lanterns on short arms
+  for (const s of [-1, 1]) { add(mats.iron, box(0.03, 0.03, 0.34), s * 1.32, 2.46, 0.2); add(mats.iron, new THREE.ConeGeometry(0.11, 0.1, 8), s * 1.32, 2.37, 0.34); add(mats.rune, cyl(0.065, 0.055, 0.17, 8), s * 1.32, 2.24, 0.34); const [gx, gz] = L(s * 1.32, 0.36); glows.push({ p: [gx, y + 2.24, gz], s: 0.95 }); }
+  { const [ax, az] = L(-1.32, 0), [bx, bz] = L(1.32, 0); colAddSeg(ax, az, bx, bz, 0.22); bldBox(X, Z, 2.6, 0.12, yaw, y + 0.76, y + 2.5, 'wood'); aoStamp(ax, az, 0.6, 0.5); aoStamp(bx, bz, 0.6, 0.5); aoStamp(X, Z, 1.2, 0.3); }
+  const cv = document.createElement('canvas'); cv.width = 1024; cv.height = 640; const map = new THREE.CanvasTexture(cv); map.colorSpace = THREE.SRGBColorSpace; map.anisotropy = 4;
+  const face = new THREE.Mesh(new THREE.PlaneGeometry(2.32, 1.45), M('MeshLambertMaterial', { map })); const [fx, fz] = L(0, 0.035); face.position.set(fx, y + 1.62, fz); face.rotation.y = yaw; shadowHint(face, false, true); face.name = 'challengeBoard'; group.add(face);
+  const [ix, iz] = L(0, 1.25), n = { id: 'board', role: 'board', name: 'The Challenge Board', pos: new V3(X, y, Z), obj: face, interactPos: new V3(ix, y, iz), model: null, canvas: cv, tex: map, face, interact() { G.quests?.openBoard?.(n); } };
+  world.challengeBoard = n; world.npcs.push(n);
+}
+// [play] the trophy shelf by the forge: three rows of five places; quests.js puts a trophy on each one you have earned
+function trophyShelf(group, B, mats, glows) {
+  const X = 10.6, Z = 9.1, yaw = -Math.PI / 2, y = heightAt(X, Z), c = Math.cos(yaw), sn = Math.sin(yaw), pm = mats.planks || mats.timber, spots = [];
+  const L = (lx, lz) => [X + lx * c + lz * sn, Z - lx * sn + lz * c];
+  const add = (m, g, lx, ly, lz, col, ao = 0) => { if (col) setColor(g, col, ao); T(g, [0, 0, 0], [0, yaw, 0]); const [wx, wz] = L(lx, lz); T(g, [wx, y + ly, wz]); B.add(m, g); };
+  add(mats.stone, wuv(box(3.9, 0.3, 0.9), 0.5), 0, 0.12, 0, '#d2c8b8', 0.3);
+  add(pm, wuv(box(3.6, 2.35, 0.07), 0.75), 0, 1.4, -0.27, '#8a6a52', 0.25);
+  for (const s of [-1, 1]) add(mats.timber, grainUV(box(0.14, 2.6, 0.62), 0.7), s * 1.8, 1.5, 0, '#a08060', 0.2);
+  [0.62, 1.32, 2.02].forEach((h, r) => {
+    add(mats.timber, grainUV(box(3.5, 0.08, 0.54), 0.7), 0, h, 0, '#b89878'); add(mats.iron, box(3.5, 0.03, 0.02), 0, h, 0.28, '#e0a848');
+    for (let i = 0; i < 5; i++) { const lx = -1.36 + i * 0.68, [wx, wz] = L(lx, 0.02); add(mats.stone, cylUV(cyl(0.14, 0.16, 0.05, 12), 0.6), lx, h + 0.065, 0.02, '#9a9088'); spots.push({ row: 2 - r, col: i, pos: new V3(wx, y + h + 0.09, wz), yaw }); }
+  });
+  for (const s of [-1, 1]) { const g = wuv(box(4.2, 0.07, 0.6), 0.6); T(g, [0, 0, 0], [s * 0.5, 0, 0]); add(mats.roof, g, 0, 3.0, s * 0.24); }
+  const sign = new THREE.Mesh(new THREE.PlaneGeometry(1.9, 0.26), M('MeshLambertMaterial', { map: signTexture(['Trophies'], { w: 512, h: 72, font: 'bold 46px Georgia, serif' }) })); { const [wx, wz] = L(0, 0.33); sign.position.set(wx, y + 2.76, wz); sign.rotation.y = yaw; shadowHint(sign, false, true); group.add(sign); }
+  add(mats.timber, grainUV(box(3.7, 0.34, 0.08), 0.7), 0, 2.76, 0.27, '#7a5a40');
+  for (const s of [-1, 1]) { const [gx, gz] = L(s * 1.62, 0.42); add(mats.rune, cyl(0.055, 0.05, 0.14, 8), s * 1.62, 2.5, 0.38); add(mats.iron, new THREE.ConeGeometry(0.09, 0.08, 8), s * 1.62, 2.6, 0.38); glows.push({ p: [gx, y + 2.5, gz], s: 0.9 }); }
+  colAddBox(X, Z, 3.9, 0.9, yaw, 0.05); bldBox(X, Z, 3.75, 0.62, yaw, y, y + 2.9, 'wood'); aoBox(X, Z, 3.9, 0.95, yaw, 0.4);
+  world.trophies = { spots, pos: new V3(X, y, Z), yaw };
 }
 
 // =====================================================================================================

@@ -14,6 +14,14 @@
 //     game.netsync.push(r, snap /*Float32Array SNAP_N*/, ts /*sender ms*/, seq) and game.netsync.sample(r, out, nowMs) -> bool
 //   (falls back to the built-in 100 ms snapshot interpolation). `?netsim=ping,jitter,loss` (ms, ms, %) simulates a bad network
 //   on everything this page receives (reliable: delayed in order; unreliable: delayed, reordered, dropped).
+// [play] activity rooms (modes with an arena of their own):
+//   Entering an arena through activities.enter() leaves the normal room. Playing alone = no room at all. With a party, the leader's start
+//   makes a private room (opts.room) and asks the party members ("Come along?"); they start the same activity with
+//   opts = { ...leaderOpts, guest: true, room, host: leaderPid }. Again: members still in the arena follow without being asked.
+//     net.act.guest  -> true while I follow someone else's run      net.act.host -> pid of the leader (or null)
+//     net.act.players() -> [{pid,name,level,hp,maxHp,head}] others in my arena        net.act.shared -> true if anybody else can be here
+//     net.act.send(data, toPid?) -> event 'net:act' { from, name, d: data } for everybody running the same activity (reliable; plain JSON)
+//   Enemies are simulated by the leader (even if somebody else hosts the room); guests get them from the usual snapshots: guests never spawn.
 const POSE_HZ = 30, SNAP_HZ = 15, TIMEOUT = 6000;   // [u5] 30 Hz binary poses, 15 Hz enemy snapshots (unreliable)
 const DUEL_HP = 200;
 let game = null, T = null, mode = 'off';
@@ -67,7 +75,7 @@ function toast(text, kind) { emit('toast', { text, kind }); }
 function me() { return game.state || {}; }
 function myInfo() {
   const eco = game.economy; const w = eco?.equipped?.('weapon'), a = eco?.equipped?.('armor');
-  return { t: 'info', name: me().name || 'Player', level: me().level || 1, weapon: w?.id || null, wupg: w?.upg || 0, armor: a?.id || null, area, partyId: party?.id || null, inDuel: !!duel, mode: gameMode, u: myUid || undefined, dom: me().settings?.dominant === 'left' ? 'left' : 'right' };
+  return { t: 'info', name: me().name || 'Player', level: me().level || 1, weapon: game.player?.loan?.weapon?.id || w?.id || null, wupg: (game.player?.loan?.weapon ? game.player.loan.weapon.upg : w?.upg) || 0, armor: a?.id || null, area, partyId: party?.id || null, inDuel: !!duel, mode: gameMode, u: myUid || undefined, dom: me().settings?.dominant === 'left' ? 'left' : 'right', lk: game.looks?.wire?.() };   // [play] lk = bought looks + title
 }
 function setStatus(o) { Object.assign(status, o); status.peers = remotes.size; emit('net:status', status); }
 function areaName(a) { return AREA_NAMES[a] || game.data?.FLOORS?.find((f) => f.id === a)?.name || a; }
@@ -101,7 +109,7 @@ function waitPeer(peer, ms = 6000) {
 }
 function cleanCode(c) { c = String(c || '').toUpperCase().replace(/O/g, '0').replace(/[IL]/g, '1').replace(/[^A-Z0-9]/g, ''); c = [...c].filter((ch) => CODE_CHARS.includes(ch)).join(''); return c.length >= 4 && c.length <= 6 ? c : null; }
 function makeCode() { let s = ''; const a = new Uint32Array(5); crypto.getRandomValues(a); for (const v of a) s += CODE_CHARS[v % CODE_CHARS.length]; return s; }
-function roomLabel(areaId, info) { return info.code ? `${modeTag()}Private room ${info.code}` : `${modeTag()}${areaName(areaId)} · Room ${info.shard}`; }
+function roomLabel(areaId, info) { if (info.code?.length > 6) return `Arena · ${areaName(areaId)}`; return info.code ? `${modeTag()}Private room ${info.code}` : `${modeTag()}${areaName(areaId)} · Room ${info.shard}`; }
 
 // ---- ?netsim=ping,jitter,loss : everything this page RECEIVES is delayed (ping/2 + rand*jitter ms); unreliable is also dropped
 function parseNetsim() {
@@ -414,7 +422,7 @@ async function joinPrivate(areaId, seq, cp, code) {
 async function joinPeerRoom(areaId, seq) {
   const cp = await getMePeer(); if (seq !== joinSeq) return null;
   if (!cp) { setStatus({ connected: false, text: 'Cannot reach the multiplayer server' }); return null; }
-  return privCode ? joinPrivate(areaId, seq, cp, privCode) : joinPublic(areaId, seq, cp);
+  const code = actKey || privCode; return code ? joinPrivate(areaId, seq, cp, code) : joinPublic(areaId, seq, cp);   // [play]
 }
 // ---- host migration: the first member of the old roster (join order) that is still alive becomes host
 async function migrate(old, areaId, seq) {
@@ -443,7 +451,7 @@ async function migrate(old, areaId, seq) {
 }
 
 // ---- ?net=bc : BroadcastChannel transport (one browser, many tabs) with the same room rules (10 max, fullest first, codes)
-function bcName(areaId, n) { return privCode ? `${roomPrefix()}-bc-x${privCode}-${areaId}` : `${roomPrefix()}-bc-${areaId}-${n}`; }
+function bcName(areaId, n) { const code = actKey || privCode; return code ? `${roomPrefix()}-bc-x${code}-${areaId}` : `${roomPrefix()}-bc-${areaId}-${n}`; }
 function bcCount(name, ms) {
   return new Promise((res) => {
     const ch = new BroadcastChannel(name), seen = new Set();
@@ -453,7 +461,7 @@ function bcCount(name, ms) {
   });
 }
 async function joinBC(areaId, seq) {
-  if (privCode) { const c = await bcCount(bcName(areaId, 0), 350); if (seq !== joinSeq) return null; if (c >= ROOM_MAX) return { full: true }; return bcRoom(areaId, { code: privCode, roomId: bcName(areaId, 0) }); }
+  if (actKey || privCode) { const c = await bcCount(bcName(areaId, 0), 350); if (seq !== joinSeq) return null; if (c >= ROOM_MAX) return { full: true }; return bcRoom(areaId, { code: actKey || privCode, roomId: bcName(areaId, 0) }); }
   const counts = await Promise.all(Array.from({ length: SHARDS }, (_, i) => bcCount(bcName(areaId, i + 1), 350)));
   if (seq !== joinSeq) return null;
   let best = -1; for (let i = 0; i < SHARDS; i++) if (counts[i] > 0 && counts[i] < ROOM_MAX && (best < 0 || counts[i] > counts[best])) best = i;
@@ -530,7 +538,7 @@ function attachRoom(R, areaId) {
     if (N) { status.migrateMs = Math.round(now() - t0); log('migrate ok', status.migrateMs + 'ms'); attachRoom(N, areaId); } else joinArea(areaId);
   };
   applyAuthority();
-  joinFails = 0; setStatus({ connected: true, room: R.label, roomLabel: R.label, isHost: R.isHost, text: 'Online', code: R.code || null }); emitRoom();
+  joinFails = 0; setStatus({ connected: true, room: R.label, roomLabel: R.label, isHost: R.isHost, text: 'Online', code: privCode }); emitRoom();
   send(myInfo());
 }
 function leaveRoom() {
@@ -540,8 +548,11 @@ function leaveRoom() {
   if (room) { const r = room; room = null; try { r.close(); } catch (_) {} }
   rosterSet = null; clearRemotes(); applyAuthority();
 }
+// [play] who runs the enemies: the room host, or in an activity arena its leader
+function simPid() { return actKey && actLead && (actLead === selfPid || remotes.has(actLead)) ? actLead : room?.hostPid; }
+function isSim() { return !room || simPid() === selfPid; }
 function applyAuthority() {
-  const auth = !room || room.isHost;
+  const auth = isSim();
   try { game.enemies?.setAuthority?.(auth); } catch (err) { console.warn('[net] setAuthority', err); }
   status.isHost = !!room?.isHost;
 }
@@ -571,18 +582,18 @@ function privateRoom(code) {
   if (c === privCode && (room || joining)) return true;
   privCode = c; status.code = c;
   if (party && party.leader === selfPid) for (const pid of party.members) if (pid !== selfPid) sendTo(pid, { t: 'pcode', code: c, party: party.id });   // party follows
-  if (mode !== 'off' && area) setTimeout(() => joinArea(area), 60);   // let the party message flush first
+  if (mode !== 'off' && area && !actSolo && !actKey) setTimeout(() => joinArea(area), 60);   // let the party message flush first
   emitRoom(); return true;
 }
 function onPcode(pid, m) {
   if (!party || m.party !== party.id || party.leader !== pid) return;
   const c = m.code == null ? null : cleanCode(m.code); if (c === privCode) return;
-  privCode = c; status.code = c; if (mode !== 'off' && area) joinArea(area); emitRoom();
+  privCode = c; status.code = c; if (mode !== 'off' && area && !actSolo && !actKey) joinArea(area); emitRoom();
 }
-function quickJoin() { privCode = null; status.code = null; if (mode !== 'off' && area) joinArea(area); emitRoom(); return true; }
+function quickJoin() { privCode = null; status.code = null; if (mode !== 'off' && area && !actSolo && !actKey) joinArea(area); emitRoom(); return true; }
 // Quest sleep / tab hidden / Wi-Fi back: check the broker + room, rejoin if needed
 function healthCheck() {
-  if (mode === 'off' || !area) return;
+  if (mode === 'off' || !area || actSolo) return;   // [play] actSolo
   if (mode === 'peer') getMePeer().catch(() => {});
   if (room && !room.closed) { room.checkAlive?.(); return; }
   if (!room && !joining) joinArea(area);
@@ -635,13 +646,13 @@ function fallbackAvatar() {
     dispose() { try { weapon?.dispose?.(); } catch (_) {} for (const o of geos) o.dispose(); for (const m of mats) m.dispose(); },
   };
 }
-function tagKeyOf(r) { return r.name + r.level + (r.zone === 'pvp' ? '#pvp' : ''); }   // [u3] red tag in PvP zones
-function tagFor(r) { return r.zone === 'pvp' ? nameSprite(r.name, '⚔ PvP · Lv ' + r.level, true) : nameSprite(r.name, 'Lv ' + r.level); }
+function tagKeyOf(r) { return r.name + r.level + (r.lk?.n || '') + (r.zone === 'pvp' ? '#pvp' : ''); }   // [u3] red tag in PvP zones
+function tagFor(r) { return r.zone === 'pvp' ? nameSprite(r.name, '⚔ PvP · Lv ' + r.level, true) : nameSprite(r.name, 'Lv ' + r.level + (r.lk?.n ? ' · ' + game.looks.titleOf(r.lk) : '')); }   // [play] title
 function nameSprite(text, sub, pvp) {
   const c = document.createElement('canvas'); c.width = 512; c.height = 128; const x = c.getContext('2d');
   x.fillStyle = pvp ? 'rgba(120,14,14,0.85)' : 'rgba(14,12,20,0.75)'; x.beginPath(); x.roundRect ? x.roundRect(8, 8, 496, 112, 30) : x.rect(8, 8, 496, 112); x.fill();
   x.font = '800 52px "Segoe UI", Roboto, Arial, sans-serif'; x.textAlign = 'center'; x.textBaseline = 'middle'; x.fillStyle = '#f4ecdc'; x.fillText(text, 256, 52);
-  x.font = '700 30px "Segoe UI", Roboto, Arial, sans-serif'; x.fillStyle = pvp ? '#ffb0a0' : '#f0c060'; x.fillText(sub, 256, 96);
+  x.font = '700 30px "Segoe UI", Roboto, Arial, sans-serif'; x.fillStyle = pvp ? '#ffb0a0' : '#f0c060'; x.fillText(sub, 256, 96, 470);
   if (pvp) { x.strokeStyle = '#ff5a4a'; x.lineWidth = 5; x.beginPath(); x.roundRect ? x.roundRect(8, 8, 496, 112, 30) : x.rect(8, 8, 496, 112); x.stroke(); }
   const tex = new T.CanvasTexture(c); tex.colorSpace = T.SRGBColorSpace;
   const s = new T.Sprite(new T.SpriteMaterial({ map: tex, transparent: true, depthWrite: false, toneMapped: false, fog: false })); s.scale.set(0.28, 0.07, 1); s.renderOrder = 15; return s;   // [u4] tiny, world-anchored above the head
@@ -717,7 +728,7 @@ function onMsg(m) {
       r.mode = m.mode || 'normal'; if (typeof m.u === 'string') r.uid = m.u.slice(0, 40);
       const dom = m.dom === 'left' ? 'left' : 'right';
       const changedLook = r.armor !== m.armor || r.weapon !== m.weapon || r.wupg !== (m.wupg | 0) || r.dom !== dom;
-      Object.assign(r, { name: String(m.name || 'Player').slice(0, 16), level: m.level | 0 || 1, weapon: m.weapon, wupg: m.wupg | 0, armor: m.armor, area: m.area, partyId: m.partyId || null, inDuel: !!m.inDuel, dom });
+      Object.assign(r, { name: String(m.name || 'Player').slice(0, 16), level: m.level | 0 || 1, weapon: m.weapon, wupg: m.wupg | 0, armor: m.armor, area: m.area, partyId: m.partyId || null, inDuel: !!m.inDuel, dom, lk: game.looks?.parse?.(m.lk) || null });
       if (!r.avatar) buildAvatarFor(r);
       else if (changedLook && r.avatar.isBody) { r.avatar.setArmor(r.armor); r.avatar.setWeapon(r.weapon ? game.economy?.def?.(r.weapon) : null); r.builtArmor = r.armor; r.builtWeapon = r.weapon; }   // [u4]
       else if (changedLook) {
@@ -741,8 +752,8 @@ function onMsg(m) {
       if (isNew) sendTo(pid, { t: 'info', ask: true, ...myInfo() });
       break;
     }
-    case 'es': if (room && !room.isHost && pid === room.hostPid) { try { if (game.netsync?.enemySnap?.(pid, m.ts, m.d) !== false) game.enemies?.apply?.(m.d); } catch (err) { console.warn('[net] apply', err); } } break;   // [u5] timestamped → interpolated; stale (reordered) ones skipped
-    case 'dmg': if (room?.isHost) { try { game.enemies?.damage?.(m.id, +m.amt || 0, { from: pid, crit: !!m.crit, part: m.part }); } catch (err) { console.warn('[net] dmg', err); } } break;
+    case 'es': if (room && !isSim() && pid === simPid()) { try { if (game.netsync?.enemySnap?.(pid, m.ts, m.d) !== false) game.enemies?.apply?.(m.d); } catch (err) { console.warn('[net] apply', err); } } break;   // [u5] timestamped → interpolated; stale (reordered) ones skipped
+    case 'dmg': if (room && isSim()) { try { game.enemies?.damage?.(m.id, +m.amt || 0, { from: pid, crit: !!m.crit, part: m.part }); } catch (err) { console.warn('[net] dmg', err); } } break;
     case 'kill': onSharedKill(m.d); break;
     case 'eh': emit('net:enemyHit', { damage: +m.dmg || 0, enemyId: m.eid }); break;
     case 'clash': { if (isHidden(pid)) break; const p = m.p ? _seg.c2.set(m.p.x, m.p.y, m.p.z) : null; if (p) { try { game.combat?.sparks?.(p, 16, 0xffd27a, 3); } catch (_) {} game.audio?.play?.('clang', { pos: p }); } game.input?.haptic?.(domHand(), 0.7, 60); emit('net:clash', { from: pid, pos: p }); break; }
@@ -756,6 +767,7 @@ function onMsg(m) {
     case 'zn': break;                            // [u3] informational (zones are computed locally from positions)
     case 'pk': onPvpKill(pid, m); break;        // [u3]
     case 'pcode': onPcode(pid, m); break;       // [u5] party leader moved to a private room
+    case 'act': onAct(pid, r, m); break;         // [play] activities: invitations + their own data
     case 'fin': onFinisher(pid, r, m); break;   // [u6] someone's final-hit finisher
   }
   status.peers = remotes.size;
@@ -1023,7 +1035,7 @@ function onSharedKill(d) {
   markRewarded(d.id);
   const pos = d.pos ? new T.Vector3(d.pos.x, d.pos.y, d.pos.z) : null;
   emit('enemyKilled', { ...d, pos, net: true, shared: true });
-  if (d.isBoss) emit('bossDefeated', { floor: d.floor, typeId: d.typeId, net: true });
+  if (d.isBoss && !game.activities?.loadingArena) /* [play] a boss in a game mode opens no floor */ emit('bossDefeated', { floor: d.floor, typeId: d.typeId, net: true });
 }
 function installHooks() {
   if (!game.emit || origEmit) return;
@@ -1091,7 +1103,7 @@ function updateBadge() {}
 function updateZones(dt) {
   if (pvpProt > 0) pvpProt -= dt;
   zoneT -= dt; if (zoneT > 0) { updateBadge(); return; } zoneT = 0.2;
-  const z = gameMode === 'pvp' && !game.loading && game.world?.area ? zoneOf(myHeadPos()) : null;
+  const z = gameMode === 'pvp' && !game.loading && game.world?.area && !game.activities?.inArena ? zoneOf(myHeadPos()) : null;
   if (z !== myZone) {
     const was = myZone; myZone = z;
     if (z && was) {   // crossing a border (not on arrival)
@@ -1110,6 +1122,7 @@ function updateZones(dt) {
 function isPartyMate(r) { return !!(party && r && r.partyId && r.partyId === party.id); }
 function pvpTargets() {   // for combat.js: remote players this client may hit right now
   const out = _pt; out.length = 0;
+  const V = game.versus; if (V?.on) { if (V.fighting && room && game.player?.alive !== false) for (const r of remotes.values()) if (r.hasPose && !isHidden(r.pid) && V.canHit(r.pid)) out.push(targetOf(r)); return out; }   // [play] arena matches bring their own rules
   if (gameMode !== 'pvp' || !room || myZone !== 'pvp' || duel || game.player?.alive === false) return out;
   for (const r of remotes.values()) {
     if (!r.hasPose || r.hp <= 0 || isPartyMate(r) || r.inDuel || isHidden(r.pid)) continue;
@@ -1120,7 +1133,9 @@ function pvpTargets() {   // for combat.js: remote players this client may hit r
 }
 const _pt = [];
 function sendPvpHit(peerId, amount, opts = {}) {
-  const r = remotes.get(peerId); if (!r || gameMode !== 'pvp' || myZone !== 'pvp') return false;
+  const r = remotes.get(peerId); if (!r) return false;
+  if (game.versus?.on) { const vm = { t: 'act', op: 'd', id: 'versus', d: { op: 'hit', dmg: Math.round(Math.max(0, amount)), head: !!opts.head, rd: game.versus.round } }; game.netsync?.stampHit?.(peerId, vm, opts.pos); sendTo(peerId, vm); return true; }   // [play]
+  if (gameMode !== 'pvp' || myZone !== 'pvp') return false;
   if (pvpProt > 0) pvpProt = 0;   // attacking ends your spawn protection
   const hm = { t: 'pvp', dmg: Math.round(Math.max(0, amount)), head: !!opts.head }; game.netsync?.stampHit?.(peerId, hm, opts.pos);   // [u5] vt/at/px/hid for lag compensation
   sendTo(peerId, hm);
@@ -1194,7 +1209,7 @@ function makeGlow() {
   m.name = 'combatWallGlow'; m.renderOrder = 4; m.frustumCulled = false; m.visible = false;
   return m;
 }
-function safeCircles() { const zs = game.world?.zones; return gameMode === 'pvp' && Array.isArray(zs) ? zs : null; }
+function safeCircles() { if (game.activities?.inArena) return null; const zs = game.world?.zones; return gameMode === 'pvp' && Array.isArray(zs) ? zs : null; }
 function updateCombat(dt) {
   if (combatT > 0) {
     combatT -= dt;
@@ -1262,7 +1277,7 @@ function sendFinisher(o) {
 }
 function onFinisher(pid, r, m) {
   const d = Math.max(0.3, Math.min(2, +m.d || 0.9)), from = r?.head;
-  if (m.e != null) { try { const v3 = (a) => (Array.isArray(a) && a.length === 3 && a.every((x) => Number.isFinite(x) && Math.abs(x) < 1e4) ? new T.Vector3(a[0], a[1], a[2]) : null); game.enemies?.finisher?.(+m.e, { dur: d, from, k: typeof m.k === 'string' ? m.k.slice(0, 12) : null, n: v3(m.n), c: v3(m.c), s: v3(m.s), d: v3(m.a) }); } catch (err) { console.warn('[net] fin', err); } return; }
+  if (m.e != null) { try { const v3 = (a) => (Array.isArray(a) && a.length === 3 && a.every((x) => Number.isFinite(x) && Math.abs(x) < 1e4) ? new T.Vector3(a[0], a[1], a[2]) : null); game.enemies?.finisher?.(+m.e, { dur: d, from, k: typeof m.k === 'string' ? m.k.slice(0, 12) : null, n: v3(m.n), c: v3(m.c), s: v3(m.s), d: v3(m.a), hex: game.looks?.killHex?.(pid) ?? undefined }); } catch (err) { console.warn('[net] fin', err); } return; }
   if (!m.v || isHidden(pid)) return;
   if (m.v === selfPid) { try { game.combat?.finisherVictim?.(d, from); } catch (_) {} return; }
   const v = remotes.get(m.v); if (v) startHunch(v, d, from);
@@ -1398,16 +1413,54 @@ function updateRemotes(dt) {
 export function update(dt) {
   try { updateCombat(dt); } catch (err) { console.warn('[net] combat tag', err); }   // [u4] before zones: the wall push happens first
   updateZones(dt);   // [u3]
+  try { game.versus?.tick?.(dt); } catch (err) { console.warn('[net] versus', err); }   // [play] looking for opponents
   if (mode === 'off') return;
   updateRemotes(dt); updateDuel(dt); updateTrade(dt);
   if (!room || room.closed) return;
   const others = remotes.size > 0 || (room.count?.() || 0) > 0;
   poseT -= dt; if (poseT <= 0 && others) { poseT = Math.max(0, poseT + 1 / POSE_HZ); let b = null; try { b = encodePose(); } catch (err) { console.warn('[net] pose', err); } if (b) room.sendU(b); }   // [u5] binary 30 Hz, unreliable
   snapT -= dt;
-  if (room.isHost && snapT <= 0 && remotes.size > 0) { snapT = Math.max(0, snapT + 1 / 15); try { const s = game.enemies?.serialize?.(); if (s) { const em = { t: 'es', d: s, ts: Math.round(now()) }; if (room.sendU) sendFast(em); else send(em); } } /* [u5] 15 Hz on the unreliable channel, sender time → clients interpolate; reordered ones skipped */ catch (err) { console.warn('[net] serialize', err); } }
+  if (isSim() && snapT <= 0 && remotes.size > 0) { snapT = Math.max(0, snapT + 1 / 15); try { const s = game.enemies?.serialize?.(); if (s) { const em = { t: 'es', d: s, ts: Math.round(now()) }; if (room.sendU) sendFast(em); else send(em); } } /* [u5] 15 Hz on the unreliable channel, sender time → clients interpolate; reordered ones skipped */ catch (err) { console.warn('[net] serialize', err); } }
   infoT -= dt; if (infoT <= 0) { infoT = 5; send(myInfo()); }
   pruneT -= dt; if (pruneT <= 0) { pruneT = 1; const t = now(), ids = new Set(rosterPids()); for (const r of [...remotes.values()]) if (t - r.seen > (ids.has(r.pid) ? 30000 : TIMEOUT)) dropRemote(r.pid); status.peers = remotes.size; emitRoom(); }   // [u5] roster-aware
 }
+
+/* ======================= [play] rooms for activities ======================= */
+let actKey = null, actLead = null, actSolo = false, actFor = null, lastJoin = '';
+function newActKey() { return makeCode() + makeCode().slice(0, 3); }
+function othersOfParty() { return party ? [...remotes.values()].filter((r) => party.members.includes(r.pid) && !isHidden(r.pid)) : []; }
+/** the leader starts something for the whole party: make the arena room and ask the others */
+function actPrepare(a) {
+  if (!a || actFor === a) return; actFor = a; const o = a.opts || (a.opts = {});
+  if (mode === 'off' || a.def.players !== 'party' || o.guest) return;
+  const mates = othersOfParty(); if (!mates.length) { if (!actKey) o.room = null; return; }
+  if (!o.room) o.room = newActKey();
+  let clean = {}; try { clean = JSON.parse(JSON.stringify(o)); } catch (_) { /* odd option: they get the defaults */ } delete clean.guest;
+  for (const r of mates) sendTo(r.pid, { t: 'act', op: 'inv', id: a.def.id, room: o.room, o: clean });
+}
+function actRoomFor() {   // called when an area has loaded: which room does it need?
+  const A = game.activities, a = A?.loadingArena ? A.active : null;
+  if (!A?.loadingArena) { actKey = actLead = null; actSolo = false; return; }
+  const o = a?.opts || {}; actKey = typeof o.room === 'string' && /^[A-Z0-9]{7,12}$/.test(o.room) ? o.room : null;
+  actLead = actKey && a?.def.players === 'party' ? (o.guest ? String(o.host || '') : selfPid) : null; actSolo = !actKey;
+}
+function onAct(pid, r, m) {
+  if (m.op === 'd') { if (game.activities?.active?.def.id === m.id || (m.id === 'versus' && game.versus)) emit('net:act', { from: pid, name: r.name, id: m.id, d: m.d, m }); return; }
+  if (m.op !== 'inv' || isHidden(pid) || !party?.members.includes(pid)) return;
+  const A = game.activities, def = A?.get?.(String(m.id)); if (!def || typeof m.room !== 'string') return;
+  const go = () => A.start(def.id, { ...(m.o && typeof m.o === 'object' ? m.o : {}), guest: true, room: m.room, host: pid });
+  if (actKey && actKey === m.room) { if (!A.active || A.active.def.id === def.id) go(); return; }      // the same company once more
+  if (A.active || A.busy || game.loading || duel || trade) { sendTo(pid, { t: 'act', op: 'no', id: def.id }); return; }
+  if (!game.ui?.choose) { go(); return; }
+  game.audio?.play?.('duelBell', { vol: 0.5 });
+  game.ui.choose({ title: `${r.name} begins ${def.name}`, text: 'Your party is going in. Come along?', options: [{ id: 'go', name: 'Join in', desc: 'Travel to their arena and fight side by side.', icon: 'party', color: '#5fdc7a' }, { id: 'no', name: 'Stay here', desc: 'You can still ask for the next round.', icon: 'x', color: '#b3a9c0' }],
+    onPick: (k) => { if (k === 'go') go(); }, onCancel: () => {} });
+}
+const act = {
+  get room() { return actKey; }, get host() { return actLead; }, get guest() { return !!game.activities?.active?.opts?.guest; }, get shared() { return !!actKey; }, newKey: newActKey,
+  players() { return room && actKey ? [...remotes.values()].filter((r) => r.hasPose).map((r) => ({ pid: r.pid, name: r.name, level: r.level, hp: r.hp, maxHp: r.maxHp, head: r.head })) : []; },
+  send(d, to) { const m = { t: 'act', op: 'd', id: game.activities?.active?.def.id, d }; if (!m.id) return; if (to) sendTo(to, m); else send(m); },
+};
 
 /* ======================= API ======================= */
 const _rb = [];
@@ -1431,6 +1484,8 @@ function duelView() {
 }
 
 const api = {
+  act,   // [play]
+  remote: (pid) => remotes.get(pid) || null,   // [play]
   get log() { return netLog; }, get status() { return status; }, get selfPid() { return selfPid; }, get mode() { return mode; }, get room() { return room; },
   get party() { return partyView(); }, get trade() { return trade; }, get duel() { return duelView(); },
   players() {
@@ -1439,8 +1494,8 @@ const api = {
   },
   // for enemies.js (host): other players to target, and damage them
   remotePlayers() { const out = []; for (const r of remotes.values()) if (r.hasPose) out.push({ peerId: r.pid, id: r.pid, pid: r.pid, name: r.name, head: r.head, pos: r.head, alive: r.hp > 0, hp: r.hp, area: r.area }); return out; },
-  isAreaHost() { return !room || room.isHost || (!!game.area && area !== game.area); }   /* [final] still in the old area's room while a new area starts: nobody else runs these enemies */, isAuthority() { return !room || room.isHost; },
-  sendEnemyDamage(id, amount, opts = {}) { if (room && !room.isHost) { try { game.netsync?.predictEnemyDamage?.(id, amount); } catch (_) {} } /* [u5] predicted HP */ if (room && !room.isHost) send({ t: 'dmg', to: room.hostPid, id, amt: Math.round(amount * 10) / 10, crit: !!opts.crit, part: opts.part }); },
+  isAreaHost() { return isSim() || (!!game.area && area !== game.area); }   /* [final] still in the old area's room while a new area starts: nobody else runs these enemies */, isAuthority() { return isSim(); },
+  sendEnemyDamage(id, amount, opts = {}) { if (!isSim()) { try { game.netsync?.predictEnemyDamage?.(id, amount); } catch (_) {} } /* [u5] predicted HP */ if (!isSim()) send({ t: 'dmg', to: simPid(), id, amt: Math.round(amount * 10) / 10, crit: !!opts.crit, part: opts.part }); },
   sendEnemyHit(peerId, dmg, enemyId) { if (peerId === selfPid) emit('net:enemyHit', { damage: dmg, enemyId }); else sendTo(peerId, { t: 'eh', dmg: Math.round(dmg * 10) / 10, eid: enemyId }); },
   damagePlayer(pid, dmg, source) { api.sendEnemyHit(pid, dmg, source); },
   remoteBlades() { const out = _rb; out.length = 0; for (const r of remotes.values()) if (r.blade.has && !isHidden(r.pid)) { r.bladeObj.peerId = r.pid; out.push(r.bladeObj); } return out; },
@@ -1486,14 +1541,20 @@ export function init(g) {
   status.enabled = mode !== 'off'; status.mode = mode; status.text = mode === 'off' ? (q === 'off' ? 'Offline (solo)' : 'Multiplayer unavailable') : 'Connecting…';
   if (mode === 'off') return api;
   installHooks();
-  g.on?.('areaChanged', (e) => { if (e?.area && e.area !== area) joinArea(e.area); });
+  g.on?.('areaLeaving', () => { if (g.activities?.loadingArena) actPrepare(g.activities.active); });   // [play] ask the party while we are still in the same room
+  g.on?.('activityStart', () => actPrepare(g.activities?.active));
+  g.on?.('areaChanged', (e) => {   // [play] an activity arena has a room of its own (or none), never the one of the people playing that floor
+    if (!e?.area) return; actRoomFor(); const want = e.area + '|' + (actSolo ? 'solo' : actKey || '');
+    if (want === lastJoin && e.area === area) return; lastJoin = want;
+    if (actSolo) { leaveRoom(); area = e.area; setStatus({ connected: false, text: 'Your own arena', room: '', roomLabel: '' }); emitRoom(); } else joinArea(e.area);
+  });
   g.on?.('equip', () => send(myInfo())); g.on?.('levelUp', () => send(myInfo())); g.on?.('settingsChanged', () => send(myInfo()));
   addEventListener('pagehide', () => { try { room?.close(); mePeer?.destroy(); } catch (_) {} });   // [u5]
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') { hiddenAt = now(); return; } healthCheck(); });   // [u5] Quest sleep / resume
   addEventListener('online', () => setTimeout(healthCheck, 300));
   setInterval(healthCheck, 3000);
   if (mode === 'peer') getMePeer().catch(() => {});   // [u5] register with the broker while the world loads
-  if (g.world?.area) joinArea(g.world.area);
+  if (g.world?.area) { lastJoin = g.world.area + '|'; joinArea(g.world.area); }
   return api;
 }
 export default { init, update };
