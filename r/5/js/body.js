@@ -19,7 +19,7 @@ function newState() {
     hand: { left: newHand(), right: newHand() }, reset: true,
   };
 }
-function newHand() { return { pos: V(), quat: Q(), src: '', blendT: 0, ang: [[0.2, 0.25, 0.15], [0.22, 0.28, 0.15], [0.25, 0.3, 0.15], [0.3, 0.32, 0.15]], th: [0.1, 0.15, 0.15, 0.15], has: false }; }
+function newHand() { return { pos: V(), quat: Q(), src: '', blendT: 0, ang: [[0.2, 0.25, 0.15], [0.22, 0.28, 0.15], [0.25, 0.3, 0.15], [0.3, 0.32, 0.15]], th: [0.1, 0.15, 0.15, 0.15, 0], has: false }; }
 const clamp = (x, a, b) => (x < a ? a : x > b ? b : x);
 const smooth = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
 const wrapA = (a) => { while (a > Math.PI) a -= 2 * Math.PI; while (a < -Math.PI) a += 2 * Math.PI; return a; };
@@ -68,7 +68,7 @@ function ensureBuilt(inst) {
     if (inst.B) inst.B.dispose();
     inst.B = nb; inst.cur = a; game.scene.add(nb.mesh); lastB = nb;
     if (inst.remote) { nb.mesh.visible = inst.visible !== false; nb.mesh.name = 'remoteBody'; }
-    else { api.mesh = nb.mesh; api.active = true; nb.mesh.visible = api.visible; }
+    else { nb.nearFade.set(0.05, 0.09); api.mesh = nb.mesh; api.active = true; nb.mesh.visible = api.visible; }
   } catch (e) { console.error('[body] build failed', e); if (!inst.remote) api.active = false; inst.B = null; }
   return !!inst.B;
 }
@@ -120,7 +120,7 @@ function solveGrip(r) {
   const pts = [V(), V(), V(), V()];
   const fingers = PH.fingers.map((f) => {
     const q0 = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), f.splay), p0 = new THREE.Vector3(...f.p);
-    const ang = [0, 0, 0], MAX = [1.3, 1.95, 1.3];
+    const ang = [0, 0, 0], MAX = [1.52, 1.95, 1.3];   // [polish] knuckles bend to 87 deg: the finger lies on the handle instead of 1 cm off it
     for (let j = 0; j < 3; j++) {
       const rad = Math.max(f.R[j], f.R[j + 1]) * 0.9;
       while (ang[j] < MAX[j]) {
@@ -132,39 +132,44 @@ function solveGrip(r) {
     }
     return ang;
   });
-  // thumb: search the metacarpal swing (b: across the palm, al: flex) + 2 flexes so the thumb wraps the handle and
-  // its pad lands on the index finger's middle phalanx (thumb over the index), without sinking into the handle.
+  // [polish] thumb: wraps the handle right above the index finger, lying on the handle along its whole length and reaching as far
+  // around as it can. Free: metacarpal swing (b), flex (al) and roll (tw: opposition), plus the two flexes of the thumb itself.
   const T = PH.thumb, tq = lastB?.thumbRest?.R || game.models.thumbRestQuat?.() || new THREE.Quaternion();
   const tp = new THREE.Vector3(...T.p);
   const idx = fk(new THREE.Vector3(...PH.fingers[0].p), new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), PH.fingers[0].splay), PH.fingers[0].L, fingers[0], [V(), V(), V(), V()]);
-  const mid = idx[2].clone().lerp(idx[3], 0.35); const out = mid.clone().sub(c); out.addScaledVector(a, -out.dot(a)).normalize();
-  const target = mid.clone().addScaledVector(out, PH.fingers[0].R[2] + T.R[3] * 0.9).addScaledVector(a, -0.004);
-  const eq = new THREE.Quaternion(), qy = new THREE.Quaternion(), qx = new THREE.Quaternion(), Y = new THREE.Vector3(0, 1, 0), Xa = new THREE.Vector3(1, 0, 0);
+  const eq = new THREE.Quaternion(), qy = new THREE.Quaternion(), qx = new THREE.Quaternion(), qz = new THREE.Quaternion(), Y = new THREE.Vector3(0, 1, 0), Xa = new THREE.Vector3(1, 0, 0), Za = new THREE.Vector3(0, 0, 1);
   const tpts = [V(), V(), V(), V()], tv = V(), fr = new THREE.Vector3(0, 0, -1); fr.addScaledVector(a, -fr.dot(a)).normalize();
-  const cost = (b, al, t1, t2) => {
-    eq.copy(qy.setFromAxisAngle(Y, b)).multiply(qx.setFromAxisAngle(Xa, -al));
+  const fist = r < 0.008, q1 = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), PH.fingers[1].splay);   // closed fist: the thumb lies across the index and middle finger
+  const mdl = fist ? fk(new THREE.Vector3(...PH.fingers[1].p), q1, PH.fingers[1].L, fingers[1], [V(), V(), V(), V()]) : null, target = V();
+  if (fist) { target.copy(idx[1]).lerp(idx[2], 0.6).lerp(tv.copy(mdl[1]).lerp(mdl[2], 0.6), 0.45); tv.subVectors(target, c); tv.addScaledVector(a, -tv.dot(a)).normalize(); target.addScaledVector(tv, PH.fingers[0].R[1] + T.R[3] * 0.85); }
+  const LIM = [[-0.6, 1.2], [-0.5, 1.2], [0, 1.05], [0, 1.35], [-1.0, 1.0]];
+  const cost = (b, al, t1, t2, tw) => {
+    eq.copy(qy.setFromAxisAngle(Y, b)).multiply(qx.setFromAxisAngle(Xa, -al)).multiply(qz.setFromAxisAngle(Za, tw));
     fk(tp, tq, T.L, [0, t1, t2], tpts, eq);
-    // wrap: the thumb tip goes as far around the handle (palm side -> front -> far side) as it can, hugging it
-    tv.subVectors(tpts[3], c); tv.addScaledVector(a, -tv.dot(a));
-    const ang = Math.atan2(tv.dot(fr), tv.y);
-    let cst = tpts[3].distanceToSquared(target) * 6 + 0 * ang;
-    for (let j = 0; j < 3; j++) { const d = segLineDist(tpts[j], tpts[j + 1], c, a), want = r + T.R[j + 1] * 0.95; if (d < want) cst += (want - d) * (want - d) * 3000; }
-    for (let j = 1; j < 3; j++) { const dm = segLineDist(tpts[j], tpts[j + 1], c, a) - (r + T.R[j + 1]); cst += dm * dm * 20; }   // hug the handle
-    // keep clear of the index finger's proximal/middle phalanx
-    for (let j = 1; j < 3; j++) for (let k = 0; k < 2; k++) {
-      const d = segSeg(tpts[j], tpts[j + 1], idx[k], idx[k + 1]), want = T.R[j + 1] + PH.fingers[0].R[k + 1] * 0.85; if (d < want) cst += (want - d) * (want - d) * 1500;
+    if (fist) {
+      let c2 = tpts[3].distanceToSquared(target) * 10;
+      for (let j = 0; j < 3; j++) for (let k = 0; k < 3; k++) { const w1 = T.R[j + 1] * 0.95 + PH.fingers[0].R[k + 1] * 0.88, d1 = segSeg(tpts[j], tpts[j + 1], idx[k], idx[k + 1]), d2 = segSeg(tpts[j], tpts[j + 1], mdl[k], mdl[k + 1]); if (d1 < w1) c2 += (w1 - d1) * (w1 - d1) * 1500; if (d2 < w1) c2 += (w1 - d2) * (w1 - d2) * 1500; }
+      return c2 + 0.00005 * (b * b + al * al + tw * tw);
     }
-    return cst + 0.0002 * (b * b + al * al);
+    tv.subVectors(tpts[3], c); const alg = tv.dot(a); tv.addScaledVector(a, -alg);
+    let ang = Math.atan2(tv.dot(fr), tv.y); if (ang > 0.6) ang -= 2 * Math.PI;   // -90 deg = wrist side, -180 = under the handle, -230 = front
+    let cst = 0.0011 * Math.abs(ang + 3.7) + 1.2 * Math.pow(Math.max(0, alg - 0.044), 2) + 12 * Math.pow(Math.min(0, alg - 0.03), 2);
+    for (let j = 0; j < 3; j++) { const d = segLineDist(tpts[j], tpts[j + 1], c, a), want = r + T.R[j + 1] * 0.92; if (d < want) cst += (want - d) * (want - d) * 3000; }
+    for (let j = 2; j < 4; j++) { tv.subVectors(tpts[j], c); tv.addScaledVector(a, -tv.dot(a)); const dm = tv.length() - (r + T.R[j] * 0.95); cst += dm * dm * 45; if (j === 2) { const o = tpts[2].x * a.x + tpts[2].y * a.y + tpts[2].z * a.z - c.dot(a); cst += 12 * Math.pow(Math.min(0, o - 0.036), 2) + 60 * Math.pow(Math.max(0, o - 0.046), 2); const g2 = Math.atan2(tv.dot(fr), tv.y); if (g2 > -1.2 && g2 < 1.6) cst += 0.004 * (g2 + 1.2); } }   // both ends of the thumb rest on the handle
+    for (let j = 0; j < 3; j++) for (let k = 0; k < 3; k++) {   // clear of the index finger
+      const d = segSeg(tpts[j], tpts[j + 1], idx[k], idx[k + 1]), want = T.R[j + 1] * 0.95 + PH.fingers[0].R[k + 1] * 0.88; if (d < want) cst += (want - d) * (want - d) * 1500;
+    }
+    return cst + 0.00012 * (b * b + al * al + tw * tw);
   };
-  let best = [0, 0, 0, 0], bc = 1e9;
-  for (let b = -0.8; b <= 1.4; b += 0.2) for (let al = -0.4; al <= 1.4; al += 0.2) for (let t1 = 0; t1 <= 1.2; t1 += 0.2) for (let t2 = 0; t2 <= 1.3; t2 += 0.22) {
-    const cc = cost(b, al, t1, t2); if (cc < bc) { bc = cc; best = [b, al, t1, t2]; }
+  let best = [0, 0, 0, 0, 0], bc = 1e9;
+  for (let b = -0.6; b <= 1.2; b += 0.3) for (let al = -0.3; al <= 1.2; al += 0.3) for (let t1 = 0; t1 <= 1; t1 += 0.33) for (let t2 = 0; t2 <= 1.3; t2 += 0.43) for (let tw = -0.8; tw <= 0.8; tw += 0.4) {
+    const cc = cost(b, al, t1, t2, tw); if (cc < bc) { bc = cc; best = [b, al, t1, t2, tw]; }
   }
-  for (let step = 0.1; step > 0.005; step *= 0.5) for (let it = 0; it < 4; it++) for (let k = 0; k < 4; k++) for (const sg of [-1, 1]) {
-    const tr = best.slice(); tr[k] += sg * step; const cc = cost(...tr); if (cc < bc) { bc = cc; best = tr; }
+  for (let step = 0.15; step > 0.004; step *= 0.6) for (let it = 0; it < 5; it++) for (let k = 0; k < 5; k++) for (const sg of [-1, 1]) {
+    const tr = best.slice(); tr[k] = clamp(tr[k] + sg * step, LIM[k][0], LIM[k][1]); const cc = cost(...tr); if (cc < bc) { bc = cc; best = tr; }
   }
   cost(...best);
-  res = { fingers, thumb: best, cost: bc, dbg: { tip: tpts[3].toArray(), pts: tpts.map(p => p.toArray()), target: target.toArray(), idx: idx.map(p => p.toArray()), c: c.toArray() } };
+  res = { fingers, thumb: best, cost: bc, dbg: { tip: tpts[3].toArray(), pts: tpts.map(p => p.toArray()), idx: idx.map(p => p.toArray()), c: c.toArray() } };
   solveCache.set(key, res); return res;
 }
 function segSeg(p1, q1, p2, q2) {   // sampled segment-segment distance (init time only)
@@ -172,7 +177,7 @@ function segSeg(p1, q1, p2, q2) {   // sampled segment-segment distance (init ti
   for (let i = 0; i <= 5; i++) { a.lerpVectors(p1, q1, i / 5); for (let k = 0; k <= 5; k++) { b.lerpVectors(p2, q2, k / 5); const d = a.distanceTo(b); if (d < best) best = d; } }
   return best;
 }
-const RELAX = { f: [[0.38, 0.55, 0.3], [0.48, 0.66, 0.34], [0.56, 0.72, 0.36], [0.64, 0.76, 0.38]], t: [0.25, 0.3, 0.25, 0.3] };
+const RELAX = { f: [[0.38, 0.55, 0.3], [0.48, 0.66, 0.34], [0.56, 0.72, 0.36], [0.64, 0.76, 0.38]], t: [0.25, 0.3, 0.25, 0.3, 0] };
 const POINT_F = [0.06, 0.08, 0.05];
 
 /* ---------------- temps ---------------- */
@@ -182,7 +187,7 @@ function temps() {
   T_ = {
     m: new THREE.Matrix4(), m2: new THREE.Matrix4(), p: V(), p2: V(), q: Q(), q2: Q(), q3: Q(), e: new THREE.Euler(), one: V().set(1, 1, 1),
     head: V(), hq: Q(), pivot: V(), top: V(), fwd: V(), right: V(), back: V(), up: V().set(0, 1, 0), hips: V(), dir: V(), spineP: V(), chestP: V(),
-    a: V(), b: V(), c: V(), d: V(), mv: V(), end: V(), x: V(), y: V(), z: V(), S: V(), W: V(), E: V(), pole: V(), Hj: V(), K: V(), A: V(), cam: V(), ax: V().set(1, 0, 0), ay: V().set(0, 1, 0),
+    a: V(), b: V(), c: V(), d: V(), mv: V(), end: V(), x: V(), y: V(), z: V(), S: V(), W: V(), E: V(), pole: V(), Hj: V(), K: V(), A: V(), cam: V(), ax: V().set(1, 0, 0), ay: V().set(0, 1, 0), az: V().set(0, 0, 1),
     hp: { pos: V(), quat: Q() },
   };
   return T_;
@@ -238,9 +243,9 @@ function poseFingers(hand, state, dt) {
   let fT, tT;
   if (state === 'hold' || state === 'second') { const g = solveGrip(C.weapon.gripRadius || 0.016); fT = g.fingers; tT = g.thumb; }
   else {
-    const g = solveGrip(0.018);
+    const g = solveGrip(0.006);   // [polish] nothing in the hand: the fist really closes
     const trig = clamp(inp?.trigger || 0, 0, 1), sq = clamp(inp?.squeeze || 0, 0, 1);
-    fT = _s.fT || (_s.fT = [[0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]]); tT = _s.tT || (_s.tT = [0, 0, 0, 0]);
+    fT = _s.fT || (_s.fT = [[0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]]); tT = _s.tT || (_s.tT = [0, 0, 0, 0, 0]);
     for (let f = 0; f < 4; f++) {
       let k = f === 0 ? trig : sq;
       if (state === 'idle') k = 0.15;
@@ -248,11 +253,11 @@ function poseFingers(hand, state, dt) {
     }
     if (state === 'point') { const k = trig * 0.35; for (let j = 0; j < 3; j++) fT[0][j] = POINT_F[j] + (g.fingers[0][j] - POINT_F[j]) * k; for (let f = 1; f < 4; f++) for (let j = 0; j < 3; j++) fT[f][j] = g.fingers[f][j]; }
     const kt = state === 'point' ? 1 : Math.max(sq * 0.85, (inp?.a || inp?.b) ? 0.6 : 0);
-    for (let j = 0; j < 4; j++) tT[j] = RELAX.t[j] + (g.thumb[j] - RELAX.t[j]) * kt;
+    for (let j = 0; j < 5; j++) tT[j] = RELAX.t[j] + (g.thumb[j] - RELAX.t[j]) * kt;
   }
-  const k = dt > 0 ? 1 - Math.exp(-dt * 22) : 1;
+  const k = dt > 0 && !h.snap ? 1 - Math.exp(-dt * 22) : 1; h.snap = false;
   for (let f = 0; f < 4; f++) for (let j = 0; j < 3; j++) h.ang[f][j] += (fT[f][j] - h.ang[f][j]) * k;
-  for (let j = 0; j < 4; j++) h.th[j] += (tT[j] - h.th[j]) * k;
+  for (let j = 0; j < 5; j++) h.th[j] += (tT[j] - h.th[j]) * k;
   // write bones
   const fb = B.fingers[side], rest = B.fingerRest[side];
   for (let f = 0; f < 4; f++) {
@@ -261,7 +266,7 @@ function poseFingers(hand, state, dt) {
     fb[f][2].quaternion.setFromAxisAngle(T_.ax, -h.ang[f][2]);
   }
   const tb = B.thumbs[side], mir = side === 'L' ? -1 : 1;
-  tb[0].quaternion.copy(B.thumbRest[side]).multiply(T_.q.setFromAxisAngle(T_.ay, mir * h.th[0])).multiply(T_.q2.setFromAxisAngle(T_.ax, -h.th[1]));
+  tb[0].quaternion.copy(B.thumbRest[side]).multiply(T_.q.setFromAxisAngle(T_.ay, mir * h.th[0])).multiply(T_.q2.setFromAxisAngle(T_.ax, -h.th[1])).multiply(T_.q.setFromAxisAngle(T_.az, mir * h.th[4]));
   tb[1].quaternion.setFromAxisAngle(T_.ax, -h.th[2]);
   tb[2].quaternion.setFromAxisAngle(T_.ax, -h.th[3]);
 }
@@ -318,6 +323,8 @@ function runInstance(inst, dt) {
   // ---- neck / torso top
   t.pivot.set(0, -0.085, 0.075).applyQuaternion(t.hq).add(t.head);
   t.top.copy(t.pivot); t.top.y -= 0.1 * s; t.top.addScaledVector(t.fwd, 0.01);
+  // [polish] own view: looking down bends the neck forward, the chest stays behind the eyes (you looked into a hollow torso)
+  if (!S.remote) { t.a.set(0, 0, -1).applyQuaternion(t.hq); const dn = smooth(0.15, 0.95, -t.a.y); t.top.addScaledVector(t.fwd, -0.075 * dn); t.top.y -= 0.02 * dn; }
   // hips: behind the neck (more when crouching / running), lag behind real leaning
   const sp = st.speed;
   t.b.copy(t.fwd).multiplyScalar(-(0.035 + 0.2 * crouch) * s);
@@ -354,7 +361,11 @@ function runInstance(inst, dt) {
   t.spineP.copy(t.hips).addScaledVector(t.dir, tl * (D.spineY / D.torso));
   setBone(bn.spine, t.spineP, t.dir, t.back, s, s, s);
   // chest twists a little toward the head yaw
-  const tw = wrapA(headYaw - yaw) * 0.35; t.c.set(Math.sin(yaw + tw), 0, Math.cos(yaw + tw));
+  // [polish] ... and toward whatever both hands are doing (a two-handed grip turns the shoulders, so the far arm reaches it)
+  const hl = S.inp('left'), hr = S.inp('right'); let hx = 0;
+  if (hl?.connected && hr?.connected && hl.pos && hr.pos) { t.a.addVectors(hl.pos, hr.pos).multiplyScalar(0.5).sub(t.top); const f = t.a.dot(t.fwd); hx = clamp(-t.a.dot(t.right) * 1.5, -0.55, 0.55) * smooth(0, 0.2, f); }
+  st.twH = reset || st.twH == null ? hx : st.twH + (hx - st.twH) * (1 - Math.exp(-dt * 9));
+  const tw = clamp(wrapA(headYaw - yaw) * 0.35 + st.twH, -0.75, 0.75); t.c.set(Math.sin(yaw + tw), 0, Math.cos(yaw + tw));
   t.chestP.copy(t.top).addScaledVector(t.dir, -(D.torso - D.chestY) * s);
   setBone(bn.chest, t.chestP, t.dir, t.c, s, s, s);
   // shadow-only head
@@ -362,12 +373,13 @@ function runInstance(inst, dt) {
 
   // ---- legs + gait
   const amp = smooth(0.25, 0.7, sp); st.amp += (amp - st.amp) * (1 - Math.exp(-dt * 6));
-  const freq = 0.8 + 0.17 * Math.min(sp, 6);
+  // [polish] side-steps are shorter, so they must also be quicker (the planted foot used to skate 6-20 cm when strafing)
+  const fw0 = sp > 0.05 ? Math.abs(st.vel.x * t.fwd.x + st.vel.z * t.fwd.z) / sp : 1; st.fwk = (st.fwk ?? 1) + ((0.6 + 0.4 * fw0) - (st.fwk ?? 1)) * (1 - Math.exp(-dt * 8));
+  const duty = clamp(0.62 - 0.05 * sp, 0.36, 0.62);
+  const freq = Math.max((0.8 + 0.17 * Math.min(sp, 6)) / st.fwk, sp * duty / (1.05 * s));
   if (st.amp > 0.02) st.phase = (st.phase + dt * freq) % 1;
   else { const ph2 = st.phase % 0.5; if (ph2 > 0.01 && ph2 < 0.49) st.phase = (st.phase + dt * 1.5) % 1; }
-  const duty = clamp(0.62 - 0.05 * sp, 0.36, 0.62);
-  const fw0 = sp > 0.05 ? Math.abs(st.vel.x * t.fwd.x + st.vel.z * t.fwd.z) / sp : 1;
-  const stride = Math.min(sp * duty / freq, 1.05 * s) * (0.55 + 0.45 * fw0);   // shorter side-steps
+  const stride = sp * duty / freq;
   if (sp > 0.05) t.mv.copy(st.vel).divideScalar(sp); else t.mv.copy(t.fwd);
   const fwdness = t.mv.dot(t.fwd);
   for (const side of [-1, 1]) {
@@ -430,7 +442,7 @@ function runInstance(inst, dt) {
     const srcKey = state === 'point' ? 'empty' : state;
     if (!h.has || reset) { h.pos.copy(t.hp.pos); h.quat.copy(t.hp.quat); h.has = true; h.blendT = 0; }
     else {
-      if (srcKey !== h.src) h.blendT = 0.14;
+      if (srcKey !== h.src) { h.blendT = state === 'second' ? 0 : 0.14; if (state === 'second') h.snap = true; }   // [grip] the second hand is on the handle at once
       if (h.blendT > 0) { h.blendT -= dt; const k = 1 - Math.exp(-dt * 28); h.pos.lerp(t.hp.pos, k); h.quat.slerp(t.hp.quat, k); }
       else { h.pos.copy(t.hp.pos); h.quat.copy(t.hp.quat); }
     }
@@ -438,17 +450,31 @@ function runInstance(inst, dt) {
     poseFingers(hand, state, dt);
     // arm IK
     t.W.copy(h.pos);
-    const L1 = D.upper * s, L2 = D.fore * s;
-    t.d.subVectors(t.W, t.S); const dist = t.d.length();
-    if (dist > (L1 + L2) * 0.92) t.S.addScaledVector(t.d, Math.min(0.06, dist - (L1 + L2) * 0.92) / dist);   // shoulder reaches forward
-    // elbow pole: from the wrist orientation (forearm continues behind the wrist) + a natural down/out/back bias
+    let L1 = D.upper * s, L2 = D.fore * s;
+    // [polish] the shoulder blade follows a reaching arm (up to 9 cm), then the arm itself gives a few %: never locked straight, never rubber
+    t.d.subVectors(t.W, t.S); let dist = t.d.length(); const R0 = L1 + L2;
+    const sh = 0.09 * s * smooth(0.78, 1.12, dist / R0); if (sh > 0) { t.b.copy(t.d).multiplyScalar(sh / dist); t.b.addScaledVector(t.right, -0.7 * t.b.dot(t.right)); t.S.add(t.b); dist = t.d.subVectors(t.W, t.S).length(); }   // forward and up, not into the chest
+    const stretch = clamp(dist / (R0 * 0.985), 1, 1.22); L1 *= stretch; L2 *= stretch;
+    // elbow pole: from the wrist orientation (forearm continues behind the wrist) + a natural down/out/back bias; the elbow swings
+    // out to the side when the hand is raised or held close to the chest (not across the face, not into the ribs)
+    const up = smooth(-0.12, 0.3, t.W.y - t.S.y), near = 1 - smooth(0.45, 0.85, dist / R0);
     t.a.set(0, 0, 1).applyQuaternion(h.quat).multiplyScalar(L2).add(t.W);           // where the elbow "wants" to be
     t.b.addVectors(t.S, t.W).multiplyScalar(0.5); t.a.sub(t.b);
-    t.pole.copy(t.right).multiplyScalar(side * 0.45).addScaledVector(t.up, -0.6).addScaledVector(t.back, 0.3);
-    t.a.normalize().multiplyScalar(0.8).add(t.pole.normalize());
-    const dRaw = ik2(t.S, t.W, t.a, L1, L2, t.E, t.end);
-    const stretch = clamp(dRaw / ((L1 + L2) * 0.9995), 1, 1.18);
-    if (stretch > 1) { t.d.subVectors(t.E, t.S).multiplyScalar(stretch).add(t.S); t.E.copy(t.d); }
+    t.pole.copy(t.right).multiplyScalar(side * (0.45 + 0.75 * up + 0.45 * near)).addScaledVector(t.up, -0.6 + 0.2 * up).addScaledVector(t.back, 0.3 + 0.5 * smooth(0.25, 0.5, t.S.y - t.W.y));
+    t.a.normalize().multiplyScalar(0.8 - 0.35 * up).add(t.pole.normalize()).normalize().applyAxisAngle(t.ay, -yaw);
+    if (reset || !h.pl) (h.pl || (h.pl = V())).copy(t.a); else h.pl.lerp(t.a, 1 - Math.exp(-dt * 22));   // no elbow pops when the wrist rolls over
+    t.a.copy(h.pl).applyAxisAngle(t.ay, yaw);
+    ik2(t.S, t.W, t.a, L1, L2, t.E, t.end);
+    for (let i = 0; i < 3; i++) {   // elbow too close to the head, or elbow / forearm inside the trunk: turn it out the short way
+      t.x.subVectors(t.E, t.head); const dh = Math.max(0, 0.3 - t.x.length()); let q = 0; t.y.set(0, 0, 0);
+      for (let j = 0; j < 2; j++) {
+        t.K.lerpVectors(t.E, t.W, j * 0.35); const k = clamp((t.K.y - t.hips.y) / tl, -0.1, 1.02); t.x.copy(t.hips).addScaledVector(t.dir, k * tl); t.x.subVectors(t.K, t.x);
+        const ex = t.x.dot(t.right) / 0.225, ez = t.x.dot(t.fwd) / 0.165, qq = Math.max(0, 1 - Math.hypot(ex, ez)); if (qq > q) { q = qq; t.y.copy(t.right).multiplyScalar(ex + side * 0.35).addScaledVector(t.fwd, ez * 1.2 + (j ? 0.15 : 0)).normalize(); }
+      }
+      if (dh <= 0 && q <= 0) break;
+      t.a.normalize().addScaledVector(t.right, side * dh * 5).addScaledVector(t.up, -dh * 2).addScaledVector(t.y, q * 2.6);
+      ik2(t.S, t.W, t.a, L1, L2, t.E, t.end);
+    }
     // upper arm: Z = posterior (elbow tip side)
     t.b.subVectors(t.E, t.S); t.y.copy(t.b).normalize();
     t.pole.copy(t.W).sub(t.E); t.pole.addScaledVector(t.y, -t.pole.dot(t.y));   // forearm direction ⟂ upper = anterior
@@ -460,7 +486,7 @@ function runInstance(inst, dt) {
     t.c.copy(t.pole).addScaledVector(fy, -t.pole.dot(fy)).normalize();               // upper posterior, ⟂ forearm
     t.d.set(0, 1, 0).applyQuaternion(h.quat); t.d.addScaledVector(fy, -t.d.dot(fy));   // back of hand = -palm normal
     if (t.d.lengthSq() > 1e-6) { t.d.normalize(); t.x.copy(t.c).lerp(t.d, 0.6); if (t.x.lengthSq() < 1e-4) t.x.copy(t.d); } else t.x.copy(t.c);
-    const fl = t.a.length() / L2;
+    const fl = t.a.length() / (D.fore * s);
     setBone(bn['fore' + n], t.E, t.a, t.x, s, s * Math.max(fl, 0.5), s);
     bn['hand' + n].position.copy(h.pos); bn['hand' + n].quaternion.copy(h.quat); bn['hand' + n].scale.set(1, 1, 1);
   }
@@ -520,7 +546,7 @@ function copyPose(dst, src) {   // fading-out LOD mesh follows the active one (b
 function createRemote(opts = {}) {
   const ONE = new THREE.Vector3(1, 1, 1);
   const hand = () => ({ connected: false, grip: true, pos: V(), quat: Q(), trigger: 0, squeeze: 0, a: 0, b: 0, point: false });
-  const R = { head: { pos: V(), quat: Q() }, hands: { left: hand(), right: hand() }, holding: false, holderQuat: Q(), hasHolderQuat: false, gripped: false, visible: true };
+  const R = { head: { pos: V(), quat: Q() }, hands: { left: hand(), right: hand() }, holding: false, holderQuat: Q(), hasHolderQuat: false, gripped: false, front: false, visible: true };
   let armorId = opts.armorId ?? null, weapon = null, wKey = '', mainHand = 'right', offHand = 'left', twoHanded = false;
   const holder = new THREE.Group(); holder.name = 'remoteWeapon'; holder.visible = false; game.scene.add(holder);
   const holdingNow = () => !!weapon && R.holding;
@@ -614,6 +640,7 @@ function createRemote(opts = {}) {
       if (inst.lod === 2 && !inst.fade && (game.frameNo + inst.idx) % 3 !== 0) return;   // far: posed at 1/3 rate
       const sdt = inst.acc; inst.acc = 0;
       if (holding) {
+        if (weapon.grips) weapon.secondGrip.copy(weapon.grips[R.front ? 1 : 0]);   // [polish]
         const mh = R.hands[mainHand];
         holder.position.copy(mh.pos);
         if (R.hasHolderQuat) holder.quaternion.copy(R.holderQuat); else holder.quaternion.copy(tq.copy(mh.quat).multiply(GRIP_Q));

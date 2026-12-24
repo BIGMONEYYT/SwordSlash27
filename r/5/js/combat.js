@@ -28,7 +28,7 @@ export function init(g) {
   GRIP_Q = new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().makeBasis(UP_PERP, BLADE_DIR, new THREE.Vector3().crossVectors(UP_PERP, BLADE_DIR)));
   holder = new THREE.Group(); holder.name = 'heldWeapon'; game.scene.add(holder);
   makeSparks(); makeTrail(); finInit();   // [u6]
-  solid = makeSolid(g, segSegDist); freeQ.q = new THREE.Quaternion(); freeQ.tip = V(); freeQ.prev = V(); freeQ.v = V();
+  gripRef = V(); steer = new THREE.Quaternion(); sagV = V(); solid = makeSolid(g, segSegDist); freeQ.q = new THREE.Quaternion(); freeQ.tip = V(); freeQ.prev = V(); freeQ.v = V();
   defineApi(C, {
     get weapon() { return weapon; }, get def() { return def; }, get item() { return item; }, get holder() { return holder; },
     get mainHand() { return mainHand; }, get offHand() { return offHand; },
@@ -72,7 +72,7 @@ function fallbackWeapon(d) {
   const h = new THREE.Mesh(new THREE.CylinderGeometry(0.016, 0.018, handle, 8), wood); h.position.y = two && d.type === 'spear' ? handle / 2 - 0.45 : handle / 2 - 0.08 - (two ? 0.18 : 0); g.add(h);
   const gd = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.025, 0.035), metal); gd.position.y = 0.09; if (d?.type !== 'spear') g.add(gd);
   const bl = new THREE.Mesh(new THREE.BoxGeometry(d?.type === 'axe' ? 0.03 : 0.05, len, 0.008), metal); bl.position.y = 0.1 + len / 2; g.add(bl);
-  if (d?.type === 'axe') { const hd = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.14, 0.01), metal); hd.position.set(0.07, 0.1 + len - 0.1, 0); g.add(hd); }
+  if (d?.type === 'axe') { const hd = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.14, 0.01), metal); hd.position.set(-0.07, 0.1 + len - 0.1, 0); g.add(hd); }
   const second = two ? new THREE.Vector3(0, d.type === 'spear' ? -0.35 : -0.2, 0) : null;
   return { group: g, gripOffset: new THREE.Vector3(), secondGrip: second, base: new THREE.Vector3(0, 0.12, 0), tip: new THREE.Vector3(0, 0.1 + len, 0), length: len,
     dispose() { g.traverse((o) => { o.geometry?.dispose?.(); }); metal.dispose(); wood.dispose(); } };
@@ -97,7 +97,7 @@ function rebuildIfNeeded() {
   if (w.gripOffset) w.group.position.copy(w.gripOffset).negate();
   holder.add(w.group);
   w.group.traverse((o) => { if (o.isMesh) o.frustumCulled = false; });
-  st.twoHanded = typeInfo?.hands === 2; st.gripped = false; hasPrev = false;
+  st.twoHanded = typeInfo?.hands === 2; st.gripped = false; hasPrev = false; sagV.set(0, 0, 0); relT = 9;
   setTrailTint(d.rarity);   // [u3]
   try { game.blood?.dressWeapon?.(w); } catch (e) { console.warn('[combat] blood dress', e); }   // [blood] wet-blade tint (cloned metal materials, compiled at equip time)
 }
@@ -144,6 +144,11 @@ function burst(at, n = 14, color = 0xffc070, speed = 3) {
 }
 // [final] ---- hit feel: light taps vs heavy blows ----
 let hitStop = 0, dragT = 0, tailT = 0; const waves = [];
+// [polish] two-handed steering, all in the frame of the main hand: gripRef = the line through both hands that counts as "straight",
+// steer = how far the hands turn the weapon away from the main hand (filtered: relative motion only, so swings don't lag),
+// sagV = angular velocity of a two-hander dropping out of one hand, relT = time since the second hand let go
+let gripRef = null, steer = null, sagV = null, relT = 9;
+let slackT = 0, swingT = 0;   // [grip] how long the second hand has been open
 const HIT_MAT = { slagbrute: 'stone', thundergolem: 'stone', ashcrawler: 'armor', rimesentinel: 'armor', stormknight: 'armor', caeric: 'armor', isveld: 'armor', gnarlroot: 'wood', mossling: 'wood' };
 /** strength 0..1.3 of a hit: swing speed x weapon weight; >= 0.72 (or a solid crit) counts as heavy */
 function hitPower(f, crit) { const p = f * (0.74 + 0.2 * Math.min(3, typeInfo?.mass || 1.2)) + (crit ? 0.12 : 0); return p; }
@@ -285,7 +290,21 @@ function guards(from, to, margin = 0.14) {
 }
 
 /* ---------------- update ---------------- */
+let _qI = null, _w = null;
+/** [polish] one-handed two-hander: a damped pendulum toward the hanging pose. holder.quaternion -> _q3 */
+function sag(dt, target, mass) {
+  if (!_w) _w = new THREE.Vector3();
+  const om = 4.6 / Math.sqrt(mass / 2.4), n = Math.max(1, Math.ceil(dt / 0.012)), h = dt / n; _q3.copy(holder.quaternion);
+  for (let i = 0; i < n; i++) {
+    _q2.copy(_q3).invert().premultiply(target); if (_q2.w < 0) _q2.set(-_q2.x, -_q2.y, -_q2.z, -_q2.w);
+    const s = Math.sqrt(_q2.x * _q2.x + _q2.y * _q2.y + _q2.z * _q2.z), a = 2 * Math.atan2(s, _q2.w), k = s > 1e-6 ? Math.min(a, 1.4) / s : 0;
+    _w.set(_q2.x * k, _q2.y * k, _q2.z * k);
+    sagV.addScaledVector(_w, om * om * h).multiplyScalar(Math.exp(-1.75 * om * h));
+    const v = sagV.length(); if (v > 1e-5) _q3.premultiply(_q2.setFromAxisAngle(_w.copy(sagV).divideScalar(v), v * h)).normalize();
+  }
+}
 function update(dt) {
+  if (!_qI) _qI = new THREE.Quaternion();
   if (!_tmpColor) _tmpColor = new THREE.Color();
   rebuildIfNeeded();
   updateWaves(dt); updateSparks(dt * C.timeScale);   // [u6] sparks/embers in slow motion during a finisher
@@ -303,36 +322,54 @@ function update(dt) {
   const mass = (typeInfo?.mass || 1.2);
   let rate = 48 / mass;
   if (st.twoHanded) {
-    // off hand grabs the second grip: squeeze near it
+    // [grip] off hand: squeeze anywhere near the handle (where it hangs now, or where it would be if held right) and the weapon is in the
+    // best two-handed grip at once: straight out of the main hand, no swinging up, whatever angle the hands were at
     holder.updateMatrixWorld(true);
-    secondWorld.copy(weapon.secondGrip).applyMatrix4(weapon.group.matrixWorld);
-    let dOff = oh.pos.distanceTo(secondWorld);
-    // also accept the spot where the handle would be if held properly (the limp weapon hangs lower)
-    _e.copy(weapon.secondGrip).add(weapon.group.position).applyQuaternion(_q).add(mh.pos);
-    dOff = Math.min(dOff, oh.pos.distanceTo(_e));
-    const dHands = oh.pos.distanceTo(mh.pos);
-    if (!st.gripped && oh.connected && oh.squeeze > 0.5 && (dOff < 0.16 || (oh.pressed.squeeze && dOff < 0.22))) { st.gripped = true; inp.haptic(offHand, 0.4, 40); }
-    if (st.gripped && (oh.squeeze < 0.3 || dHands > Math.abs(weapon.secondGrip.y) + 0.35 || dHands < 0.04)) { st.gripped = false; inp.haptic(offHand, 0.2, 30); }
+    cA.copy(weapon.gripOffset || _a.set(0, 0, 0)).applyMatrix4(weapon.group.matrixWorld); secondWorld.copy(weapon.secondGrip).applyMatrix4(weapon.group.matrixWorld);
+    let dOff = segSegDist(cA, secondWorld, oh.pos, oh.pos, cC, cD);
+    secondWorld.copy(weapon.secondGrip).add(weapon.group.position).applyQuaternion(_q).add(mh.pos);
+    const dStraight = segSegDist(mh.pos, secondWorld, oh.pos, oh.pos, cC, cD); let front = false;
+    if (weapon.grips && !st.gripped) {   // [polish] a long shaft can also be taken in front of the main hand (rear hand pushes, front hand guides)
+      _a.copy(weapon.grips[1]).add(weapon.group.position); _b.copy(_a).applyQuaternion(_q).add(mh.pos); _a.applyQuaternion(holder.quaternion).add(mh.pos);
+      const dF = Math.min(segSegDist(cA, _a, oh.pos, oh.pos, cC, cD), segSegDist(mh.pos, _b, oh.pos, oh.pos, cC, cD)); front = dF < Math.min(dOff, dStraight) - 0.005; if (front) dOff = dF;
+    }
+    dOff = Math.min(dOff, dStraight);
+    const dHands = oh.pos.distanceTo(mh.pos); let grab = false;
+    if (!st.gripped && oh.connected && oh.squeeze > 0.35 && (dOff < 0.24 || (oh.pressed.squeeze && dOff < 0.4))) { st.gripped = grab = true; slackT = 0; if (weapon.grips) weapon.secondGrip.copy(weapon.grips[front ? 1 : 0]); inp.haptic(offHand, 0.75, 45); inp.haptic(mainHand, 0.4, 35); }
+    // [grip] once held it stays held: only really opening the hand lets go. Fingers that loosen for a moment in a swing, hands drifting
+    // apart, or a controller the headset can't see for a moment (behind the head, one behind the other) don't drop it
+    const seen = !!(oh.grip && oh.connected), slack = !seen || oh.squeeze < 0.12;
+    slackT = slack ? slackT + dt : 0; swingT = Math.max(oh.vel.length(), mh.vel.length()) > 1 ? 0.4 : swingT - dt;   // swingT: still counts as swinging at the turning point
+    if (st.gripped && slackT > (!seen ? 0.7 : swingT > 0 ? 0.35 : 0.1)) {   // the full weight drops into the main hand
+      st.gripped = false; slackT = 0; relT = 0; inp.haptic(offHand, 0.2, 30); inp.haptic(mainHand, 0.55, 90);
+      sagV.set(0, 0, 0);
+    }
     if (st.gripped) {
-      const sgn = weapon.secondGrip.y >= 0 ? 1 : -1;
-      _a.subVectors(oh.pos, mh.pos).multiplyScalar(sgn).normalize();   // weapon +Y
-      _b.copy(UP_PERP).applyQuaternion(mh.quat);                       // roll from the main hand
-      _b.addScaledVector(_a, -_b.dot(_a));
-      if (_b.lengthSq() < 1e-6) _b.set(0, 1, 0).addScaledVector(_a, -_a.y);
-      _b.normalize(); _c.crossVectors(_b, _a);
-      _m.makeBasis(_b, _a, _c); _q.setFromRotationMatrix(_m);
+      const sgn = weapon.secondGrip.y >= 0 ? -1 : 1; _q2.copy(_q); _q3.copy(_q2).invert();        // _q2 = straight out of the main hand
+      _a.subVectors(mh.pos, oh.pos).multiplyScalar(sgn).applyQuaternion(_q3); if (_a.lengthSq() < 1e-6) _a.set(0, 1, 0); _a.normalize();   // the hands' line as the main hand sees it (+Y = along the weapon)
+      if (grab) { gripRef.copy(_a); steer.identity(); frameSkip = Math.max(frameSkip, 2); resetTrail(); }   // starts straight this very frame, whatever angle the hands were at; the jump is not a swing
+      else if (_a.y > 0.36 && dHands > 0.1) {   // blends into full two-hand steering while you swing, never while the hands are still
+        const v = mh.rvel.length() + oh.rvel.length(); if (v > 0.25) { _b.set(0, 1, 0); gripRef.lerp(_b, 1 - Math.exp(-(v - 0.25) * dt / 1.1)).normalize(); }
+      }
+      // shortest turn from "straight" to where the hands point now: no roll flips. Hands (almost) touching, crossed or folded back over
+      // the main hand say nothing useful: there the main hand decides, faded in, so nothing ever snaps over
+      const ang = gripRef.angleTo(_a), k = THREE.MathUtils.smoothstep(dHands, 0.06, 0.15) * (1 - THREE.MathUtils.smoothstep(ang, 1.2, 2.3));
+      _q3.setFromUnitVectors(gripRef, _a); if (k < 1) _q3.slerp(_qI, 1 - k);
+      if (seen) steer.slerp(_q3, 1 - Math.exp(-dt * Math.min(70, 14 + 170 * steer.angleTo(_q3))));   // hand tremor is smoothed away, real steering is not
+      _q.copy(_q2).multiply(steer);
       rate = 80 / mass; st.limp = false;
     } else {
       // one hand on a two-hander: the weapon sags toward the ground and lags
       _a.copy(BLADE_DIR).applyQuaternion(mh.quat); _b.set(0, -1, 0);
       _c.copy(_a).lerp(_b, 0.72).normalize();
       _q2.setFromUnitVectors(_a, _c); _q.premultiply(_q2);
-      rate = 3.5; st.limp = true;
+      rate = 3.5; st.limp = true; relT += dt;
     }
   } else st.limp = false;
   const lag = 1 - Math.exp(-rate * (dragT > 0 ? 0.22 : 1) * dt), fresh = !hasPrev || frameSkip > 0;
   if (fresh) { holder.quaternion.copy(_q); freeQ.q.copy(_q); solid.reset(); } else freeQ.q.slerp(_q, lag);
-  _q3.copy(holder.quaternion).slerp(_q, lag);   // [final] the blade bites and drags for a moment on a heavy hit
+  if (st.limp && !fresh) { sag(dt, _q, mass); freeQ.q.copy(_q3); }   // [polish] falls like something heavy: picks up speed, then swings out
+  else _q3.copy(holder.quaternion).slerp(_q, lag);   // [final] the blade bites and drags for a moment on a heavy hit
   // [solid] speed of the swing itself (hand-driven, relative to the body), then the real weapon: held back by whatever it runs into
   freeQ.prev.copy(freeQ.tip); freeQ.tip.copy(weapon.tip).add(weapon.group.position).applyQuaternion(freeQ.q).add(mh.pos); game.rig.worldToLocal(freeQ.tip);
   if (fresh || dt <= 0) freeQ.v.set(0, 0, 0); else freeQ.v.subVectors(freeQ.tip, freeQ.prev).divideScalar(dt).applyQuaternion(game.rig.quaternion);
@@ -355,7 +392,7 @@ function update(dt) {
   else { st.rawSpeed = freeQ.v.length(); st.real = tipLocal.distanceTo(prevTipLocal) / dt; }   // [solid] damage counts the speed of the blow, not of the blade that just got stopped
   st.speed = st.speed * 0.35 + st.rawSpeed * 0.65;
   if (F.active || F.cool > 0) { st.rawSpeed = 0; st.speed = 0; if (!F.active) F.cool -= dt; }   // [u6] guided motion is not a swing
-  st.factor = st.limp ? 0.03 * swingFactor() : swingFactor();
+  st.factor = st.limp ? (relT > 0.9 && mh.rvel.length() > 1 ? 0.03 * swingFactor() : 0) : swingFactor();   // [polish] a weapon dropping out of the second hand is not a hit
   const skipHits = !hasPrev || frameSkip > 0 || F.active || F.cool > 0;   // [u6]
   hasPrev = true; if (frameSkip > 0) frameSkip--;
   if (st.speed > 4.5 && (!C._whooshT || game.time - C._whooshT > 0.35)) { C._whooshT = game.time; game.audio?.play?.('whoosh', { pos: tip, vol: Math.min(1, st.speed / 9), pitch: 0.8 + 0.3 * (1 / mass) }); }

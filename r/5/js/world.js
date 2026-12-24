@@ -575,7 +575,9 @@ function mountainRing(cfg, seed, radius, hMin, hMax, colNear, colFar) {
   const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3)); g.setIndex(idx);
   const mm = M('MeshBasicMaterial', { vertexColors: true, fog: false, side: THREE.DoubleSide });
   // [final] pinned just in front of the sky: from the ends of a floor the ring was beyond the far plane and got cut off with a vertical edge
-  mm.onBeforeCompile = (sh) => { sh.vertexShader = sh.vertexShader.replace('#include <project_vertex>', '#include <project_vertex>\n gl_Position.z = gl_Position.w * 0.99999;'); }; mm.customProgramCacheKey = () => 'mring';
+  // [polish] the near ring gets its own depth: both on the same one flickered (cracks and slivers of the far ring through the near one)
+  const zk = radius < 230 ? '0.999984' : '0.99999';
+  mm.onBeforeCompile = (sh) => { sh.vertexShader = sh.vertexShader.replace('#include <project_vertex>', `#include <project_vertex>\n gl_Position.z = gl_Position.w * ${zk};`); }; mm.customProgramCacheKey = () => 'mring' + zk;
   const m = new THREE.Mesh(g, mm);
   m.renderOrder = 1e5 + (300 - radius) * 0.01; m.frustumCulled = false; return m;
 }
@@ -1504,6 +1506,8 @@ function cart(B, mats, x, y, z, rot, r) {
   for (const sx of [-1, 1]) add(wuv(T(box(0.08, 0.45, 2.4), [sx * 0.75, 1.0, 0]), 0.9), '#9a7a5a', pm);
   for (const sz of [-1, 1]) add(wuv(T(box(1.5, 0.4, 0.08), [0, 0.98, sz * 1.2]), 0.9), '#9a7a5a', pm);
   for (const sx of [-1, 1]) add(tbox(0.1, 0.1, 2.2, [sx * 0.45, 0.62, -2.0], [-0.12, 0, 0]), '#8a6a4a');
+  for (const sx of [-1, 1]) add(tbox(0.07, 0.72, 0.07, [sx * 0.45, 0.2, -2.8], [0.12, 0, 0]), '#7a5a40');   // [polish] rest legs + cross bar: the shafts hung in the air and the cart balanced on one axle
+  add(tbox(0.98, 0.07, 0.07, [0, 0.5, -2.9], [0, 0, 0]), '#7a5a40');
   for (const sx of [-1, 1]) {
     const wh = new THREE.TorusGeometry(0.52, 0.055, 6, 18); { const uv = wh.attributes.uv; for (let q = 0; q < uv.count; q++) uv.setXY(q, uv.getX(q) * 2.3, uv.getY(q) * 0.25); } wh.rotateY(Math.PI / 2); T(wh, [sx * 0.86, 0.55, 0.2]); add(wh, '#7a5a40');   // [tex] grain around the rim
     for (let k = 0; k < 6; k++) { const sp = tbox(0.04, 1.0, 0.05, [0, 0, 0], [k / 6 * Math.PI, 0, 0]); T(sp, [sx * 0.86, 0.55, 0.2]); add(sp, '#7a5a40'); }
@@ -1757,6 +1761,7 @@ function stall(group, B, mats, s, glows) {
       const w = buildWeapon(d); const lx = -0.95 + i * (1.9 / Math.max(1, defs.length - 1));
       const wl = L(lx, -0.98); w.group.position.set(wl[0], y + (d.type === 'spear' ? 0.25 : d.type === 'dagger' ? 1.0 : 0.62), wl[1]);
       w.group.rotation.set(0, face + 0.15, 0); w.group.scale.setScalar(d.type === 'spear' ? 0.9 : 1);
+      { const lo = new THREE.Box3().setFromObject(w.group).min.y - y - 0.01; if (lo < 0) w.group.position.y -= lo; }   // [polish] long shafts stand on the floor (they were stuck half a metre into it)
       group.add(w.group); w.group.updateMatrixWorld(true);
       w.group.traverse(o => { if (o.isMesh) { o.matrixAutoUpdate = false; } });
       world._disposables.push(w);
