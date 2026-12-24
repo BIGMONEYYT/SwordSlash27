@@ -70,7 +70,7 @@ function bindSet(kind, key, bones, weaponDir) {
 }
 
 /* ------------------------------------------------ which clip plays for which game animation */
-const H_ATTACK = { overhead: ['chop', 'slash'], slash: ['slash', 'slash2'], thrust: ['thrust', 'slash'], claw: ['slash', 'slash2'], punch: ['punch', 'punch2'], slam: ['heavy'] };
+const H_ATTACK = { overhead: ['chop', 'slash'], slash: ['slash', 'slash2'], thrust: ['thrust', 'slash'], claw: ['slash'], punch: ['punch', 'punch2'], slam: ['heavy'] };   // [polish] claws: only the big arm-back swing (slash2 barely lifted the arm on giants)
 const LOCO = { idle: 1, walk: 1, run: 1 };
 const FADE = { hit: 0.09, die: 0.14, block: 0.09, dodge_l: 0.1, dodge_r: 0.1, dodge_b: 0.1, attack: 0.14 };
 const ATTACKS = { attack: 1, attack2: 1, slam: 1, spikes: 1, sweep: 1 };
@@ -120,7 +120,7 @@ export function makeDriver(kind, { bones, legH, P, typeId, key, weaponDir }) {
   function setLoco(fade) { shot = null; after = null; for (const n in acts) acts[n].rate = 1 / fade; }
 
   const D = {
-    active: true, shot: () => shot?.name || null, clipName: () => shot?.act.n || idleN,
+    active: true, dieName: dieN, shot: () => shot?.name || null, clipName: () => shot?.act.n || idleN,
     // returns 'clip' (handled, mixer cross-fades), 'snap' (handled, but blend from the current pose), or false (no clip)
     setAnim(name) {
       if (LOCO[name]) {
@@ -131,7 +131,6 @@ export function makeDriver(kind, { bones, legH, P, typeId, key, weaponDir }) {
       const n = pick(name); if (!n || !set[n]) return false;
       const x = act(n), again = x.w > 0.05;
       shot = { act: x, name, t: 0, clipT: 0, wu: Math.max(0.2, P.wuTime || 0.7), struck: false, attack: !!ATTACKS[name] }; after = null;
-      if (name === 'spikes' || name === 'slam') shot.wu *= 1.12;
       const f = 1 / (FADE[name] || 0.16); for (const k in acts) acts[k].rate = f;
       return again ? 'snap' : 'clip';
     },
