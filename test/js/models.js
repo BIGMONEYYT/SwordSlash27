@@ -563,7 +563,7 @@ export function buildWeapon(itemDef = {}, opts = {}) {
     if (type === 'dagger' && bt !== 'leaf') Object.assign(p, { w1: W * 0.6, tip: 0.35, ridge: true, fuller: null });
     const bgeo = bladeGeo(p);
     const bladeY = gd === 'disk' ? 0.0 : gd === 'swept' ? 0.0 : 0.004;
-    if (type === 'katana') bgeo.translate(0, 0.0, 0);
+    if (p.single) bgeo.rotateY(Math.PI);   // [kills] one-edged blades: the sharp side (-X) faces away from the holder, like the axes
     bgeo.translate(0, bladeY, 0);
     // ricasso for greatswords: simple box under the blade
     add(bgeo, [bladeMat(look.metal, rarity), fullerMat(look.metal, rarity, glow)]);
@@ -575,7 +575,7 @@ export function buildWeapon(itemDef = {}, opts = {}) {
     // accent ring under guard (uncommon+)
     if (accent && type !== 'katana') { const ring = X(cyl(gr * 1.18, gr * 1.18, 0.008, 14), [0, -0.012, 0]); add(ring, mat('accent|' + accent, () => new THREE.MeshStandardMaterial({ color: accent, metalness: 0.7, roughness: 0.3, emissive: accent, emissiveIntensity: RARITY_IDX[rarity] >= 3 ? 0.5 : 0.08 }))).userData.noShadow = true; }
     const st = bgeo.userData.stations, last = st[st.length - 1];
-    base.set(0, bladeY + 0.02, 0); tip.set(last.cx, bladeY + L, 0);
+    base.set(0, bladeY + 0.02, 0); tip.set(p.single ? -last.cx : last.cx, bladeY + L, 0);
     if (type === 'greatsword') secondGrip = new V3(0, -gl * 0.72, 0);
     if (type === 'katana') secondGrip = new V3(0, -gl * 0.7, 0);
   }

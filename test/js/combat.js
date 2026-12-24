@@ -1,6 +1,7 @@
 // SwordSlash 27 RPG — melee combat (Helper 2): held weapon with weight, two-handed grip, swing-speed damage,
 // swept blade hits on enemies (+ duel opponents), blade-vs-blade clash/block, sparks, swing trail.
 import { makeSolid } from './solid.js';
+import * as K from './kills.js';   // [kills] a finishing move for every weapon type
 let game, THREE, D, solid;   // [solid] the weapon stops and slides on what it touches
 const freeQ = { q: null, tip: null, prev: null, v: null };   // where the weapon would be with nothing in the way (swing speed)
 const C = {};                 // public API (game.combat)
@@ -27,7 +28,7 @@ export function init(g) {
   UP_PERP = new THREE.Vector3(1, 0, 0).cross(BLADE_DIR).normalize();
   GRIP_Q = new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().makeBasis(UP_PERP, BLADE_DIR, new THREE.Vector3().crossVectors(UP_PERP, BLADE_DIR)));
   holder = new THREE.Group(); holder.name = 'heldWeapon'; game.scene.add(holder);
-  makeSparks(); makeTrail(); finInit();   // [u6]
+  makeSparks(); makeTrail(); finInit(); C.kills = K.init(g);   // [u6]
   gripRef = V(); steer = new THREE.Quaternion(); sagV = V(); solid = makeSolid(g, segSegDist); freeQ.q = new THREE.Quaternion(); freeQ.tip = V(); freeQ.prev = V(); freeQ.v = V();
   defineApi(C, {
     get weapon() { return weapon; }, get def() { return def; }, get item() { return item; }, get holder() { return holder; },
@@ -307,7 +308,7 @@ function update(dt) {
   if (!_qI) _qI = new THREE.Quaternion();
   if (!_tmpColor) _tmpColor = new THREE.Color();
   rebuildIfNeeded();
-  updateWaves(dt); updateSparks(dt * C.timeScale);   // [u6] sparks/embers in slow motion during a finisher
+  K.update(dt * C.timeScale); updateWaves(dt); updateSparks(dt * C.timeScale);   // [u6] sparks/embers in slow motion during a finisher
   finVictimUpdate(dt);       // [u6]
   const inp = game.input, mh = inp[mainHand], oh = inp[offHand];
   holder.visible = !!(weapon && mh.grip);
@@ -521,23 +522,22 @@ function checkHits() {
 }
 
 /* ---------------- [u6] final-hit finisher ----------------
-   Only when a successful sword hit KILLS its target (enemy, boss, remote player in PvP/duel): the held blade blends from the
+   Only when a successful hit KILLS its target (enemy, boss, remote player in PvP/duel): the held blade blends from the
    hand to a guided path (≤0.15 s), is driven through the target's midsection (body capsule centre) with heavy resistance
    (bite, grinding stick-slip, rumble ramp), held, pulled back out the same way (stuck, then released) and blends back to
    the hand. Local slow motion (timeScale) for enemies/sparks. Non-graphic: sparks, embers and dust only.
    The hand/fingers stay on the grip because body.js poses the 'hold' hand from the weapon's matrix. */
-const FT = { in: 0.12, push: 0.40, hold: 0.18, out: 0.28, back: 0.14 };
 let F = null;
 function finInit() {
   const V = () => new THREE.Vector3();
   F = { active: false, t: 0, sc: 1, kind: '', id: null, peer: null, tgt: null, C: V(), C0: V(), d: V(), gS: V(), gE: V(), gO: V(), G: V(), entry: V(),
     q: new THREE.Quaternion(), r: 0.3, isBoss: false, hapT: 0, fxT: 0, ev: 0, cool: 0, ts: 1, p1: V(), p2: V(), tq: new THREE.Quaternion(), tp: V(),
-    M0: V(), moved: V(), victimT: 0, victimD: 1, victimHapT: 0, from: V(), count: 0 };
+    times: [0.1, 0.5, 0.7, 1, 1.1], O: { q: new THREE.Quaternion() }, M0: V(), moved: V(), victimT: 0, victimD: 1, victimHapT: 0, from: V(), count: 0 };
 }
 function closestOnSeg(a, b, p, out) { const ab = _e.subVectors(b, a), L = ab.lengthSq(); const k = L > 1e-9 ? THREE.MathUtils.clamp(_f.subVectors(p, a).dot(ab) / L, 0, 1) : 0; return out.copy(a).addScaledVector(ab, k); }
 const ease = (x) => { x = Math.min(1, Math.max(0, x)); return x * x * (3 - 2 * x); };
 const easeOut = (x) => 1 - (1 - x) * (1 - x);
-function finTimes() { const s = F.sc, t1 = FT.in * s, t2 = t1 + FT.push * s, t3 = t2 + FT.hold * s, t4 = t3 + FT.out * s, t5 = t4 + FT.back; return [t1, t2, t3, t4, t5]; }
+const finTimes = () => F.times;
 /** kind 'enemy' (obj = enemy) | 'player' (obj = net target {peerId, capsules()}); caps = the target's capsules this frame */
 function startFinisher(kind, obj, caps, hitCap) {
   if (!F || F.active || !weapon || !caps?.length) return false;
@@ -582,13 +582,17 @@ function startFinisher(kind, obj, caps, hitCap) {
   xx.addScaledVector(yx, -xx.dot(yx)); if (xx.lengthSq() < 1e-4) xx.set(0, 1, 0).addScaledVector(yx, -yx.y); xx.normalize();
   const zz = _c.crossVectors(xx, yx);
   F.q.setFromRotationMatrix(_m.makeBasis(xx, yx, zz));
+  _d.subVectors(tip, prevTip); if (_d.lengthSq() > 1e-8) _d.normalize(); else _d.set(0, 0, 0);
+  F.lift = kind === 'enemy' && !F.isBoss && obj.radius < 0.75 ? 0.24 : 0;
+  K.plan(F, { style: def?.type, swing: _d, blade: _e.subVectors(tip, guardBase).normalize(), len: weapon.tip.y + gy, sHead, sHi });
   F.active = true; F.t = 0; F.ev = 0; F.hapT = 0; F.fxT = 0; F.kind = kind; F.tgt = obj; F.count++;
   F.id = kind === 'enemy' ? obj.id : null; F.peer = kind === 'player' ? obj.peerId : null;
   const [, , , t4] = finTimes();
-  const holdFor = t4 - FT.out * F.sc * 0.35;              // the target slumps off the blade as it comes out
+  const holdFor = F.reactAt;              // [kills] when the target falls, flies off or comes apart
+  const look = { k: F.style, n: F.n, c: F.C, s: F.sd, d };
   F.from.copy(head.pos);
-  if (kind === 'enemy') { try { game.enemies?.finisher?.(obj.id, { dur: holdFor, from: head.pos, d }); } catch (err) { console.warn('[combat] finisher hook', err); } }
-  try { game.net?.sendFinisher?.(kind === 'enemy' ? { e: obj.id, d: holdFor } : { v: obj.peerId, d: holdFor }); } catch (err) { /* offline */ }
+  if (kind === 'enemy') { try { game.enemies?.finisher?.(obj.id, { dur: holdFor, from: head.pos, ...look }); } catch (err) { console.warn('[combat] finisher hook', err); } }
+  try { game.net?.sendFinisher?.(kind === 'enemy' ? { e: obj.id, d: holdFor, look } : { v: obj.peerId, d: holdFor }); } catch (err) { /* offline */ }
   game.emit('finisher', { kind, enemyId: F.id, peerId: F.peer, dur: t4, pos: F.C.clone() });
   return true;
 }
@@ -596,33 +600,15 @@ function finAbort(instant) { if (!F?.active) return; if (instant) { F.active = f
 const PERP1 = { x: 0, y: 0, z: 0 };
 function finPose(dt, mh) {
   F.t += dt;
-  const [t1, t2, t3, t4, t5] = finTimes(), t = F.t, d = F.d;
+  const [, , , t4, t5] = finTimes(), t = F.t, d = F.d;
   // remote players keep moving: follow their body, give up if they're gone
   if (F.kind === 'player' && F.tgt?.capsules && t < t4) {
     const cs = F.tgt.capsules(); let b = null; for (const c of cs) if (c.part === 'body') { b = c; break; }
     if (b) { _a.addVectors(b.a, b.b).multiplyScalar(0.5); const mv = _b.subVectors(_a, F.M0); if (mv.length() > 0.7) F.t = t4; else { _c.subVectors(mv, F.moved); F.moved.copy(mv); F.C.add(_c); F.gS.add(_c); F.gE.add(_c); F.gO.add(_c); F.entry.add(_c); } }
   }
-  let w = 1, G = F.G, trem = 0, hap = 0;
-  if (t < t1) { w = ease(t / t1); G.copy(F.gS); F.ts = 1 - 0.6 * ease(t / t1); }
-  else if (t < t2) {
-    const u = (t - t1) / (t2 - t1);
-    // bite (fast first ~30%), then grinding stick-slip through the body, slowing at the end
-    let f = u < 0.18 ? 0.3 * easeOut(u / 0.18) : 0.3 + 0.7 * (1 - Math.pow(1 - (u - 0.18) / 0.82, 1.7));
-    f += 0.018 * Math.sin(u * 46) * (1 - u) * (u > 0.18 ? 1 : 0);
-    G.lerpVectors(F.gS, F.gE, Math.min(1, Math.max(0, f)));
-    trem = 0.0035 * (0.4 + u); hap = 0.3 + 0.7 * u; F.ts = 0.4;
-    if (F.ev < 1) { F.ev = 1; game.audio?.play?.('hit', { pos: F.entry, pitch: 0.55, vol: 1 }); game.audio?.play?.('grind', { pos: F.entry, vol: 0.9 }); finBurst(18, 3); }
-  } else if (t < t3) {
-    G.copy(F.gE); trem = 0.0025; hap = 0.55 + 0.1 * Math.sin(t * 40); F.ts = 0.4;
-    if (F.ev < 2) { F.ev = 2; game.audio?.play?.('thud', { pos: F.entry, vol: 1 }); finBurst(14, 2); }
-  } else if (t < t4) {
-    const u = (t - t3) / (t4 - t3);
-    const f = u < 0.4 ? 0.16 * (u / 0.4) * (u / 0.4) : 0.16 + 0.84 * easeOut((u - 0.4) / 0.6);
-    G.lerpVectors(F.gE, F.gO, f); trem = u < 0.4 ? 0.003 : 0; hap = u < 0.4 ? 0.6 + 0.4 * u : 0.8 * (1 - u) + 0.15; F.ts = 0.4 + 0.6 * ease(u);
-    if (F.ev < 3) { F.ev = 3; game.audio?.play?.('grind', { pos: F.entry, vol: 0.8, pitch: 1.25 }); }
-    if (F.ev < 4 && u > 0.4) { F.ev = 4; finBurst(16, 2.6); game.audio?.play?.('whoosh', { pos: F.entry, vol: 0.5, pitch: 0.7 }); }
-  } else if (t < t5) { G.copy(F.gO); w = 1 - ease((t - t4) / (t5 - t4)); F.ts = 1; }
-  else { F.active = false; F.ts = 1; F.cool = 0.2; frameSkip = 2; F.tgt = null; game.emit('finisherEnd', { kind: F.kind, enemyId: F.id, peerId: F.peer }); return; }
+  if (t >= t5) { F.active = false; F.ts = 1; F.cool = 0.2; frameSkip = 2; F.tgt = null; game.emit('finisherEnd', { kind: F.kind, enemyId: F.id, peerId: F.peer }); return; }
+  const O = F.O; O.g = F.G; K.pose(F, t, O);   // [kills] each weapon type moves in its own way
+  const G = F.G, w = O.w, trem = O.trem, hap = O.hap; F.ts = O.ts; if (O.ev) finEvent(O.ev);
   if (trem > 0) {   // fine tremble perpendicular to the thrust (resistance)
     _a.set(-d.z, 0, d.x); if (_a.lengthSq() < 1e-6) _a.set(1, 0, 0); _a.normalize(); _b.crossVectors(d, _a);
     G.addScaledVector(_a, Math.sin(t * 83) * trem).addScaledVector(_b, Math.sin(t * 61 + 1.3) * trem);
@@ -635,10 +621,28 @@ function finPose(dt, mh) {
   if (hap > 0 && F.fxT <= 0) { F.fxT = 0.07; finBurst(3, 1.2); }
   // blend hand-follow (holder pose computed this frame from the hand: mh.pos / _q) ↔ guided pose
   holder.position.lerpVectors(mh.pos, G, w);
-  holder.quaternion.copy(_q).slerp(F.q, w);
+  holder.quaternion.copy(_q).slerp(O.q, w);
+}
+/** [kills] sound, sparks and lines at the turning points of a finishing move */
+function finEvent(ev) {
+  const at = F.entry, snd = (n, o) => game.audio?.play?.(n, { pos: at, ...o }), col = K.colorOf(F.style), r = Math.min(1.1, F.r);
+  const buzz = (k, ms) => { game.input.haptic(mainHand, k, ms); if (st.gripped) game.input.haptic(offHand, k, ms); };
+  if (ev === 'bite') {
+    F.ev = 1;
+    if (F.style === 'katana') { snd('whoosh', { vol: 1, pitch: 1.5 }); return; }
+    snd('hit', { pitch: F.style === 'axe' || F.style === 'greatsword' ? 0.45 : 0.55, vol: 1 }); if (F.style !== 'axe') snd('grind', { vol: 0.9 }); finBurst(18, 3);
+  } else if (ev === 'hold') { F.ev = 2; snd('thud', { vol: 1 }); finBurst(14, 2); }
+  else if (ev === 'through') { F.ev = 3; snd('thud', { vol: 1, pitch: 0.8 }); snd('whoosh', { vol: 0.9, pitch: 0.7 }); K.mark(F.C, F.v, 1.5 + r * 2, col, 0.4); burst(F.C, 26, col, 3.6); buzz(1, 120); }
+  else if (ev === 'line') { F.ev = 3; snd('parry', { vol: 0.5, pitch: 1.5 }); K.mark(F.C, F.v, 1.4 + r * 2, col, 0.55); burst(F.C, 8, col, 1.6); }
+  else if (ev === 'slash1' || ev === 'slash2') { const two = ev === 'slash2'; F.ev = two ? 2 : 1; if (two) _a.copy(F.v).multiplyScalar(-0.25).addScaledVector(F.v2, 0.97); else _a.copy(F.v); K.mark(at, _a, 0.9 + r, col, 0.42); snd('whoosh', { vol: 0.8, pitch: 1.5 }); snd('hit', { vol: 0.9, pitch: 1.05 }); finBurst(two ? 14 : 10, 2.6); buzz(0.9, 50); }
+  else if (ev === 'jab') { F.ev = 1; snd('hit', { vol: 0.7, pitch: 1.3 }); snd('whoosh', { vol: 0.35, pitch: 1.8 }); burst(at, 6, col, 2.2); buzz(0.7, 35); game.enemies?.finisherJolt?.(F.id); }
+  else if (ev === 'lunge') { F.ev = 2; snd('hit', { vol: 1, pitch: 0.8 }); snd('grind', { vol: 0.6, pitch: 1.4 }); finBurst(18, 3); buzz(1, 90); }
+  else if (ev === 'throw') { F.ev = 3; snd('thud', { vol: 1, pitch: 0.9 }); snd('whoosh', { vol: 0.9, pitch: 0.8 }); burst(at, 18, col, 3.4); buzz(1, 110); }
+  else if (ev === 'drop') { F.ev = 4; snd('grind', { vol: 0.8, pitch: 1.1 }); snd('whoosh', { vol: 0.6, pitch: 0.6 }); finBurst(16, 2.6); }
+  else if (ev === 'out') { F.ev = 4; snd('whoosh', { vol: 0.5, pitch: F.style === 'rapier' ? 1.4 : 0.7 }); finBurst(12, 2.4); }
 }
 function finBurst(n, speed) {
-  try { if (game.blood?.finBurst?.(F, n, speed)) return; } catch (err) { /* ignore */ }   // [blood] flesh target: blood at entry/exit instead of sparks
+  try { if (!F.clean && game.blood?.finBurst?.(F, n, speed)) return; } catch (err) { /* ignore */ }   // [blood] flesh target: blood at entry/exit instead of sparks
   burst(F.entry, n, 0xffc070, speed);                  // warm sparks
   burst(F.entry, Math.max(1, n >> 1), 0xff6a20, speed * 0.6);   // embers
   burst(F.entry, Math.max(1, n >> 2), 0x9a8a78, speed * 0.35);  // dust

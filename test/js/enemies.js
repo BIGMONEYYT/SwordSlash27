@@ -35,7 +35,7 @@ export function init(g) {
   _a = new THREE.Vector3(); _b = new THREE.Vector3(); _c = new THREE.Vector3(); _d = new THREE.Vector3(); _q = new THREE.Quaternion(); _up = new THREE.Vector3(0, 1, 0);
   _tmpCol = new THREE.Color();
   makeShared();
-  defineApi(E, { stagger: (id, secs = 0.8) => { const e = enemies.find((x) => x.id === id); if (e && !e.dead) stagger(e, e.isBoss ? Math.min(secs, 0.5) : secs); }, list: () => enemies, hitTargets, blockers, damage, block, boss: bossInfo, serialize, apply, isHost, spawn, clear, update, finisher: finisherHold, get count() { return enemies.length; } });   // [u6] finisher
+  defineApi(E, { stagger: (id, secs = 0.8) => { const e = enemies.find((x) => x.id === id); if (e && !e.dead) stagger(e, e.isBoss ? Math.min(secs, 0.5) : secs); }, list: () => enemies, hitTargets, blockers, damage, block, boss: bossInfo, serialize, apply, isHost, spawn, clear, update, finisher: finisherHold, finisherJolt, get count() { return enemies.length; } });   // [u6] finisher
   game.on('areaChanged', (e) => onArea(e.area));
   game.on('net:enemyHit', (e) => remoteStrike(e));
   return E;
@@ -808,7 +808,8 @@ function update(dt) {
     if (e.isBoss && e.phase !== e.auraP) { e.auraP = e.phase; e.model.setAura?.(e.phase >= 2 ? AURA[e.typeId] : null); }   // [polish] enraged bosses are lit from within (host and guests)
     if (!e.model.setWindup) bearTell(e);
     e.root.rotation.y = e.yaw;
-    if (e.finT > 0 || e.finLean) finReact(e, dt);   // [u6]
+    if ((e.finT > 0 || e.finLean) && !e.cut) finReact(e, dt);   // [u6]
+    if (e.flyV > 0.05) { const v = e.flyV * dt; e.pos.x += e.finV.d.x * v; e.pos.z += e.finV.d.z * v; if (game.world?.collide) game.world.collide(e.pos, e.radius * 0.8); if (e.deadT < 2.6) e.pos.y = groundAt(e.pos.x, e.pos.z); e.flyV *= Math.exp(-4.5 * dt); }   // [kills] thrown off the spear
     if (QUADS[e.typeId] && !e.dead) {   // [anim] four-legged: tilt with the ground so every foot stands on it
       const L = QUADS[e.typeId], sn = Math.sin(e.yaw), cs = Math.cos(e.yaw), k = 1 - Math.exp(-dt * 9);
       const px = -Math.atan2(groundAt(e.pos.x + sn * L, e.pos.z + cs * L) - groundAt(e.pos.x - sn * L, e.pos.z - cs * L), 2 * L);
@@ -822,7 +823,7 @@ function update(dt) {
     // [final] distant creatures are posed less often (every 2nd / 3rd frame, staggered) with the time that has passed
     e.animDt = (e.animDt || 0) + sdt; { const h = game.input.head.pos, d2 = (h.x - e.pos.x) ** 2 + (h.z - e.pos.z) ** 2, every = e.dead ? 1 : d2 > 1600 ? 3 : d2 > 484 ? 2 : 1; if (every > 1 && (game.frameNo + i) % every) { updateBar(e, dt); continue; } }
     const adt = e.animDt; e.animDt = 0;
-    try { e.model.update?.(adt); } catch (err) { if (!e._err) { e._err = 1; console.warn('[enemies] model.update', err); } }
+    if (!e.cut) try { e.model.update?.(adt); } catch (err) { if (!e._err) { e._err = 1; console.warn('[enemies] model.update', err); } }
     if (e.kbX || e.kbZ) { const f = Math.exp(-9 * dt); if (!e.dead) { e.pos.x += e.kbX * dt; e.pos.z += e.kbZ * dt; } e.kbX *= f; e.kbZ *= f; if (Math.abs(e.kbX) + Math.abs(e.kbZ) < 0.05) e.kbX = e.kbZ = 0; }   // [final]
     if (e.flinchT > 0) { e.flinchT -= dt; const k = Math.max(0, e.flinchT) / 0.28; e.root.rotation.x = e.dead ? 0 : -Math.sin(k * Math.PI) * (e.isBoss ? 0.045 : 0.07) * (e.heavyHit ? 2 : 1); }   // [u6] recoil on every hit
     e.root.updateMatrixWorld(true);
@@ -839,10 +840,13 @@ function finisherHold(id, o = {}) {
   e.finDur = e.finT = Math.max(0.3, Math.min(2, +o.dur || 0.9)); e.finEl = 0; e.finLean = e.finLean || 0; e.finJolt = false;
   if (!e.finFrom) e.finFrom = new THREE.Vector3();
   e.finFrom.copy(o.from || game.input.head.pos);
-  setAnim(e, 'hit'); try { e.model.setAnim?.('hit', 0); e.model.flash?.(0.6); } catch (err) { /* optional */ }
+  e.finK = o.k || null; e.finV = o.n && o.c && o.s && o.d ? { n: o.n.clone(), c: o.c.clone(), s: o.s.clone(), d: o.d.clone() } : null; e.finY = 0;   // [kills]
+  setAnim(e, 'hit'); try { e.model.setAnim?.('hit', 0); e.model.flash?.(0.35); } catch (err) { /* optional */ }
   breathOff(e);
   return true;
 }
+/** [kills] rapier: every quick stab makes the target jerk */
+function finisherJolt(id) { const e = enemies.find((x) => x.id === id); if (e && e.finT > 0) { e.finLean = Math.max(-0.05, e.finLean - 0.14); e.model.flash?.(0.18); } }
 function finReact(e, dt) {
   const r = e.root; r.rotation.order = 'YXZ';
   if (e.finT > 0) {
@@ -853,10 +857,17 @@ function finReact(e, dt) {
     e.finLean += (lean - e.finLean) * Math.min(1, dt * 12);
     const pull = e.finEl > e.finDur - 0.2;
     try {
-      if (pull && !e.finJolt) { e.finJolt = true; e.model.setAnim?.('hit', 0); e.model.flash?.(0.4); }
+      if (pull && !e.finJolt) { e.finJolt = true; e.model.setAnim?.('hit', 0); e.model.flash?.(0.15); }
       else if (!pull && e.finEl > 0.17) e.model.setAnim?.('hit', 0.17);   // hold the hunched peak of the hit pose
     } catch (err) { /* optional */ }
     r.rotation.z = Math.sin(e.finEl * 47) * 0.025 * Math.max(0, 1 - e.finEl / e.finDur);
+    if (e.finK === 'greatsword' && !e.isBoss && e.radius < 0.75) { const h = 0.24 * THREE.MathUtils.smoothstep(e.finEl, 0.52, 0.8), up = e.finT > 0 ? h : 0; e.pos.y += up - e.finY; if (e.finY > 0.1 && !up) { game.audio?.play?.('thud', { pos: e.pos, vol: 1 }); fxRing(e.pos, 0.2, 1.5, 0.35, 0xc8b89a); } e.finY = up; }   // [kills] lifted on the blade, then dropped
+    if (e.finT <= 0 && e.dead && e.finV) {   // [kills]
+      if (e.finK === 'axe' || e.finK === 'katana') {
+        let ok = false; try { ok = !!game.combat?.kills?.split(e, { style: e.finK, n: e.finV.n, c: e.finV.c, slide: e.finV.s, d: e.finV.d }); } catch (err) { console.warn('[enemies] split', err); }
+        if (ok) { e.finT = 0; e.cut = true; r.rotation.z = 0; e.deadT = Math.max(e.deadT, 1.6); if (e.finK === 'katana') { game.audio?.play?.('parry', { pos: e.pos, vol: 0.6, pitch: 1.2 }); game.combat?.sparks?.(e.finV.c, 22, 0x9fdcff, 3); } return; }
+      } else if (e.finK === 'spear') { e.flyV = e.isBoss ? 1.2 : e.radius > 0.75 ? 2.6 : 6; }
+    }
     if (e.finT <= 0) { e.finT = 0; r.rotation.z = 0; setAnim(e, e.dead ? 'die' : 'idle'); if (e.dead) try { e.model.setAnim?.('die', 0); } catch (err) { /* optional */ } }
   } else { e.finLean *= Math.max(0, 1 - dt * 5); if (e.finLean < 0.003) e.finLean = 0; }
   r.rotation.x = e.finLean;

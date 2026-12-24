@@ -394,7 +394,7 @@ function pollRemote(dt) {
 }
 
 /* ---------------- finisher (combat.js F state): blood at entry/exit, drips from the blade during the hold ---------------- */
-function finKindOf(F) { if (!F) return null; return F.kind === 'player' ? 'red' : kindOf(F.tgt); }
+function finKindOf(F) { if (!F || F.clean) return null;   /* [kills] cut in two = light, no blood */ return F.kind === 'player' ? 'red' : kindOf(F.tgt); }
 function finBurst(F, n, speed) {
   if (!isOn() || !F) return false;
   const kind = finKindOf(F); if (!kind) return false;
