@@ -95,7 +95,7 @@ function lineHit(from, dir, len, width, mult, color) {
 /* ---------------- activation ---------------- */
 function use(index) {
   const sk = list()[index]; if (!sk) return false;
-  const P = game.player; if (!P?.alive || game.loading) return false;
+  const P = game.player; if (!P?.alive || game.loading || P.loan?.noSkills) return false;   // [play] noSkills: fair fights in versus
   if ((cd[sk.id] || 0) > game.time) { game.audio?.play?.('error', { vol: 0.4 }); return false; }
   if (game.combat?.twoHanded && !game.combat?.gripped) { game.emit('toast', { text: 'Grip the handle with both hands to use skills.' }); return false; }
   const t = game.time, head = game.input.head.pos, fwd = headForward(_fwd);
@@ -145,7 +145,7 @@ function use(index) {
       break;
     }
   }
-  cd[sk.id] = t + sk.cooldown;
+  cd[sk.id] = t + sk.cooldown * (S.cdMult ?? 1);   // [play] cdMult
   game.audio?.play?.('skill', { pos: head });
   game.input.haptic(hand, 0.8, 90);
   game.emit('skillUsed', { skillId: sk.id, hand, name: sk.name });

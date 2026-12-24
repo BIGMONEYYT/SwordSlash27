@@ -15,6 +15,8 @@ import * as M from './models.js';
 const V3 = THREE.Vector3, Q4 = THREE.Quaternion;
 const clamp = (x, a, b) => (x < a ? a : x > b ? b : x);
 const ease = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+// [vis] coat of the premade animals: dark back, paler belly, blotches; the moss bear carries real moss on its back and shoulders
+const COAT = { bear: { mott: 0.35, f: 4, back: 0.15, belly: 0.25, top: [0.62, 1.25, 0.4], topAt: 0.62 }, pig: { mott: 0.16, f: 7, belly: 0.05 }, deer: { mott: 0.16, f: 8, back: 0.25 } };
 const BASE = new URL('../assets/anim/', import.meta.url).href;
 // capsules: [bone, a, b, r, part] in body space (metres, rest pose)
 const DEER = {
@@ -42,6 +44,8 @@ function prep(gltf, file) {
   // attributes the game's creature shader expects
   const surf = new Float32Array(n), pbr = new Float32Array(n * 2), col = new Float32Array(n * 3), c = g.attributes.color;
   for (let i = 0; i < n; i++) { surf[i] = sr.getX(i); pbr[i * 2] = sr.getY(i); col[i * 3] = c.getX(i); col[i * 3 + 1] = c.getY(i); col[i * 3 + 2] = c.getZ(i); }
+  const ct = COAT[file], P = g.attributes.position, N = g.attributes.normal;
+  if (ct && N && M.coatAt) for (let i = 0; i < n; i++) if (surf[i] === 2 || (file === 'pig' && surf[i] === 1)) { const m = M.coatAt(ct, P.getX(i), P.getY(i), P.getZ(i), N.getY(i)), hair = file === 'bear' ? 1.5 : 1; for (let k = 0; k < 3; k++) col[i * 3 + k] *= m[k] * hair; }   // [vis]
   g.deleteAttribute('_sr'); g.setAttribute('color', new THREE.BufferAttribute(col, 3)); g.setAttribute('surf', new THREE.BufferAttribute(surf, 1));
   g.setAttribute('pbr', new THREE.BufferAttribute(pbr, 2)); g.setAttribute('glow', new THREE.BufferAttribute(new Float32Array(n), 1)); g.userData.shared = true;
   const clips = {}; for (const a of gltf.animations) clips[a.name] = a;

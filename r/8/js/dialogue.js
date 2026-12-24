@@ -237,6 +237,12 @@ function scr_choice(P) {
   P.text(p.D.name, 30, 44, { size: 38, serif: true, weight: 700, color: '#f0c060', maxW: 420 });
   P.text(p.D.title || '', P.W - 30, 46, { size: 24, color: '#b3a9c0', align: 'right', maxW: 300 });
   const y = 96, h = 92, gap = 16, w1 = 280, w2 = (P.W - 60 - w1 - gap * 2) / 2;
+  if (game.quests?.npcReady?.(p.id)) {   // [play] a finished quest for this person: that comes first
+    const n = p.person ? 2 : 3, w0 = 250, w = (P.W - 60 - w0 - gap * n) / n; let x = 30 + w0 + gap;
+    P.btn('dlg:quest', 30, y, w0, h, 'Hand in', () => handIn(p), { primary: true, icon: 'scroll', iconSize: 44, size: 32 });
+    if (!p.person) { P.btn('dlg:shop', x, y, w, h, p.id === 'forge' ? 'Forge' : 'Shop', () => openService(p), { size: 28 }); x += w + gap; }
+    P.btn('dlg:talk', x, y, w, h, 'Talk', () => talk(p), { size: 28 }); P.btn('dlg:bye', x + w + gap, y, w, h, 'Goodbye', () => goodbye(p), { size: 28 }); return;
+  }
   if (p.person) {   // [polish] plaza people have nothing to sell
     const w = (P.W - 60 - gap) / 2;
     P.btn('dlg:talk', 30, y, w, h, 'Talk', () => talk(p), { primary: true, size: 34 });
@@ -247,9 +253,13 @@ function scr_choice(P) {
   P.btn('dlg:talk', 30 + w1 + gap, y, w2, h, 'Talk', () => talk(p), { size: 32 });
   P.btn('dlg:bye', 30 + w1 + gap * 2 + w2, y, w2, h, 'Goodbye', () => goodbye(p), { size: 32 });
 }
+/** [play] daily quests: thanks and marks from the person who asked */
+function handIn(p) { const Q = game.quests, q = Q?.npcReady?.(p.id); if (!q) return; Q.claim(q, p.id); p.turnT = game.time; say(p, Q.thanks(p.id)); choice.dirty = true; }
+/** [play] what they say about their quest: first what they want, later how it is going ; the person a message is for answers it */
+function questLine(p) { const Q = game.quests; if (!Q) return ''; const r = Q.npcOpen?.(p.id); if (!r) return ''; if (p.asked !== r.id) { p.asked = r.id; return r.text; } p.asked2 = !p.asked2; return p.asked2 ? Q.nudge(p.id) : ''; }
 /** [polish] one more topic; plaza people have somewhere to be: after `patience` topics they say so and go */
 function talk(p) {
-  p.turnT = game.time;
+  p.turnT = game.time; { const l = questLine(p); if (l) { say(p, l); return; } }   // [play]
   if (p.person && p.topics++ >= (p.D.patience || 5)) { closeChoices(); say(p, pick(p, p.D.busy || p.D.farewell)); p.farewellDone = true; return; }
   say(p, nextTopic(p));
 }
@@ -274,12 +284,13 @@ function goodbye(p) { closeChoices(); say(p, pick(p, p.D.farewell)); p.farewellD
 /* ------------------------------------------------------------------ Y near a shopkeeper (called by ui.js interactWith) */
 function interact(n) {
   const p = personas.find((x) => x.n === n); if (!p) return false;
-  if (choice.visible && choiceFor === p) { if (p.person) talk(p); else openService(p); return true; }   // Y twice = straight to the shop / forge  [polish] or the next topic
+  if (choice.visible && choiceFor === p) { if (game.quests?.npcReady?.(p.id)) handIn(p); else if (p.person) talk(p); else openService(p); return true; }   // Y twice = straight to the shop / forge  [polish] or the next topic
   if (p.person && game.life?.canTalk?.(n) === false) return true;   // flat on his back after a lost bout
   const recently = game.time - (p.person ? p.turnT : p.lastSpokeT ?? -99) < 12;   // (a line you only overheard doesn't count as having talked)
   reply.p = null; hold(p.person ? p : null); p.topics = 0; p.turnT = game.time;
+  const answer = game.quests?.reply?.(p.id); game.emit('npcTalk', { id: p.id });   // [play]
   openChoices(p);
-  say(p, recently ? pick(p, p.D.again) : greeting(p));
+  say(p, answer || (recently ? pick(p, p.D.again) : greeting(p)));
   p.near = true; p.greetT = game.time; p.farewellDone = false;
   return true;
 }

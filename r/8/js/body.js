@@ -520,7 +520,8 @@ function manageRemotes() {   // once per frame (body.update, before net.js poses
   for (const inst of _rank) {
     const d = inst.dist, cur = inst.lod;
     let w = d < LOD_NEAR + (cur === 0 ? LOD_HYST : -LOD_HYST) ? 0 : d > LOD_FAR + (cur === 2 ? -LOD_HYST * 2 : LOD_HYST * 2) ? 2 : 1;
-    if (api.forceLod != null) w = api.forceLod;   // tests
+    if (inst.full) { w = 0; full++; }   // [play] a rival in a duel: always the full body
+    else if (api.forceLod != null) w = api.forceLod;   // tests
     else if (w === 0) { if (full >= MAX_FULL) w = 1; else full++; }
     inst.wantLod = w;
     inst.cast = w < 2 && d < SHADOW_D && sh < MAX_SHADOW; if (inst.cast) sh++;
@@ -557,11 +558,12 @@ function createRemote(opts = {}) {
     remote: true, head: () => R.head, inp: (h) => R.hands[h], combat: () => C, armor: () => armorId, rigYaw: () => 0, hopY: () => 0,
     gripMatrix(h, out) { const x = R.hands[h]; return out.compose(x.pos, x.quat, ONE); }, pointing: (h) => !!R.hands[h].point,
   };
-  const inst = { B: null, Bs: [null, null, null], cur: undefined, dirty: true, st: newState(), src, remote: true, visible: true,
+  const inst = { full: !!opts.full, B: null, Bs: [null, null, null], cur: undefined, dirty: true, st: newState(), src, remote: true, visible: true,
     idx: remoteSeq++, lod: -1, wantLod: 1, dist: 1e9, inView: true, cast: false, alive: true, fade: null, acc: 0 };
   REMOTES.add(inst);
   const tq = Q(), _wp = V(), _wq = Q(), _ws = V();
-  const keyFor = (lod) => (armorId ?? 'none') + '|h|' + lod + (lod > 0 ? '|' + wKey : '');
+  const face = (opts.face | 0) % (opts.full ? 8 : 5);   // [vis] which of the five faces
+  const keyFor = (lod) => (armorId ?? 'none') + '|h' + face + '|' + lod + (lod > 0 ? '|' + wKey : '');
   function dropLods() { for (let i = 0; i < 3; i++) { const b = inst.Bs[i]; if (b) { b.dispose(); inst.Bs[i] = null; } } inst.B = null; inst.fade = null; inst.lod = -1; }
   function getLod(lod, force) {   // built LOD body or null (at most one geometry build per frame unless forced)
     const k = keyFor(lod); let b = inst.Bs[lod];
@@ -572,7 +574,7 @@ function createRemote(opts = {}) {
     try {
       buildsThisFrame++;
       const w = weapon;
-      const nb = M.buildPlayerBody(armorId, { head: true, lod, cacheKey: k, weapon: lod > 0 && w && M.weaponLodParts ? () => M.weaponLodParts(w, lod) : null });
+      const nb = M.buildPlayerBody(armorId, { head: true, face, lod, cacheKey: k, weapon: lod > 0 && w && M.weaponLodParts ? () => M.weaponLodParts(w, lod) : null });
       nb.key = k; nb.mesh.name = 'remoteBody' + lod; nb.mesh.visible = false; game.scene.add(nb.mesh);
       if (b) b.dispose(); inst.Bs[lod] = nb; return nb;
     } catch (e) { console.error('[body] remote build failed', e); return null; }
@@ -617,7 +619,7 @@ function createRemote(opts = {}) {
       inst.inView = fr.f.intersectsSphere(fr.sph) || inst.dist < 2.5;
       const vis = R.visible !== false && inst.dist < VIS_D && inst.inView;
       // LOD choice (manageRemotes ranked everyone last frame); first frame: by distance
-      let want = inst.lod < 0 ? (inst.dist < LOD_NEAR ? 0 : inst.dist > LOD_FAR ? 2 : 1) : inst.wantLod;
+      let want = inst.full ? 0 : inst.lod < 0 ? (inst.dist < LOD_NEAR ? 0 : inst.dist > LOD_FAR ? 2 : 1) : inst.wantLod;
       if (!inst.B || want !== inst.lod) {
         if (!inst.B) { if (!switchTo(want, true) && !switchTo(2, true)) return; }
         else if (!inst.fade) switchTo(want, !vis);
