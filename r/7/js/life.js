@@ -12,14 +12,14 @@ const wrap = (a) => { while (a > Math.PI) a -= TAU; while (a < -Math.PI) a += TA
 let _p, _q, _head;
 
 const LOOKS = [
-  { id: 'v1', skin: '#d8a888', hair: '#6a4020', top: '#5a6a8a', top2: '#c8b890', legs: '#4a3a2c', S: 1.0 },
-  { id: 'v2', skin: '#9a6a48', hair: '#1c1410', top: '#8a4a30', top2: '#e0c890', legs: '#3a3028', S: 0.95, bun: true, coat: true },
-  { id: 'v3', skin: '#e8c0a0', hair: '#b8a890', top: '#5a5a48', top2: '#a08a58', legs: '#33302c', S: 1.03, beard: 'full', hat: 'cap' },
-  { id: 'v4', skin: '#c88a68', hair: '#7a2a1a', top: '#6a7a40', top2: '#d8d0b0', legs: '#5a4a38', S: 0.92, braid: true, apron: '#c8b898' },
+  { id: 'v1', skin: '#d8a888', hair: '#6a4020', top: '#5a6a8a', top2: '#c8b890', legs: '#4a3a2c', S: 1.0, cut: 'crop', iris: '#5f7f96' },
+  { id: 'v2', skin: '#9a6a48', hair: '#1c1410', top: '#8a4a30', top2: '#e0c890', legs: '#3a3028', S: 0.95, bun: true, coat: true, iris: '#3a2416' },
+  { id: 'v3', skin: '#e8c0a0', hair: '#b8a890', top: '#5a5a48', top2: '#a08a58', legs: '#33302c', S: 1.03, beard: 'full', hat: 'cap', iris: '#6a7a86' },
+  { id: 'v4', skin: '#c88a68', hair: '#7a2a1a', top: '#6a7a40', top2: '#d8d0b0', legs: '#5a4a38', S: 0.92, braid: true, apron: '#c8b898', iris: '#5a7a4a', smile: 0.9 },
 ];
-const COURIER = { id: 'courier', skin: '#e0b090', hair: '#8a5a2a', top: '#a8782a', top2: '#4a3020', legs: '#3c4a5a', S: 0.8, hat: 'kerchief' };
+const COURIER = { id: 'courier', skin: '#e0b090', hair: '#8a5a2a', top: '#a8782a', top2: '#4a3020', legs: '#3c4a5a', S: 0.8, cut: 'curly', stubble: 0, iris: '#4a6a3a', smile: 1 };
 const GUARDS = [
-  { id: 'guardA', skin: '#c89878', hair: '#3a2a1a', top: '#2f4a7a', top2: '#9aa2ac', legs: '#2c2c34', S: 1.03, mail: true, sword: true, shield: '#2f4a7a' },
+  { id: 'guardA', skin: '#c89878', hair: '#3a2a1a', top: '#2f4a7a', top2: '#9aa2ac', legs: '#2c2c34', S: 1.03, stubble: 0.5, iris: '#5a7088', mail: true, sword: true, shield: '#2f4a7a' },
   { id: 'guardB', skin: '#a87850', hair: '#1a1410', top: '#7a2c26', top2: '#9aa2ac', legs: '#302a28', S: 1.0, mail: true, braid: true, sword: true, shield: '#7a2c26' },
 ];
 // ---- hub walking graph: every edge was checked against the colliders + a top-down render (stalls, trees, Barter Stone, dais)

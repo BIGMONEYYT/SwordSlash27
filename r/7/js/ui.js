@@ -293,7 +293,7 @@ function drawStatsColumn(P, x, y, w, h) {
   yy += 96;
   // xp
   drawIcon(c, 'star', x + 34, yy + 20, 34, C.xp); P.text('Experience', x + 60, yy + 20, { size: 26, color: C.dim });
-  P.bar(x + 20, yy + 42, w - 40, 30, (s.xp || 0) / need, C.xp, C.xpBg, `${fmt(s.xp || 0)} / ${fmt(need)}`);
+  P.bar(x + 20, yy + 42, w - 40, 30, Number.isFinite(need) ? (s.xp || 0) / need : 0, C.xp, C.xpBg, Number.isFinite(need) ? `${fmt(s.xp || 0)} / ${fmt(need)}` : "Max level");
   yy += 92;
   // number rows
   const rows = [
@@ -376,7 +376,7 @@ function drawStats(P) {
   P.rect(70, 140, 150, 150, 75, '#3a2c14', C.gold, 5); P.text(String(s.level || 1), 145, 215, { size: 72, align: 'center', color: C.gold, weight: 900, serif: true });
   P.text(s.name || 'Adventurer', 250, 180, { size: 52, weight: 800, serif: true });
   P.text(`Level ${s.level || 1} adventurer of Emberhold`, 250, 238, { size: 30, color: C.dim });
-  P.bar(250, 270, 860, 34, (s.xp || 0) / need, C.xp, C.xpBg, `XP ${fmt(s.xp || 0)} / ${fmt(need)}`);
+  P.bar(250, 270, 860, 34, Number.isFinite(need) ? (s.xp || 0) / need : 0, C.xp, C.xpBg, Number.isFinite(need) ? `XP ${fmt(s.xp || 0)} / ${fmt(need)}` : "Max level");
   const rows = [
     ['heart', 'Health', `${Math.round(hp)} / ${Math.round(max)}`, C.hp], ['sword', 'Weapon damage', String(eco?.weaponDamage?.() ?? '-'), '#ff8a7a'],
     ['armor', 'Armor health', '+' + (eco?.armorHp?.() ?? 0), C.green], ['coin', 'Gold', fmt(s.money || 0), C.gold],

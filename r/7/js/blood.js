@@ -18,7 +18,7 @@ const N = 256;                       // droplet pool
 const DECALS = 24;                   // ground splats
 const COLORS = { red: 0x5c0906, sap: 0x3a4214 };
 const BLADE_COL = { red: 0x3a0404, sap: 0x26300c };
-let pts, pGeo, pPos, pCol, pSize, pMat;
+let pts, pGeo, pPos, pCol, pSize, pVel, pMat;
 // particle state (typed arrays, no per-frame allocation)
 const P = { x: new Float32Array(N), y: new Float32Array(N), z: new Float32Array(N), vx: new Float32Array(N), vy: new Float32Array(N), vz: new Float32Array(N),
   life: new Float32Array(N), max: new Float32Array(N), delay: new Float32Array(N), size: new Float32Array(N), gy: new Float32Array(N), r: new Float32Array(N), g: new Float32Array(N), b: new Float32Array(N), a: new Float32Array(N), drip: new Uint8Array(N) };
@@ -83,25 +83,30 @@ function makePoints() {
   pPos = new THREE.BufferAttribute(new Float32Array(N * 3), 3).setUsage(THREE.DynamicDrawUsage);
   pCol = new THREE.BufferAttribute(new Float32Array(N * 4), 4).setUsage(THREE.DynamicDrawUsage);
   pSize = new THREE.BufferAttribute(new Float32Array(N), 1).setUsage(THREE.DynamicDrawUsage);
+  pVel = new THREE.BufferAttribute(new Float32Array(N * 3), 3).setUsage(THREE.DynamicDrawUsage); pGeo.setAttribute('aVel', pVel);   // [feel] flying drops are drawn as short streaks along their path
   pGeo.setAttribute('position', pPos); pGeo.setAttribute('aCol', pCol); pGeo.setAttribute('aSize', pSize);
   pMat = new THREE.ShaderMaterial({
     uniforms: THREE.UniformsUtils.merge([THREE.UniformsLib.fog, { uPx: { value: 800 } }]),
-    vertexShader: `attribute vec4 aCol; attribute float aSize; uniform float uPx; varying vec4 vCol;
+    vertexShader: `attribute vec4 aCol; attribute float aSize; attribute vec3 aVel; uniform float uPx; varying vec4 vCol; varying vec4 vStk;
 #include <fog_pars_vertex>
 void main() {
   vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
   gl_Position = projectionMatrix * mvPosition;
   float px = aSize * projectionMatrix[1][1] * uPx * 0.5 / max(0.05, -mvPosition.z);
+  vec3 v = (modelViewMatrix * vec4(aVel, 0.0)).xyz; vec2 sv = v.xy - mvPosition.xy / min(-0.05, mvPosition.z) * v.z; float sp = length(sv);
+  float soft = step(0.032, aSize), st = 1.0 + min(2.2, sp * 0.75) * (1.0 - soft); vStk = vec4(sp > 1e-3 ? sv / sp : vec2(0.0, -1.0), st, soft); px *= sqrt(st);
   vCol = aCol; if (px < 1.6) { vCol.a *= px / 1.6; px = 1.6; }
   gl_PointSize = min(px, 48.0);
   #include <fog_vertex>
 }`,
-    fragmentShader: `varying vec4 vCol;
+    fragmentShader: `varying vec4 vCol; varying vec4 vStk;
 #include <fog_pars_fragment>
 void main() {
-  vec2 c = gl_PointCoord * 2.0 - 1.0; float r = dot(c, c); if (r > 1.0) discard;
-  float a = vCol.a * (1.0 - smoothstep(0.55, 1.0, r));
-  vec3 col = vCol.rgb * (0.82 + 0.18 * (1.0 - r)) + vec3(0.06, 0.03, 0.03) * smoothstep(0.3, 0.0, length(c - vec2(-0.3, -0.35)));
+  vec2 c = vec2(gl_PointCoord.x, 1.0 - gl_PointCoord.y) * 2.0 - 1.0; float u = dot(c, vStk.xy), w = c.x * vStk.y - c.y * vStk.x;
+  w *= vStk.z / mix(1.0, 0.3 + 0.7 * smoothstep(-1.0, 0.5, u), min(1.0, vStk.z - 1.0));   // round when slow, a teardrop with a thin tail when fast
+  float r = u * u + w * w; if (r > 1.0) discard;
+  float a = vCol.a * mix(1.0 - smoothstep(0.55, 1.0, r), (1.0 - r) * (1.0 - r), vStk.w);
+  vec3 col = vCol.rgb * (0.82 + 0.18 * (1.0 - r)) + vec3(0.06, 0.03, 0.03) * smoothstep(0.3, 0.0, length(c - vec2(-0.3, 0.35))) * (1.0 - vStk.w);
   gl_FragColor = vec4(col, a);
   #include <tonemapping_fragment>
   #include <colorspace_fragment>
@@ -137,9 +142,9 @@ function spray(pos, dir, k = 0.5, kind = 'red', scale = 1) {
     emit(pos.x + (Math.random() - 0.5) * 0.04, pos.y + (Math.random() - 0.5) * 0.04, pos.z + (Math.random() - 0.5) * 0.04, vx, vy, vz,
       0.45 + Math.random() * 0.5, big ? 0.016 + Math.random() * 0.01 : 0.007 + Math.random() * 0.008, col);
   }
-  // a short, faint mist puff at the wound (larger, slow, short-lived)
-  for (let i = 0, m = Math.round(3 + 4 * k * scale); i < m; i++) {
-    emit(pos.x, pos.y, pos.z, _n.x * 0.6 * sp * 0.4 + (Math.random() - 0.5) * 0.4, 0.15 + Math.random() * 0.25, _n.z * 0.6 * sp * 0.4 + (Math.random() - 0.5) * 0.4, 0.2 + Math.random() * 0.1, 0.018 + Math.random() * 0.012, col, 0, 0, 0.3);
+  // a short, faint mist puff at the wound (larger, slow, short-lived; soft edges from 0.032 m up)
+  for (let i = 0, m = Math.round(2 + 3 * k * scale); i < m; i++) {
+    emit(pos.x, pos.y, pos.z, _n.x * 0.6 * sp * 0.4 + (Math.random() - 0.5) * 0.4, 0.15 + Math.random() * 0.25, _n.z * 0.6 * sp * 0.4 + (Math.random() - 0.5) * 0.4, 0.2 + Math.random() * 0.12, 0.05 + Math.random() * 0.05, col, 0, 0, 0.3);
   }
   drips(pos, Math.round(1 + 3 * k * scale), kind);
 }
@@ -160,16 +165,14 @@ function updatePoints(dt) {
     const drag = P.drip[i] ? 0.2 : 1.4;
     P.vx[i] -= P.vx[i] * drag * dt; P.vz[i] -= P.vz[i] * drag * dt; P.vy[i] -= 9.8 * dt;
     P.x[i] += P.vx[i] * dt; P.y[i] += P.vy[i] * dt; P.z[i] += P.vz[i] * dt;
-    if (P.y[i] < P.gy[i] + 0.005) P.life[i] = 0;   // soaked into the ground
+    if (P.y[i] < P.gy[i] + 0.005) { P.life[i] = 0; if (P.size[i] > 0.012 && P.size[i] < 0.032 && P.a[i] > 0.5 && Math.random() < 0.3) spot(P.x[i], P.z[i], P.r[i] > P.g[i] * 2 ? 'red' : 'sap'); }   // soaked into the ground; a big drop leaves a small spot
     const k = P.life[i] / P.max[i], a = P.life[i] <= 0 ? 0 : Math.min(1, k * 3.5) * P.a[i];
     A[i * 3] = P.x[i]; A[i * 3 + 1] = P.life[i] > 0 ? P.y[i] : -999; A[i * 3 + 2] = P.z[i];
     C[i * 4] = P.r[i]; C[i * 4 + 1] = P.g[i]; C[i * 4 + 2] = P.b[i]; C[i * 4 + 3] = a;
-    // stretch a little with speed (fast drops read as streaks rather than dots)
-    const v2 = P.vx[i] * P.vx[i] + P.vy[i] * P.vy[i] + P.vz[i] * P.vz[i];
-    S[i] = P.size[i] * (1 + Math.min(0.6, v2 * 0.02));
+    const Ve = pVel.array; Ve[i * 3] = P.vx[i]; Ve[i * 3 + 1] = P.vy[i]; Ve[i * 3 + 2] = P.vz[i]; S[i] = P.size[i];
   }
   alive = n;
-  pPos.needsUpdate = true; pCol.needsUpdate = true; pSize.needsUpdate = true;
+  pPos.needsUpdate = true; pCol.needsUpdate = true; pSize.needsUpdate = true; pVel.needsUpdate = true;
   pts.visible = n > 0;
   const r = game.renderer; let h = 800;
   if (r.xr?.isPresenting) h = r.xr.getBaseLayer?.()?.framebufferHeight || 1800; else h = r.getContext().drawingBufferHeight || 800;
@@ -212,7 +215,7 @@ function makeDecals() {
   dFade = new THREE.InstancedBufferAttribute(new Float32Array(DECALS), 1).setUsage(THREE.DynamicDrawUsage);
   dTile = new THREE.InstancedBufferAttribute(new Float32Array(DECALS * 2), 2);
   geo.setAttribute('aFade', dFade); geo.setAttribute('aTile', dTile);
-  const mat = new THREE.MeshStandardMaterial({ color: 0x6a0b08, map: splatTexture(), roughness: 0.3, metalness: 0, transparent: true, depthWrite: false,
+  const mat = new THREE.MeshStandardMaterial({ map: splatTexture(), roughness: 0.42, metalness: 0, envMapIntensity: 0.35, transparent: true, depthWrite: false,
     polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -6 });
   mat.onBeforeCompile = (sh) => {
     sh.vertexShader = sh.vertexShader.replace('#include <common>', '#include <common>\nattribute float aFade; attribute vec2 aTile; varying float vFade;')
@@ -223,10 +226,12 @@ function makeDecals() {
   mat.customProgramCacheKey = () => 'ss27bloodsplat';
   dMesh = new THREE.InstancedMesh(geo, mat, DECALS); dMesh.name = 'bloodSplats';
   dMesh.frustumCulled = false; dMesh.castShadow = false; dMesh.receiveShadow = true; dMesh.renderOrder = 1; dMesh.visible = false;
-  _m.makeScale(0, 0, 0); for (let i = 0; i < DECALS; i++) { dMesh.setMatrixAt(i, _m); decals.push({ t: 0, life: 0, size: 0 }); }
+  _m.makeScale(0, 0, 0); for (let i = 0; i < DECALS; i++) { dMesh.setMatrixAt(i, _m); dMesh.setColorAt(i, _c.setHex(0x6a0b08)); decals.push({ t: 0, life: 0, size: 0 }); }
   dMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
   game.scene.add(dMesh);
 }
+/** small spots from drops that land: only into free or old places, so they never push out the splat of a kill */
+function spot(x, z, kind) { const D = decals[(dHead + 1) % DECALS]; if (D.life > 0 && D.t < 6) return; splat(x, z, 0.07 + Math.random() * 0.08, kind); }
 function splat(x, z, size = 0.4, kind = 'red') {
   if (!isOn()) return;
   const W = game.world; const y = groundY(x, z), ht = W?.heightAt ? W.heightAt(x, z) : y;
@@ -241,7 +246,7 @@ function splat(x, z, size = 0.4, kind = 'red') {
   _m.compose(_v.set(x, y + 0.012, z), _q, _s.set(D.size, 1, D.size)); dMesh.setMatrixAt(i, _m); dMesh.instanceMatrix.needsUpdate = true;
   dTile.setXY(i, (Math.random() < 0.5 ? 0 : 0.5), (Math.random() < 0.5 ? 0 : 0.5)); dTile.needsUpdate = true;
   dFade.setX(i, 1); dFade.needsUpdate = true;
-  dMesh.material.color.setHex(kind === 'sap' ? 0x3a4416 : 0x6a0b08);
+  dMesh.setColorAt(i, _c.setHex(kind === 'sap' ? 0x3a4416 : 0x6a0b08)); dMesh.instanceColor.needsUpdate = true;   // [vis] each splat its own colour (sap used to turn old blood green)
   dAny = true; dMesh.visible = true;
 }
 function updateDecals(dt) {
@@ -394,7 +399,7 @@ function pollRemote(dt) {
 }
 
 /* ---------------- finisher (combat.js F state): blood at entry/exit, drips from the blade during the hold ---------------- */
-function finKindOf(F) { if (!F) return null; return F.kind === 'player' ? 'red' : kindOf(F.tgt); }
+function finKindOf(F) { if (!F || F.clean) return null;   /* [kills] cut in two = light, no blood */ return F.kind === 'player' ? 'red' : kindOf(F.tgt); }
 function finBurst(F, n, speed) {
   if (!isOn() || !F) return false;
   const kind = finKindOf(F); if (!kind) return false;

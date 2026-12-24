@@ -680,7 +680,8 @@ function buildAvatarFor(r) {
 // [u4] other players use the SAME body as the local player (body.js instance: hands gripping the weapon, IK arms, walking legs)
 function bodyAvatar(r, wdef) {
   const BD = game.body; if (!BD?.createRemote || !game.models?.buildPlayerBody) return null;
-  const rb = BD.createRemote({ armorId: r.armor ?? null });
+  let fh = 0; for (const c of String(r.uid || r.pid)) fh = (fh * 31 + c.charCodeAt(0)) >>> 0;   // [vis] everyone keeps their own face
+  const rb = BD.createRemote({ armorId: r.armor ?? null, face: fh % 5 });
   rb.setWeapon(wdef, r.wupg | 0, r.dom);
   const root = new T.Group(); root.name = 'remotePlayer:' + r.pid;
   return {
@@ -1256,11 +1257,12 @@ function sendFinisher(o) {
   const d = Math.round(Math.max(0.3, Math.min(2, +o.d || 0.9)) * 100) / 100;
   if (o.v) { const v = remotes.get(o.v); if (v) startHunch(v, d, game.input?.head?.pos); }
   if (!room || room.closed) return;
-  send(o.e != null ? { t: 'fin', e: o.e, d } : { t: 'fin', v: o.v, d });
+  const L = o.look, a3 = (v) => [v.x, v.y, v.z].map((x) => Math.round(x * 100) / 100);
+  send(o.e != null ? { t: 'fin', e: o.e, d, ...(L ? { k: L.k, n: a3(L.n), c: a3(L.c), s: a3(L.s), a: a3(L.d) } : null) } : { t: 'fin', v: o.v, d });   // [kills] + which finishing move and how the cut lies
 }
 function onFinisher(pid, r, m) {
   const d = Math.max(0.3, Math.min(2, +m.d || 0.9)), from = r?.head;
-  if (m.e != null) { try { game.enemies?.finisher?.(+m.e, { dur: d, from }); } catch (err) { console.warn('[net] fin', err); } return; }
+  if (m.e != null) { try { const v3 = (a) => (Array.isArray(a) && a.length === 3 && a.every((x) => Number.isFinite(x) && Math.abs(x) < 1e4) ? new T.Vector3(a[0], a[1], a[2]) : null); game.enemies?.finisher?.(+m.e, { dur: d, from, k: typeof m.k === 'string' ? m.k.slice(0, 12) : null, n: v3(m.n), c: v3(m.c), s: v3(m.s), d: v3(m.a) }); } catch (err) { console.warn('[net] fin', err); } return; }
   if (!m.v || isHidden(pid)) return;
   if (m.v === selfPid) { try { game.combat?.finisherVictim?.(d, from); } catch (_) {} return; }
   const v = remotes.get(m.v); if (v) startHunch(v, d, from);
